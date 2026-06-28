@@ -64,12 +64,13 @@ type OutboundConfig struct {
 }
 
 type StreamSettingsConfig struct {
-	Network         string                 `json:"network,omitempty"`
-	Security        string                 `json:"security,omitempty"`
-	TLSSettings     *TLSSettingsConfig     `json:"tlsSettings,omitempty"`
+	Network         string               `json:"network,omitempty"`
+	Security        string               `json:"security,omitempty"`
+	TLSSettings     *TLSSettingsConfig   `json:"tlsSettings,omitempty"`
 	RealitySettings *RealitySettingsConfig `json:"realitySettings,omitempty"`
-	WSSettings      *WSSettingsConfig      `json:"wsSettings,omitempty"`
-	GRPCSettings    *GRPCSettingsConfig    `json:"grpcSettings,omitempty"`
+	WSSettings      *WSSettingsConfig    `json:"wsSettings,omitempty"`
+	GRPCSettings    *GRPCSettingsConfig  `json:"grpcSettings,omitempty"`
+	XHTTPSettings   *XHTTPSettingsConfig `json:"xhttpSettings,omitempty"`
 }
 
 type TLSSettingsConfig struct {
@@ -94,6 +95,12 @@ type WSSettingsConfig struct {
 
 type GRPCSettingsConfig struct {
 	ServiceName string `json:"serviceName,omitempty"`
+}
+
+type XHTTPSettingsConfig struct {
+	Host string `json:"host,omitempty"`
+	Path string `json:"path,omitempty"`
+	Mode string `json:"mode,omitempty"`
 }
 
 type RoutingConfig struct {
@@ -272,7 +279,7 @@ func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort int
 				},
 				{
 					Type:        "field",
-					IP:          []string{"geoip:private"},
+					IP:          []string{"127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7"},
 					OutboundTag: "direct",
 				},
 				{
@@ -400,6 +407,13 @@ func buildStreamSettings(params link.LinkParams) *StreamSettingsConfig {
 		s.WSSettings = ws
 	case "grpc":
 		s.GRPCSettings = &GRPCSettingsConfig{ServiceName: params.Path}
+	case "xhttp", "splithttp":
+		s.Network = "xhttp"
+		s.XHTTPSettings = &XHTTPSettingsConfig{
+			Host: params.Host,
+			Path: params.Path,
+			Mode: params.Mode,
+		}
 	}
 
 	return s
