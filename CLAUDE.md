@@ -49,3 +49,11 @@ Xray's stats and observatory APIs are queried using a `rawBytesCodec` that names
 ## Config reference
 
 See `example-config.yaml`. Required fields: `subscriptions[].url`. Everything else has defaults.
+
+## Git commit rules
+
+Format: `type: short description` (conventional commits, imperative mood, lowercase).
+
+Types: `feat` `fix` `refactor` `chore` `docs` `test`
+
+No co-author trailers. Tag releases as `vMAJOR.MINOR.PATCH`.
