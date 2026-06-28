@@ -13,7 +13,7 @@ import (
 const (
 	daemonJSONPath  = "/etc/docker/daemon.json"
 	runtimeConfPath = "/etc/kudzu/runtime.json"
-	runtimeBinPath  = "/usr/local/bin/kudzu-runtime"
+	runtimeBinPath  = "/usr/local/bin/kudzu"
 	dockerBridgeGW  = "172.17.0.1"
 )
 
@@ -69,8 +69,8 @@ func bootstrapDockerCmd(args []string) {
 
 	fmt.Println("Done. Next steps:")
 	fmt.Println("")
-	fmt.Println("  1. Copy kudzu-runtime to", runtimeBinPath)
-	fmt.Println("     sudo cp kudzu-runtime", runtimeBinPath)
+	fmt.Println("  1. Copy kudzu to", runtimeBinPath)
+	fmt.Println("     sudo cp kudzu", runtimeBinPath)
 	fmt.Println("")
 	fmt.Println("  2. Restart Docker to pick up the new runtime:")
 	fmt.Println("     sudo systemctl restart docker")
@@ -116,7 +116,7 @@ func writeDaemonJSON(daemonHTTP, containerHTTP string) error {
 	if runtimes == nil {
 		runtimes = make(map[string]any)
 	}
-	runtimes["kudzu"] = map[string]any{"path": runtimeBinPath}
+	runtimes["kudzu"] = map[string]any{"path": runtimeBinPath, "runtimeArgs": []string{"runtime"}}
 	m["runtimes"] = runtimes
 
 	// Daemon-level proxy (for docker pull) — Docker daemon is a host process,

@@ -15,6 +15,8 @@ func main() {
 		runCmd(os.Args[2:])
 	case "bootstrap":
 		bootstrapCmd(os.Args[2:])
+	case "runtime":
+		runtimeCmd(os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n", os.Args[1])
 		usage()
@@ -28,6 +30,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "commands:")
 	fmt.Fprintln(os.Stderr, "  run                start the proxy manager daemon")
 	fmt.Fprintln(os.Stderr, "  bootstrap docker   configure Docker to use kudzu")
+	fmt.Fprintln(os.Stderr, "  runtime            OCI runtime shim (registered as Docker runtime)")
 }
 
 func bootstrapCmd(args []string) {
