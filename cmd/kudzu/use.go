@@ -117,8 +117,8 @@ subscriptions:
       X-Device-Model: ELP-NX1
       X-Ver-Os: "15"
       X-Hwid: %s
-      X-Real-Ip: 192.168.1.1
-      X-Forwarded-For: 192.168.1.1
+      X-Real-Ip: 101.202.303.404
+      X-Forwarded-For: 101.202.303.404
 
 refresh_interval: 6h
 cache_file: %s
