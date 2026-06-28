@@ -142,9 +142,12 @@ func (m *Manager) fetchOne(ctx context.Context, sub config.SubscriptionConfig) (
 	}
 	ua := sub.UserAgent
 	if ua == "" {
-		ua = "Mozilla/5.0 (compatible; kudzu/1.0)"
+		ua = "Mozilla/5.0"
 	}
 	req.Header.Set("User-Agent", ua)
+	for k, v := range sub.Headers {
+		req.Header.Set(k, v)
+	}
 
 	resp, err := m.client.Do(req)
 	if err != nil {

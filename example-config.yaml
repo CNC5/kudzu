@@ -10,7 +10,15 @@ subscriptions:
     url: "https://example.com/sub/your-token-here"
   - name: provider-b
     url: "https://raw.githubusercontent.com/user/repo/main/sub.txt"
-    user_agent: "ClashMeta/1.0"
+    user_agent: "Happ/3.13.0"
+    headers:
+      X-Device-Os: Android
+      X-Device-Locale: en
+      X-Device-Model: ELP-NX1
+      X-Ver-Os: "15"
+      X-Hwid: a1b2c3d4e5f67890
+      X-Real-Ip: 192.168.1.1
+      X-Forwarded-For: 192.168.1.1
 
 refresh_interval: 6h
 cache_file: ./kudzu-cache.json

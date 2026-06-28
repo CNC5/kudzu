@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"kudzu/internal/config"
@@ -108,6 +110,15 @@ listen:
 subscriptions:
   - name: default
     url: "%s"
+    user_agent: "Happ/3.13.0"
+    headers:
+      X-Device-Os: Android
+      X-Device-Locale: en
+      X-Device-Model: ELP-NX1
+      X-Ver-Os: "15"
+      X-Hwid: %s
+      X-Real-Ip: 192.168.1.1
+      X-Forwarded-For: 192.168.1.1
 
 refresh_interval: 6h
 cache_file: %s
@@ -129,6 +140,12 @@ data_dir: %s
 log_level: info
 `
 
+func generateHWID() string {
+	b := make([]byte, 8)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
 func buildUseConfig(input string, isSub bool, outPath string) string {
 	dir := filepath.Dir(outPath)
 	if outPath == "" {
@@ -137,7 +154,7 @@ func buildUseConfig(input string, isSub bool, outPath string) string {
 	cacheFile := filepath.Join(dir, "cache.json")
 	dataDir := dir
 	if isSub {
-		return fmt.Sprintf(subConfigTemplate, input, cacheFile, dataDir)
+		return fmt.Sprintf(subConfigTemplate, input, generateHWID(), cacheFile, dataDir)
 	}
 	return fmt.Sprintf(linkConfigTemplate, input, cacheFile, dataDir)
 }

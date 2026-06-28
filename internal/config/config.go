@@ -28,9 +28,10 @@ type ListenConfig struct {
 }
 
 type SubscriptionConfig struct {
-	URL       string `yaml:"url"`
-	Name      string `yaml:"name"`
-	UserAgent string `yaml:"user_agent"`
+	URL       string            `yaml:"url"`
+	Name      string            `yaml:"name"`
+	UserAgent string            `yaml:"user_agent"`
+	Headers   map[string]string `yaml:"headers,omitempty"`
 }
 
 func (c *Config) Defaults() {
