@@ -11,14 +11,13 @@ import (
 
 // ClientConfig is the top-level xray JSON config for client (outbound proxy) mode.
 type ClientConfig struct {
-	Log         LogConfig          `json:"log,omitempty"`
-	Stats       *struct{}          `json:"stats,omitempty"`
-	API         *APIConfig         `json:"api,omitempty"`
-	Policy      *PolicyConfig      `json:"policy,omitempty"`
-	Inbounds    []InboundConfig    `json:"inbounds"`
-	Outbounds   []OutboundConfig   `json:"outbounds"`
-	Routing     RoutingConfig      `json:"routing"`
-	Observatory *ObservatoryConfig `json:"observatory,omitempty"`
+	Log       LogConfig        `json:"log,omitempty"`
+	Stats     *struct{}        `json:"stats,omitempty"`
+	API       *APIConfig       `json:"api,omitempty"`
+	Policy    *PolicyConfig    `json:"policy,omitempty"`
+	Inbounds  []InboundConfig  `json:"inbounds"`
+	Outbounds []OutboundConfig `json:"outbounds"`
+	Routing   RoutingConfig    `json:"routing"`
 }
 
 type LogConfig struct {
@@ -98,41 +97,17 @@ type GRPCSettingsConfig struct {
 }
 
 type RoutingConfig struct {
-	DomainStrategy string          `json:"domainStrategy,omitempty"`
-	Rules          []RoutingRule   `json:"rules,omitempty"`
-	Balancers      []BalancerConfig `json:"balancers,omitempty"`
+	DomainStrategy string        `json:"domainStrategy,omitempty"`
+	Rules          []RoutingRule `json:"rules,omitempty"`
 }
 
 type RoutingRule struct {
 	Type        string   `json:"type"`
 	InboundTag  []string `json:"inboundTag,omitempty"`
 	OutboundTag string   `json:"outboundTag,omitempty"`
-	BalancerTag string   `json:"balancerTag,omitempty"`
 	IP          []string `json:"ip,omitempty"`
 	Network     string   `json:"network,omitempty"`
 	RuleTag     string   `json:"ruleTag,omitempty"`
-}
-
-type BalancerConfig struct {
-	Tag      string          `json:"tag"`
-	Selector []string        `json:"selector"`
-	Strategy BalancerStrategy `json:"strategy"`
-}
-
-type BalancerStrategy struct {
-	Type     string                   `json:"type"`
-	Settings *BalancerStrategySettings `json:"settings,omitempty"`
-}
-
-type BalancerStrategySettings struct {
-	AliveCount int `json:"alive,omitempty"`
-}
-
-type ObservatoryConfig struct {
-	SubjectSelector   []string `json:"subjectSelector"`
-	ProbeURL          string   `json:"probeUrl"`
-	ProbeInterval     string   `json:"probeInterval"`
-	EnableConcurrency bool     `json:"enableConcurrency"`
 }
 
 // Protocol-specific outbound settings
@@ -186,17 +161,19 @@ type ssServer struct {
 
 // Build constructs a complete client-mode xray config from parsed proxy links.
 // httpListen and socks5Listen are "host:port" strings. apiPort is the dynamically
-// allocated port for the internal stats API (not exposed to users).
-func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort int, logLevel string) (*ClientConfig, error) {
+// allocated port for the internal stats API. proxyIdx selects which proxy outbound
+// (0-based among valid links) receives all traffic; it is wrapped modulo the count
+// of valid proxies. Returns the config and the number of valid proxy outbounds.
+func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort int, logLevel string, proxyIdx int) (*ClientConfig, int, error) {
 	httpHost, httpPortStr, err := net.SplitHostPort(httpListen)
 	if err != nil {
-		return nil, fmt.Errorf("invalid http listen %q: %w", httpListen, err)
+		return nil, 0, fmt.Errorf("invalid http listen %q: %w", httpListen, err)
 	}
 	httpPort, _ := strconv.Atoi(httpPortStr)
 
 	socks5Host, socks5PortStr, err := net.SplitHostPort(socks5Listen)
 	if err != nil {
-		return nil, fmt.Errorf("invalid socks5 listen %q: %w", socks5Listen, err)
+		return nil, 0, fmt.Errorf("invalid socks5 listen %q: %w", socks5Listen, err)
 	}
 	socks5Port, _ := strconv.Atoi(socks5PortStr)
 
@@ -245,12 +222,23 @@ func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort int
 		{Tag: "direct", Protocol: "freedom"},
 		{Tag: "block", Protocol: "blackhole"},
 	}
-	for i, l := range links {
-		ob, err := linkToOutbound(l, i)
+	// Proxy outbounds use sequential indices so proxy-0, proxy-1, ... map cleanly
+	// to valid links regardless of how many links are malformed or unsupported.
+	proxyCount := 0
+	for _, l := range links {
+		ob, err := linkToOutbound(l, proxyCount)
 		if err != nil {
-			continue // skip unsupported/malformed links
+			continue
 		}
 		outbounds = append(outbounds, ob)
+		proxyCount++
+	}
+
+	// All traffic is funnelled to a single active proxy. No balancer, no active probing.
+	// On failure the daemon rebuilds the config with the next proxyIdx (failover).
+	activeTag := "block"
+	if proxyCount > 0 {
+		activeTag = fmt.Sprintf("proxy-%d", proxyIdx%proxyCount)
 	}
 
 	cfg := &ClientConfig{
@@ -290,29 +278,13 @@ func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort int
 				{
 					Type:        "field",
 					Network:     "tcp,udp",
-					BalancerTag: "main-balancer",
+					OutboundTag: activeTag,
 				},
 			},
-			Balancers: []BalancerConfig{
-				{
-					Tag:      "main-balancer",
-					Selector: []string{"proxy-"},
-					Strategy: BalancerStrategy{
-						Type:     "leastload",
-						Settings: &BalancerStrategySettings{AliveCount: 3},
-					},
-				},
-			},
-		},
-		Observatory: &ObservatoryConfig{
-			SubjectSelector:   []string{"proxy-"},
-			ProbeURL:          "https://connectivitycheck.gstatic.com/generate_204",
-			ProbeInterval:     "30s",
-			EnableConcurrency: false,
 		},
 	}
 
-	return cfg, nil
+	return cfg, proxyCount, nil
 }
 
 func linkToOutbound(l *link.ProxyLink, idx int) (OutboundConfig, error) {

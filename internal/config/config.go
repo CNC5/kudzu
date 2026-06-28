@@ -10,16 +10,15 @@ import (
 )
 
 type Config struct {
-	XrayBinary               string               `yaml:"xray_binary"`
-	XrayVersion              string               `yaml:"xray_version"`
-	Listen                   ListenConfig         `yaml:"listen"`
-	Subscriptions            []SubscriptionConfig `yaml:"subscriptions"`
-	RefreshInterval          time.Duration        `yaml:"refresh_interval"`
-	CacheFile                string               `yaml:"cache_file"`
-	ObservatoryCheckInterval time.Duration        `yaml:"observatory_check_interval"`
-	StallDetectionWindow     int                  `yaml:"stall_detection_window"`
-	LogLevel                 string               `yaml:"log_level"`
-	DataDir                  string               `yaml:"data_dir"`
+	XrayBinary           string               `yaml:"xray_binary"`
+	XrayVersion          string               `yaml:"xray_version"`
+	Listen               ListenConfig         `yaml:"listen"`
+	Subscriptions        []SubscriptionConfig `yaml:"subscriptions"`
+	RefreshInterval      time.Duration        `yaml:"refresh_interval"`
+	CacheFile            string               `yaml:"cache_file"`
+	StallDetectionWindow int                  `yaml:"stall_detection_window"`
+	LogLevel             string               `yaml:"log_level"`
+	DataDir              string               `yaml:"data_dir"`
 }
 
 type ListenConfig struct {
@@ -42,9 +41,6 @@ func (c *Config) Defaults() {
 	}
 	if c.CacheFile == "" {
 		c.CacheFile = "./kudzu-cache.json"
-	}
-	if c.ObservatoryCheckInterval == 0 {
-		c.ObservatoryCheckInterval = 60 * time.Second
 	}
 	if c.StallDetectionWindow == 0 {
 		c.StallDetectionWindow = 50

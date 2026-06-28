@@ -14,7 +14,6 @@ import (
 const StatsAPITag = "__xray_api__"
 
 const statsRPCMethod = "/v2ray.core.app.stats.command.StatsService/QueryStats"
-const observatoryRPCMethod = "/v2ray.core.app.observatory.command.ObservatoryService/GetOutboundStatus"
 
 // rawBytesCodec passes []byte through grpc.Invoke unchanged. Named "proto" so
 // xray's gRPC server accepts the Content-Type header.
@@ -227,98 +226,4 @@ func statTag(name string) string {
 		return name
 	}
 	return parts[1]
-}
-
-// OutboundStatus is the health result for one observed outbound.
-type OutboundStatus struct {
-	Tag   string
-	Alive bool
-	RTTMs int64
-}
-
-// QueryObservatory calls xray's GetOutboundStatus RPC and returns health for all
-// observed outbounds. Uses the same rawBytesCodec trick as QueryStats.
-func QueryObservatory(ctx context.Context, conn *grpc.ClientConn) ([]OutboundStatus, error) {
-	req := []byte{}
-	var respBytes []byte
-	tctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	err := conn.Invoke(tctx, observatoryRPCMethod, req, &respBytes,
-		grpc.ForceCodec(rawBytesCodec{}),
-	)
-	if err != nil {
-		return nil, err
-	}
-	return decodeObservatoryResponse(respBytes), nil
-}
-
-// decodeObservatoryResponse decodes GetOutboundStatusResponse.
-// Schema: message GetOutboundStatusResponse { repeated ObservationResult status = 1; }
-func decodeObservatoryResponse(b []byte) []OutboundStatus {
-	var results []OutboundStatus
-	for len(b) > 0 {
-		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 {
-			break
-		}
-		b = b[n:]
-		if num == 1 && typ == protowire.BytesType {
-			sub, n2 := protowire.ConsumeBytes(b)
-			if n2 < 0 {
-				break
-			}
-			b = b[n2:]
-			results = append(results, decodeObservationResult(sub))
-			continue
-		}
-		n2 := protowire.ConsumeFieldValue(num, typ, b)
-		if n2 < 0 {
-			break
-		}
-		b = b[n2:]
-	}
-	return results
-}
-
-// decodeObservationResult decodes one ObservationResult message.
-// Field 1: outbound_tag (bytes), field 3: alive (varint bool), field 4: delay ms (varint).
-func decodeObservationResult(b []byte) OutboundStatus {
-	var s OutboundStatus
-	for len(b) > 0 {
-		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 {
-			break
-		}
-		b = b[n:]
-		switch {
-		case num == 1 && typ == protowire.BytesType:
-			v, n2 := protowire.ConsumeBytes(b)
-			if n2 < 0 {
-				return s
-			}
-			s.Tag = string(v)
-			b = b[n2:]
-		case num == 3 && typ == protowire.VarintType:
-			v, n2 := protowire.ConsumeVarint(b)
-			if n2 < 0 {
-				return s
-			}
-			s.Alive = v != 0
-			b = b[n2:]
-		case num == 4 && typ == protowire.VarintType:
-			v, n2 := protowire.ConsumeVarint(b)
-			if n2 < 0 {
-				return s
-			}
-			s.RTTMs = int64(v)
-			b = b[n2:]
-		default:
-			n2 := protowire.ConsumeFieldValue(num, typ, b)
-			if n2 < 0 {
-				return s
-			}
-			b = b[n2:]
-		}
-	}
-	return s
 }

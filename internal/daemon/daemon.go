@@ -8,18 +8,17 @@ import (
 	"kudzu/internal/xray"
 	"log/slog"
 	"net"
-	"strings"
+	"sync/atomic"
 	"time"
-
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 )
 
 type Daemon struct {
-	cfg     *config.Config
-	sub     *subscription.Manager
-	xraymgr *xray.Manager
-	apiPort int
+	cfg            *config.Config
+	sub            *subscription.Manager
+	xraymgr        *xray.Manager
+	apiPort        int
+	activeProxyIdx atomic.Int32 // read by connectionMonitor goroutine, written by main loop
+	proxyCount     int          // only accessed by main loop
 }
 
 func New(cfg *config.Config) *Daemon {
@@ -58,19 +57,26 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if err := d.applyProxies(ctx); err != nil {
 		return fmt.Errorf("initial xray apply: %w", err)
 	}
-	_ = links // used via sub.Current() inside applyProxies
+	_ = links // consumed via sub.Current() inside applyProxies
 
 	refreshCh := make(chan struct{}, 1)
+	failoverCh := make(chan struct{}, 1)
+
 	triggerRefresh := func() {
 		select {
 		case refreshCh <- struct{}{}:
 		default:
 		}
 	}
+	triggerFailover := func() {
+		select {
+		case failoverCh <- struct{}{}:
+		default:
+		}
+	}
 
 	go d.refreshLoop(ctx, triggerRefresh)
-	go d.stallDetector(ctx, triggerRefresh)
-	go d.observatoryPoller(ctx, triggerRefresh)
+	go d.connectionMonitor(ctx, triggerFailover)
 
 	for {
 		select {
@@ -78,6 +84,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			slog.Info("shutting down kudzu")
 			d.xraymgr.Stop()
 			return nil
+
 		case <-refreshCh:
 			slog.Info("subscription refresh triggered")
 			refreshCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
@@ -91,8 +98,23 @@ func (d *Daemon) Run(ctx context.Context) error {
 				slog.Warn("no proxy links after refresh, keeping current config")
 				continue
 			}
+			d.activeProxyIdx.Store(0)
 			if err := d.applyProxies(ctx); err != nil {
 				slog.Error("failed to apply refreshed proxy config", "err", err)
+			}
+
+		case <-failoverCh:
+			next := int(d.activeProxyIdx.Load()) + 1
+			if d.proxyCount == 0 || next >= d.proxyCount {
+				slog.Warn("all proxies exhausted, triggering subscription refresh")
+				d.activeProxyIdx.Store(0)
+				triggerRefresh()
+			} else {
+				slog.Warn("proxy failure detected, failing over", "proxy_idx", next)
+				d.activeProxyIdx.Store(int32(next))
+				if err := d.applyProxies(ctx); err != nil {
+					slog.Error("failover apply failed", "err", err)
+				}
 			}
 		}
 	}
@@ -100,11 +122,17 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 func (d *Daemon) applyProxies(ctx context.Context) error {
 	links := d.sub.Current()
-	slog.Info("building xray config", "proxy_count", len(links))
+	idx := int(d.activeProxyIdx.Load())
+	slog.Info("building xray config", "proxy_links", len(links), "active_idx", idx)
 
-	cfg, err := xray.Build(links, d.cfg.Listen.HTTP, d.cfg.Listen.SOCKS5, d.apiPort, d.cfg.LogLevel)
+	cfg, proxyCount, err := xray.Build(links, d.cfg.Listen.HTTP, d.cfg.Listen.SOCKS5, d.apiPort, d.cfg.LogLevel, idx)
 	if err != nil {
 		return err
+	}
+	d.proxyCount = proxyCount
+	// Clamp idx in case it went out of range (e.g. after subscription shrinks)
+	if proxyCount > 0 && idx >= proxyCount {
+		d.activeProxyIdx.Store(0)
 	}
 	return d.xraymgr.Apply(cfg, d.apiPort, 5*time.Second)
 }
@@ -123,16 +151,34 @@ func (d *Daemon) refreshLoop(ctx context.Context, triggerRefresh func()) {
 	}
 }
 
-func (d *Daemon) stallDetector(ctx context.Context, triggerRefresh func()) {
+// connectionMonitor watches xray's per-outbound traffic stats passively and triggers
+// failover when the active proxy shows signs of a TCP block:
+//
+//   - Stall: inbound is active but the active proxy carries zero bytes in both
+//     directions for stall_detection_window consecutive polls (~100ms each).
+//
+//   - RST/freeze: the active proxy has outbound uplink bytes going out but
+//     zero downlink (no response) for rstThreshold consecutive polls. This
+//     distinguishes the GFW RST/null-route pattern from a simple idle period.
+func (d *Daemon) connectionMonitor(ctx context.Context, triggerFailover func()) {
+	const (
+		inboundDecay = 10 // polls without inbound before treating link as idle
+		rstThreshold = 30 // ~3s: uplink flowing but downlink dead → RST/block
+	)
+
 	samples := d.xraymgr.StatsSamples()
 
-	type windowEntry struct {
-		zeroCounts int
+	var (
+		prevActiveTag   string
+		stallCount      int
+		rstCount        int
+		inboundIdlePoll int
+	)
+
+	reset := func() {
+		stallCount = 0
+		rstCount = 0
 	}
-	outboundWindow := make(map[string]*windowEntry)
-	inboundActive := false
-	pollsSinceInbound := 0
-	const inboundDecayPolls = 10
 
 	for {
 		select {
@@ -142,100 +188,61 @@ func (d *Daemon) stallDetector(ctx context.Context, triggerRefresh func()) {
 			if !ok {
 				return
 			}
+
+			activeTag := fmt.Sprintf("proxy-%d", d.activeProxyIdx.Load())
+			if activeTag != prevActiveTag {
+				reset()
+				prevActiveTag = activeTag
+			}
+
+			var inboundBytes, proxyUplink, proxyDownlink int64
 			for _, entry := range batch {
-				if (entry.Tag == "http-in" || entry.Tag == "socks-in") && entry.DeltaBytes > 0 {
-					inboundActive = true
-					pollsSinceInbound = 0
-				}
-				if strings.HasPrefix(entry.Tag, "proxy-") {
-					we, exists := outboundWindow[entry.Tag]
-					if !exists {
-						we = &windowEntry{}
-						outboundWindow[entry.Tag] = we
-					}
-					if entry.DeltaBytes > 0 {
-						we.zeroCounts = 0
-					} else {
-						we.zeroCounts++
-					}
+				switch {
+				case entry.Tag == "http-in" || entry.Tag == "socks-in":
+					inboundBytes += entry.DeltaBytes
+				case entry.Tag == activeTag && entry.Direction == "outbound_uplink":
+					proxyUplink += entry.DeltaBytes
+				case entry.Tag == activeTag && entry.Direction == "outbound_downlink":
+					proxyDownlink += entry.DeltaBytes
 				}
 			}
 
-			if inboundActive {
-				pollsSinceInbound++
-				if pollsSinceInbound > inboundDecayPolls {
-					inboundActive = false
-				}
+			if inboundBytes > 0 {
+				inboundIdlePoll = 0
+			} else {
+				inboundIdlePoll++
 			}
-
-			if !inboundActive || len(outboundWindow) == 0 {
+			if inboundIdlePoll >= inboundDecay {
+				// No user traffic; clear counters so we don't false-trip on resumption.
+				reset()
 				continue
 			}
 
-			allStalled := true
-			for _, we := range outboundWindow {
-				if we.zeroCounts < d.cfg.StallDetectionWindow {
-					allStalled = false
-					break
-				}
+			// Classify the proxy's behaviour this poll.
+			if proxyDownlink > 0 {
+				// Response received: proxy is healthy.
+				reset()
+			} else if proxyUplink > 0 {
+				// Sending to proxy but getting nothing back — RST/block candidate.
+				rstCount++
+				stallCount = 0
+			} else {
+				// Both directions silent while user is active — stall/freeze candidate.
+				stallCount++
+				rstCount = 0
 			}
-			if allStalled {
-				slog.Warn("stall detected: all proxy outbounds idle while inbound active, triggering refresh")
-				for _, we := range outboundWindow {
-					we.zeroCounts = 0
-				}
-				inboundActive = false
-				triggerRefresh()
-			}
-		}
-	}
-}
 
-func (d *Daemon) observatoryPoller(ctx context.Context, triggerRefresh func()) {
-	// Wait briefly for xray to start up before polling
-	select {
-	case <-ctx.Done():
-		return
-	case <-time.After(5 * time.Second):
-	}
-
-	conn, err := grpc.NewClient(
-		fmt.Sprintf("127.0.0.1:%d", d.apiPort),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
-	if err != nil {
-		slog.Warn("observatory: failed to create gRPC conn", "err", err)
-		return
-	}
-	defer conn.Close()
-
-	ticker := time.NewTicker(d.cfg.ObservatoryCheckInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			statuses, err := xray.QueryObservatory(ctx, conn)
-			if err != nil {
-				slog.Debug("observatory query failed", "err", err)
-				continue
-			}
-			proxyCount := 0
-			aliveCount := 0
-			for _, s := range statuses {
-				if strings.HasPrefix(s.Tag, "proxy-") {
-					proxyCount++
-					if s.Alive {
-						aliveCount++
-					}
-				}
-			}
-			slog.Debug("observatory status", "total", proxyCount, "alive", aliveCount)
-			if proxyCount > 0 && aliveCount == 0 {
-				slog.Warn("observatory: all proxies dead, triggering subscription refresh")
-				triggerRefresh()
+			stallThreshold := d.cfg.StallDetectionWindow
+			if stallCount >= stallThreshold {
+				slog.Warn("stall detected on active proxy, triggering failover",
+					"tag", activeTag, "polls", stallCount)
+				reset()
+				triggerFailover()
+			} else if rstCount >= rstThreshold {
+				slog.Warn("RST/block detected on active proxy, triggering failover",
+					"tag", activeTag, "polls", rstCount)
+				reset()
+				triggerFailover()
 			}
 		}
 	}

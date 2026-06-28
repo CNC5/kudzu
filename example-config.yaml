@@ -16,7 +16,6 @@ refresh_interval: 6h
 cache_file: ./kudzu-cache.json
 data_dir: .
 
-observatory_check_interval: 60s
 stall_detection_window: 50
 
 log_level: info
