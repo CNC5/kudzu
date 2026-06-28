@@ -38,6 +38,9 @@ func (c *Config) Defaults() {
 	if c.XrayBinary == "" {
 		c.XrayBinary = "./xray-bin"
 	}
+	if c.XrayVersion == "" {
+		c.XrayVersion = "v25.9.11"
+	}
 	if c.RefreshInterval == 0 {
 		c.RefreshInterval = 24 * time.Hour
 	}
