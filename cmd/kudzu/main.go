@@ -30,18 +30,21 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "commands:")
 	fmt.Fprintln(os.Stderr, "  run                start the proxy manager daemon")
 	fmt.Fprintln(os.Stderr, "  bootstrap docker   configure Docker to use kudzu")
+	fmt.Fprintln(os.Stderr, "  bootstrap systemd  install binary, config, and systemd unit")
 	fmt.Fprintln(os.Stderr, "  runtime            OCI runtime shim (registered as Docker runtime)")
 }
 
 func bootstrapCmd(args []string) {
 	if len(args) < 1 {
 		fmt.Fprintln(os.Stderr, "usage: kudzu bootstrap <target>")
-		fmt.Fprintln(os.Stderr, "  targets: docker")
+		fmt.Fprintln(os.Stderr, "  targets: docker, systemd")
 		os.Exit(1)
 	}
 	switch args[0] {
 	case "docker":
 		bootstrapDockerCmd(args[1:])
+	case "systemd":
+		bootstrapSystemdCmd(args[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown bootstrap target: %s\n", args[0])
 		os.Exit(1)
