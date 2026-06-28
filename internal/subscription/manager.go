@@ -17,11 +17,12 @@ import (
 )
 
 type Manager struct {
-	subs      []config.SubscriptionConfig
-	cacheFile string
-	client    *http.Client
-	mu        sync.RWMutex
-	links     []*link.ProxyLink
+	subs       []config.SubscriptionConfig
+	cacheFile  string
+	client     *http.Client
+	mu         sync.RWMutex
+	links      []*link.ProxyLink
+	extraLinks []*link.ProxyLink // from config.Links, always included
 }
 
 type Cache struct {
@@ -29,12 +30,14 @@ type Cache struct {
 	Links     []string  `json:"links"`
 }
 
-func New(subs []config.SubscriptionConfig, cacheFile string) *Manager {
+func New(subs []config.SubscriptionConfig, cacheFile string, links []string) *Manager {
 	m := &Manager{
-		subs:      subs,
-		cacheFile: cacheFile,
-		client:    &http.Client{Timeout: 30 * time.Second},
+		subs:       subs,
+		cacheFile:  cacheFile,
+		client:     &http.Client{Timeout: 30 * time.Second},
+		extraLinks: link.ParseLinks(links),
 	}
+	m.links = m.extraLinks
 	if err := m.loadCache(); err != nil {
 		slog.Debug("no subscription cache loaded", "err", err)
 	}
@@ -44,9 +47,7 @@ func New(subs []config.SubscriptionConfig, cacheFile string) *Manager {
 func (m *Manager) Current() []*link.ProxyLink {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	out := make([]*link.ProxyLink, len(m.links))
-	copy(out, m.links)
-	return out
+	return mergeWithExtra(m.extraLinks, m.links)
 }
 
 func (m *Manager) Refresh(ctx context.Context) ([]*link.ProxyLink, error) {
@@ -77,7 +78,7 @@ func (m *Manager) Refresh(ctx context.Context) ([]*link.ProxyLink, error) {
 		}
 		slog.Info("subscription fetched", "name", m.subs[i].Name, "count", len(r.links))
 		for _, l := range r.links {
-			key := fmt.Sprintf("%s:%s:%d:%s", l.Protocol, l.Host, l.Port, l.User)
+			key := linkKey(l)
 			if !seen[key] {
 				seen[key] = true
 				merged = append(merged, l)
@@ -85,9 +86,11 @@ func (m *Manager) Refresh(ctx context.Context) ([]*link.ProxyLink, error) {
 		}
 	}
 
-	if len(merged) == 0 && len(errs) == len(m.subs) {
+	if len(merged) == 0 && len(errs) == len(m.subs) && len(m.subs) > 0 {
 		return nil, fmt.Errorf("all subscriptions failed: %s", strings.Join(errs, "; "))
 	}
+
+	combined := mergeWithExtra(m.extraLinks, merged)
 
 	if len(merged) > 0 {
 		if err := m.saveCache(merged); err != nil {
@@ -98,7 +101,38 @@ func (m *Manager) Refresh(ctx context.Context) ([]*link.ProxyLink, error) {
 		m.mu.Unlock()
 	}
 
-	return merged, nil
+	return combined, nil
+}
+
+// mergeWithExtra prepends extra links to base, deduplicating by linkKey.
+// Extra links take precedence (appear first, duplicates in base are dropped).
+func mergeWithExtra(extra, base []*link.ProxyLink) []*link.ProxyLink {
+	if len(extra) == 0 {
+		out := make([]*link.ProxyLink, len(base))
+		copy(out, base)
+		return out
+	}
+	seen := make(map[string]bool, len(extra))
+	out := make([]*link.ProxyLink, 0, len(extra)+len(base))
+	for _, l := range extra {
+		k := linkKey(l)
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, l)
+		}
+	}
+	for _, l := range base {
+		k := linkKey(l)
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func linkKey(l *link.ProxyLink) string {
+	return fmt.Sprintf("%s:%s:%d:%s", l.Protocol, l.Host, l.Port, l.User)
 }
 
 func (m *Manager) fetchOne(ctx context.Context, sub config.SubscriptionConfig) ([]*link.ProxyLink, error) {
@@ -130,14 +164,12 @@ func (m *Manager) fetchOne(ctx context.Context, sub config.SubscriptionConfig) (
 }
 
 func (m *Manager) decode(body []byte) []*link.ProxyLink {
-	// Try base64-decode first (most common subscription format)
 	if decoded, err := looseBase64(strings.TrimSpace(string(body))); err == nil {
 		lines := splitLines(string(decoded))
 		if links := link.ParseLinks(lines); len(links) > 0 {
 			return links
 		}
 	}
-	// Fall back to plain newline-separated links
 	return link.ParseLinks(splitLines(string(body)))
 }
 

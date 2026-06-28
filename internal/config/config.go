@@ -14,6 +14,7 @@ type Config struct {
 	XrayVersion          string               `yaml:"xray_version"`
 	Listen               ListenConfig         `yaml:"listen"`
 	Subscriptions        []SubscriptionConfig `yaml:"subscriptions"`
+	Links                []string             `yaml:"links,omitempty"`
 	RefreshInterval      time.Duration        `yaml:"refresh_interval"`
 	CacheFile            string               `yaml:"cache_file"`
 	StallDetectionWindow int                  `yaml:"stall_detection_window"`
@@ -60,8 +61,8 @@ func (c *Config) Defaults() {
 }
 
 func (c *Config) Validate() error {
-	if len(c.Subscriptions) == 0 {
-		return fmt.Errorf("at least one subscription is required")
+	if len(c.Subscriptions) == 0 && len(c.Links) == 0 {
+		return fmt.Errorf("at least one subscription or link is required")
 	}
 	for _, addr := range []string{c.Listen.HTTP, c.Listen.SOCKS5} {
 		if _, _, err := net.SplitHostPort(addr); err != nil {

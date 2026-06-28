@@ -3,18 +3,28 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"kudzu/internal/config"
 	"kudzu/internal/daemon"
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 )
 
 func runCmd(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
-	configPath := fs.String("config", "config.yaml", "path to config file")
+	configPath := fs.String("config", "", "path to config file")
 	fs.Parse(args)
+
+	if *configPath == "" {
+		*configPath = discoverConfig()
+	}
+	if *configPath == "" {
+		fmt.Fprintln(os.Stderr, "error: no config file found; use --config or run: kudzu use <subscription-url>")
+		os.Exit(1)
+	}
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
@@ -45,6 +55,19 @@ func runCmd(args []string) {
 		slog.Error("daemon error", "err", err)
 		os.Exit(1)
 	}
+}
+
+func discoverConfig() string {
+	candidates := []string{"/etc/kudzu/config.yaml"}
+	if home, err := os.UserHomeDir(); err == nil {
+		candidates = append(candidates, filepath.Join(home, ".config", "kudzu", "config.yaml"))
+	}
+	for _, p := range candidates {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
 }
 
 func setupLogging(level string) {

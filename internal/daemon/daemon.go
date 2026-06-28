@@ -24,7 +24,7 @@ type Daemon struct {
 func New(cfg *config.Config) *Daemon {
 	return &Daemon{
 		cfg:     cfg,
-		sub:     subscription.New(cfg.Subscriptions, cfg.CacheFile),
+		sub:     subscription.New(cfg.Subscriptions, cfg.CacheFile, cfg.Links),
 		xraymgr: xray.NewManager(cfg.XrayBinary, cfg.XrayVersion),
 	}
 }

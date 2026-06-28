@@ -13,6 +13,8 @@ func main() {
 	switch os.Args[1] {
 	case "run":
 		runCmd(os.Args[2:])
+	case "use":
+		useCmd(os.Args[2:])
 	case "bootstrap":
 		bootstrapCmd(os.Args[2:])
 	case "runtime":
@@ -29,6 +31,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "commands:")
 	fmt.Fprintln(os.Stderr, "  run                start the proxy manager daemon")
+	fmt.Fprintln(os.Stderr, "  use <url>          configure from subscription URL or proxy link")
 	fmt.Fprintln(os.Stderr, "  bootstrap docker   configure Docker to use kudzu")
 	fmt.Fprintln(os.Stderr, "  bootstrap systemd  install binary, config, and systemd unit")
 	fmt.Fprintln(os.Stderr, "  runtime            OCI runtime shim (registered as Docker runtime)")
