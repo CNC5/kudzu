@@ -1,0 +1,93 @@
+package config
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+type Config struct {
+	XrayBinary               string               `yaml:"xray_binary"`
+	XrayVersion              string               `yaml:"xray_version"`
+	Listen                   ListenConfig         `yaml:"listen"`
+	Subscriptions            []SubscriptionConfig `yaml:"subscriptions"`
+	RefreshInterval          time.Duration        `yaml:"refresh_interval"`
+	CacheFile                string               `yaml:"cache_file"`
+	ObservatoryCheckInterval time.Duration        `yaml:"observatory_check_interval"`
+	StallDetectionWindow     int                  `yaml:"stall_detection_window"`
+	LogLevel                 string               `yaml:"log_level"`
+	DataDir                  string               `yaml:"data_dir"`
+}
+
+type ListenConfig struct {
+	HTTP   string `yaml:"http"`
+	SOCKS5 string `yaml:"socks5"`
+}
+
+type SubscriptionConfig struct {
+	URL       string `yaml:"url"`
+	Name      string `yaml:"name"`
+	UserAgent string `yaml:"user_agent"`
+}
+
+func (c *Config) Defaults() {
+	if c.XrayBinary == "" {
+		c.XrayBinary = "./xray-bin"
+	}
+	if c.RefreshInterval == 0 {
+		c.RefreshInterval = 24 * time.Hour
+	}
+	if c.CacheFile == "" {
+		c.CacheFile = "./kudzu-cache.json"
+	}
+	if c.ObservatoryCheckInterval == 0 {
+		c.ObservatoryCheckInterval = 60 * time.Second
+	}
+	if c.StallDetectionWindow == 0 {
+		c.StallDetectionWindow = 50
+	}
+	if c.LogLevel == "" {
+		c.LogLevel = "info"
+	}
+	if c.DataDir == "" {
+		c.DataDir = "."
+	}
+	if c.Listen.HTTP == "" {
+		c.Listen.HTTP = "127.0.0.1:8080"
+	}
+	if c.Listen.SOCKS5 == "" {
+		c.Listen.SOCKS5 = "127.0.0.1:1080"
+	}
+}
+
+func (c *Config) Validate() error {
+	if len(c.Subscriptions) == 0 {
+		return fmt.Errorf("at least one subscription is required")
+	}
+	for _, addr := range []string{c.Listen.HTTP, c.Listen.SOCKS5} {
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			return fmt.Errorf("invalid listen address %q: %w", addr, err)
+		}
+	}
+	return nil
+}
+
+func Load(path string) (*Config, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	var cfg Config
+	dec := yaml.NewDecoder(f)
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	cfg.Defaults()
+	return &cfg, nil
+}

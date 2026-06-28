@@ -1,0 +1,22 @@
+xray_binary: ./xray-bin
+xray_version: v25.9.11
+
+listen:
+  http: "127.0.0.1:8080"
+  socks5: "127.0.0.1:1080"
+
+subscriptions:
+  - name: provider-a
+    url: "https://example.com/sub/your-token-here"
+  - name: provider-b
+    url: "https://raw.githubusercontent.com/user/repo/main/sub.txt"
+    user_agent: "ClashMeta/1.0"
+
+refresh_interval: 6h
+cache_file: ./kudzu-cache.json
+data_dir: .
+
+observatory_check_interval: 60s
+stall_detection_window: 50
+
+log_level: info
