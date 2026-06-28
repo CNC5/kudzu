@@ -1,0 +1,211 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"kudzu/internal/config"
+	"net"
+	"os"
+	"path/filepath"
+)
+
+const (
+	daemonJSONPath  = "/etc/docker/daemon.json"
+	runtimeConfPath = "/etc/kudzu/runtime.json"
+	runtimeBinPath  = "/usr/local/bin/kudzu-runtime"
+	dockerBridgeGW  = "172.17.0.1"
+)
+
+func bootstrapDockerCmd(args []string) {
+	fs := flag.NewFlagSet("bootstrap docker", flag.ExitOnError)
+	configPath := fs.String("config", "config.yaml", "path to kudzu config file")
+	fs.Parse(args)
+
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: failed to load kudzu config %q: %v\n", *configPath, err)
+		os.Exit(1)
+	}
+
+	httpHost, httpPort, err := net.SplitHostPort(cfg.Listen.HTTP)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: invalid http listen address %q: %v\n", cfg.Listen.HTTP, err)
+		os.Exit(1)
+	}
+	socks5Host, socks5Port, err := net.SplitHostPort(cfg.Listen.SOCKS5)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: invalid socks5 listen address %q: %v\n", cfg.Listen.SOCKS5, err)
+		os.Exit(1)
+	}
+
+	// Resolve addresses for two audiences:
+	//   daemonHTTP  — used by the Docker daemon itself (runs on host → loopback is fine)
+	//   containerHTTP / containerSocks5 — used by containers (must reach host via bridge GW)
+	daemonHTTP := net.JoinHostPort(hostAddr(httpHost), httpPort)
+	containerHTTP := net.JoinHostPort(containerAddr(httpHost), httpPort)
+	containerSocks5 := net.JoinHostPort(containerAddr(socks5Host), socks5Port)
+
+	ipS := net.ParseIP(socks5Host)
+	if ipS != nil && ipS.IsLoopback() {
+		fmt.Fprintf(os.Stderr, "warning: kudzu SOCKS5 is bound to %s — containers cannot reach it.\n", cfg.Listen.SOCKS5)
+		fmt.Fprintf(os.Stderr, "         Change listen.socks5 to 0.0.0.0:%s or %s:%s for transparent proxy to work.\n\n", socks5Port, dockerBridgeGW, socks5Port)
+	}
+
+	if err := writeDaemonJSON(daemonHTTP, containerHTTP); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+
+	if err := writeDockerConfigJSON(containerHTTP); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+
+	if err := writeRuntimeConf(containerSocks5); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Println("Done. Next steps:")
+	fmt.Println("")
+	fmt.Println("  1. Copy kudzu-runtime to", runtimeBinPath)
+	fmt.Println("     sudo cp kudzu-runtime", runtimeBinPath)
+	fmt.Println("")
+	fmt.Println("  2. Restart Docker to pick up the new runtime:")
+	fmt.Println("     sudo systemctl restart docker")
+	fmt.Println("")
+	fmt.Println("  3. Use the runtime for any container:")
+	fmt.Println("     docker run --runtime=kudzu -e KUDZU_PROXY=true <image>")
+}
+
+// hostAddr maps a listen bind address to the address the Docker daemon (a host
+// process) should use to reach kudzu.
+// 0.0.0.0 → 127.0.0.1 (loopback is fine for host processes)
+// anything else → unchanged
+func hostAddr(host string) string {
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		return "127.0.0.1"
+	}
+	return host
+}
+
+// containerAddr maps a listen bind address to one reachable from inside Docker
+// containers via the default bridge gateway.
+// 0.0.0.0 or 127.x → dockerBridgeGW
+// anything else → unchanged
+func containerAddr(host string) string {
+	ip := net.ParseIP(host)
+	if ip != nil && (ip.IsUnspecified() || ip.IsLoopback()) {
+		return dockerBridgeGW
+	}
+	return host
+}
+
+// writeDaemonJSON merges kudzu runtime and proxy settings into /etc/docker/daemon.json.
+// daemonHTTP is used for the daemon's own pulls; it's a host-reachable address.
+// containerHTTP is written to the proxies block that is forwarded to containers.
+func writeDaemonJSON(daemonHTTP, containerHTTP string) error {
+	m, err := readJSONFile(daemonJSONPath)
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", daemonJSONPath, err)
+	}
+
+	// Register kudzu runtime.
+	runtimes, _ := m["runtimes"].(map[string]any)
+	if runtimes == nil {
+		runtimes = make(map[string]any)
+	}
+	runtimes["kudzu"] = map[string]any{"path": runtimeBinPath}
+	m["runtimes"] = runtimes
+
+	// Daemon-level proxy (for docker pull) — Docker daemon is a host process,
+	// so daemonHTTP uses 127.0.0.1 rather than the bridge gateway.
+	m["proxies"] = map[string]any{
+		"http-proxy":  "http://" + daemonHTTP,
+		"https-proxy": "http://" + daemonHTTP,
+		"no-proxy":    "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+	}
+
+	if err := writeJSONFile(daemonJSONPath, m); err != nil {
+		return fmt.Errorf("writing %s: %w", daemonJSONPath, err)
+	}
+	fmt.Println("updated", daemonJSONPath)
+	return nil
+}
+
+// writeDockerConfigJSON merges proxy settings into ~/.docker/config.json so
+// new containers get HTTP_PROXY env vars injected (for apps that support it).
+func writeDockerConfigJSON(httpAddr string) error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("finding home dir: %w", err)
+	}
+	path := filepath.Join(home, ".docker", "config.json")
+
+	m, err := readJSONFile(path)
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", path, err)
+	}
+
+	m["proxies"] = map[string]any{
+		"default": map[string]any{
+			"httpProxy":  "http://" + httpAddr,
+			"httpsProxy": "http://" + httpAddr,
+			"noProxy":    "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+		},
+	}
+
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("creating %s: %w", filepath.Dir(path), err)
+	}
+	if err := writeJSONFile(path, m); err != nil {
+		return fmt.Errorf("writing %s: %w", path, err)
+	}
+	fmt.Println("updated", path)
+	return nil
+}
+
+// writeRuntimeConf writes /etc/kudzu/runtime.json with the SOCKS5 address
+// kudzu-runtime's sidecar should dial into.
+func writeRuntimeConf(socks5Addr string) error {
+	if err := os.MkdirAll(filepath.Dir(runtimeConfPath), 0o755); err != nil {
+		return fmt.Errorf("creating %s: %w", filepath.Dir(runtimeConfPath), err)
+	}
+	conf := map[string]any{"socks5_addr": socks5Addr}
+	if err := writeJSONFile(runtimeConfPath, conf); err != nil {
+		return fmt.Errorf("writing %s: %w", runtimeConfPath, err)
+	}
+	fmt.Println("wrote", runtimeConfPath)
+	return nil
+}
+
+// readJSONFile reads a JSON file into a map, returning an empty map if the file
+// does not exist.
+func readJSONFile(path string) (map[string]any, error) {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return make(map[string]any), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]any
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, fmt.Errorf("parsing JSON: %w", err)
+	}
+	return m, nil
+}
+
+// writeJSONFile atomically writes a map as indented JSON.
+func writeJSONFile(path string, m map[string]any) error {
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".kudzu.tmp"
+	if err := os.WriteFile(tmp, append(data, '\n'), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}

@@ -18,6 +18,7 @@ type ProxyLink struct {
 	Port     int
 	Name     string
 	Params   LinkParams
+	Raw      string // original URI, stored verbatim for cache round-trips
 }
 
 type LinkParams struct {
@@ -31,6 +32,7 @@ type LinkParams struct {
 	Flow        string `url:"flow,omitempty"`
 	PublicKey   string `url:"pbk,omitempty"`
 	ShortID     string `url:"sid,omitempty"`
+	Mode        string `url:"mode,omitempty"` // xhttp: stream-one, packet-up, etc.
 	// vmess only (populated from JSON body)
 	Aid    int
 	Method string // ss cipher
@@ -58,6 +60,7 @@ func ParseLink(raw string) (*ProxyLink, error) {
 	if raw == "" {
 		return nil, fmt.Errorf("empty link")
 	}
+	original := raw
 
 	name := ""
 	if idx := strings.LastIndex(raw, "#"); idx >= 0 {
@@ -88,6 +91,7 @@ func ParseLink(raw string) (*ProxyLink, error) {
 		return nil, err
 	}
 	l.Name = name
+	l.Raw = original
 	return l, nil
 }
 

@@ -161,8 +161,7 @@ func (m *Manager) loadCache() error {
 func (m *Manager) saveCache(links []*link.ProxyLink) error {
 	raws := make([]string, 0, len(links))
 	for _, l := range links {
-		// Store minimal URI for re-parsing on next startup
-		raws = append(raws, fmt.Sprintf("%s://%s@%s:%d#%s", l.Protocol, l.User, l.Host, l.Port, l.Name))
+		raws = append(raws, l.Raw)
 	}
 	c := Cache{FetchedAt: time.Now(), Links: raws}
 	data, err := json.MarshalIndent(c, "", "  ")
