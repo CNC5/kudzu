@@ -101,9 +101,7 @@ func fileHasEntries(path string) bool {
 	return len(cfg.Subscriptions) > 0 || len(cfg.Links) > 0
 }
 
-const subConfigTemplate = `xray_binary: /usr/local/bin/xray
-
-listen:
+const subConfigTemplate = `listen:
   http: "127.0.0.1:8080"
   socks5: "0.0.0.0:1080"
 
@@ -126,9 +124,7 @@ data_dir: %s
 log_level: info
 `
 
-const linkConfigTemplate = `xray_binary: /usr/local/bin/xray
-
-listen:
+const linkConfigTemplate = `listen:
   http: "127.0.0.1:8080"
   socks5: "0.0.0.0:1080"
 
@@ -153,8 +149,14 @@ func buildUseConfig(input string, isSub bool, outPath string) string {
 	}
 	cacheFile := filepath.Join(dir, "cache.json")
 	dataDir := dir
-	if isSub {
-		return fmt.Sprintf(subConfigTemplate, input, generateHWID(), cacheFile, dataDir)
+
+	var prefix string
+	if os.Getuid() == 0 {
+		prefix = "xray_binary: /usr/local/bin/xray\n\n"
 	}
-	return fmt.Sprintf(linkConfigTemplate, input, cacheFile, dataDir)
+
+	if isSub {
+		return prefix + fmt.Sprintf(subConfigTemplate, input, generateHWID(), cacheFile, dataDir)
+	}
+	return prefix + fmt.Sprintf(linkConfigTemplate, input, cacheFile, dataDir)
 }
