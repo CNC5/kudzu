@@ -1,23 +1,25 @@
 package ociruntime
 
 import (
+	"bufio"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
-	"unsafe"
+
+	"github.com/xjasonlyu/tun2socks/v2/engine"
 )
 
 const (
-	sidecarPort     = 7892
+	tunName         = "kudzu0"
+	tunCIDR         = "198.18.0.1/15"
 	runtimeConfPath = "/etc/kudzu/runtime.json"
 )
 
@@ -250,16 +252,31 @@ func cmdSidecar(args []string) error {
 
 	log.SetPrefix(fmt.Sprintf("[kudzu-sidecar pid=%d] ", pid))
 
-	if err := setupIPTables(); err != nil {
-		log.Printf("iptables setup warning: %v", err)
-	}
-
-	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", sidecarPort))
+	// Discover the current default route before we replace it.
+	gwIP, origDev, err := discoverDefaultRoute()
 	if err != nil {
-		return fmt.Errorf("listen: %w", err)
+		log.Printf("discover default route: %v (proceeding)", err)
 	}
-	log.Printf("listening on 127.0.0.1:%d, socks5 via %s", sidecarPort, socks5Addr)
 
+	// Start the tun2socks engine. This synchronously creates kudzu0 via
+	// /dev/net/tun + TUNSETIFF, attaches gVisor's netstack, and starts
+	// forwarding goroutines. On failure engine.Start calls log.Fatalf.
+	engine.Insert(&engine.Key{
+		Device:     "tun://" + tunName,
+		Proxy:      "socks5://" + socks5Addr,
+		MTU:        1500,
+		LogLevel:   "warning",
+		UDPTimeout: 30 * time.Second,
+	})
+	engine.Start()
+	log.Printf("tun2socks engine started on %s (socks5=%s)", tunName, socks5Addr)
+
+	// kudzu0 now exists but is DOWN. Assign address, add routes, bring up.
+	if err := setupTUNRoutes(socks5Addr, gwIP, origDev); err != nil {
+		return fmt.Errorf("setup TUN routes: %w", err)
+	}
+
+	// Signal readiness so cmdHook unblocks and allows the container to start.
 	readyFile := fmt.Sprintf("/tmp/kudzu-sidecar-%d.ready", pid)
 	os.WriteFile(readyFile, []byte{}, 0o600)
 
@@ -267,169 +284,102 @@ func cmdSidecar(args []string) error {
 	defer cancel()
 
 	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(time.Second):
-			}
-			if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); os.IsNotExist(err) {
-				log.Printf("container exited, shutting down")
-				cancel()
-				return
+			case <-ticker.C:
+				if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); os.IsNotExist(err) {
+					log.Printf("container exited, shutting down")
+					cancel()
+					return
+				}
 			}
 		}
 	}()
 
-	go func() {
-		<-ctx.Done()
-		ln.Close()
-	}()
-
-	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			break
-		}
-		go bridgeSOCKS5(conn, socks5Addr)
-	}
-
-	cleanupIPTables()
+	<-ctx.Done()
+	engine.Stop()
 	return nil
 }
 
-func setupIPTables() error {
-	portStr := strconv.Itoa(sidecarPort)
-	rules := [][]string{
-		{"-t", "nat", "-N", "KUDZU_PROXY"},
-		{"-t", "nat", "-F", "KUDZU_PROXY"},
-		{"-t", "nat", "-A", "KUDZU_PROXY", "-d", "127.0.0.0/8", "-j", "RETURN"},
-		{"-t", "nat", "-A", "KUDZU_PROXY", "-d", "10.0.0.0/8", "-j", "RETURN"},
-		{"-t", "nat", "-A", "KUDZU_PROXY", "-d", "172.16.0.0/12", "-j", "RETURN"},
-		{"-t", "nat", "-A", "KUDZU_PROXY", "-d", "192.168.0.0/16", "-j", "RETURN"},
-		{"-t", "nat", "-A", "KUDZU_PROXY", "-p", "tcp", "-j", "REDIRECT", "--to-port", portStr},
-		{"-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-j", "KUDZU_PROXY"},
+// discoverDefaultRoute reads /proc/net/route (which reflects the current
+// network namespace after setns) and returns the default gateway IP and
+// the egress interface name.
+func discoverDefaultRoute() (gwIP, ifName string, err error) {
+	f, err := os.Open("/proc/net/route")
+	if err != nil {
+		return "", "", err
 	}
-	var firstErr error
-	for _, rule := range rules {
-		if err := exec.Command("iptables", rule...).Run(); err != nil {
-			if rule[2] != "-N" && firstErr == nil {
-				firstErr = fmt.Errorf("iptables %v: %w", rule, err)
-			}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	sc.Scan() // discard header line
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 8 {
+			continue
+		}
+		// fields[1] = Destination, fields[2] = Gateway, fields[7] = Mask (all little-endian hex)
+		if fields[1] != "00000000" || fields[7] != "00000000" {
+			continue
+		}
+		ifName = fields[0]
+		gw, e := strconv.ParseUint(fields[2], 16, 32)
+		if e != nil {
+			return "", "", fmt.Errorf("parse gateway hex %q: %w", fields[2], e)
+		}
+		gwIP = fmt.Sprintf("%d.%d.%d.%d",
+			byte(gw), byte(gw>>8), byte(gw>>16), byte(gw>>24))
+		return gwIP, ifName, nil
+	}
+	return "", "", fmt.Errorf("no default route in /proc/net/route")
+}
+
+// setupTUNRoutes brings kudzu0 up, assigns its address, adds a bypass host
+// route for the SOCKS5 proxy so it stays reachable via the original interface,
+// and replaces the default route to send all other traffic through the TUN.
+func setupTUNRoutes(socks5Addr, gwIP, origDev string) error {
+	socks5Host, _, err := net.SplitHostPort(socks5Addr)
+	if err != nil {
+		return fmt.Errorf("parse socks5 addr %q: %w", socks5Addr, err)
+	}
+
+	for _, args := range [][]string{
+		{"link", "set", tunName, "up"},
+		{"addr", "add", tunCIDR, "dev", tunName},
+	} {
+		if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+			return fmt.Errorf("ip %v: %w\n%s", args, err, out)
 		}
 	}
-	return firstErr
-}
 
-func cleanupIPTables() {
-	exec.Command("iptables", "-t", "nat", "-D", "OUTPUT", "-p", "tcp", "-j", "KUDZU_PROXY").Run()
-	exec.Command("iptables", "-t", "nat", "-F", "KUDZU_PROXY").Run()
-	exec.Command("iptables", "-t", "nat", "-X", "KUDZU_PROXY").Run()
-}
-
-func bridgeSOCKS5(local net.Conn, socks5Addr string) {
-	defer local.Close()
-
-	dstIP, dstPort, err := originalDst(local)
-	if err != nil {
-		log.Printf("SO_ORIGINAL_DST: %v", err)
-		return
-	}
-
-	remote, err := dialSOCKS5(socks5Addr, dstIP, dstPort)
-	if err != nil {
-		log.Printf("socks5 dial %s:%d: %v", dstIP, dstPort, err)
-		return
-	}
-	defer remote.Close()
-
-	done := make(chan struct{}, 2)
-	go func() { io.Copy(remote, local); done <- struct{}{} }()
-	go func() { io.Copy(local, remote); done <- struct{}{} }()
-	<-done
-}
-
-func originalDst(conn net.Conn) (net.IP, int, error) {
-	tc, ok := conn.(*net.TCPConn)
-	if !ok {
-		return nil, 0, fmt.Errorf("not a TCPConn")
-	}
-	rc, err := tc.SyscallConn()
-	if err != nil {
-		return nil, 0, err
-	}
-
-	const soOriginalDst = 80 // linux/netfilter_ipv4.h SO_ORIGINAL_DST
-	var ip net.IP
-	var port int
-	var sysErr error
-
-	rc.Control(func(fd uintptr) {
-		var addr [16]byte
-		n := uint32(len(addr))
-		_, _, errno := syscall.Syscall6(
-			syscall.SYS_GETSOCKOPT, fd,
-			syscall.SOL_IP, soOriginalDst,
-			uintptr(unsafe.Pointer(&addr[0])),
-			uintptr(unsafe.Pointer(&n)), 0,
-		)
-		if errno != 0 {
-			sysErr = errno
-			return
+	// Add a host route for the SOCKS5 server so it stays reachable after the
+	// default route moves to the TUN. When socks5Host == gwIP (the typical
+	// Docker bridge setup), "via <gw>" would be rejected by the kernel (nexthop
+	// equals destination), so use an on-link route instead.
+	if origDev != "" {
+		var bypassArgs []string
+		if socks5Host == gwIP || gwIP == "" {
+			bypassArgs = []string{"route", "add", socks5Host + "/32", "dev", origDev}
+		} else {
+			bypassArgs = []string{"route", "add", socks5Host + "/32", "via", gwIP, "dev", origDev}
 		}
-		port = int(binary.BigEndian.Uint16(addr[2:4]))
-		ip = net.IP(addr[4:8]).To4()
-	})
-
-	return ip, port, sysErr
-}
-
-func dialSOCKS5(socks5Addr string, dstIP net.IP, dstPort int) (net.Conn, error) {
-	conn, err := net.DialTimeout("tcp", socks5Addr, 10*time.Second)
-	if err != nil {
-		return nil, err
+		if out, err := exec.Command("ip", bypassArgs...).CombinedOutput(); err != nil {
+			// Non-fatal: the existing subnet route may already cover this host.
+			log.Printf("socks5 bypass route (non-fatal): %v: %s", err, out)
+		}
 	}
 
-	if _, err := conn.Write([]byte{5, 1, 0}); err != nil {
-		conn.Close()
-		return nil, err
+	// Atomically replace the default route to point through the TUN.
+	// "replace" issues a single netlink RTM_NEWROUTE with NLM_F_REPLACE so
+	// there is no window where no default route exists.
+	if out, err := exec.Command("ip", "route", "replace", "default", "dev", tunName).CombinedOutput(); err != nil {
+		return fmt.Errorf("ip route replace default: %w\n%s", err, out)
 	}
-	greeting := make([]byte, 2)
-	if _, err := io.ReadFull(conn, greeting); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	if greeting[1] != 0 {
-		conn.Close()
-		return nil, fmt.Errorf("socks5: server requires auth (method %d)", greeting[1])
-	}
-
-	ip4 := dstIP.To4()
-	if ip4 == nil {
-		conn.Close()
-		return nil, fmt.Errorf("socks5: only IPv4 supported, got %v", dstIP)
-	}
-	req := []byte{
-		5, 1, 0, 1,
-		ip4[0], ip4[1], ip4[2], ip4[3],
-		byte(dstPort >> 8), byte(dstPort),
-	}
-	if _, err := conn.Write(req); err != nil {
-		conn.Close()
-		return nil, err
-	}
-
-	resp := make([]byte, 10)
-	if _, err := io.ReadFull(conn, resp); err != nil {
-		conn.Close()
-		return nil, err
-	}
-	if resp[1] != 0 {
-		conn.Close()
-		return nil, fmt.Errorf("socks5: CONNECT failed with status %d", resp[1])
-	}
-
-	return conn, nil
+	return nil
 }
 
 func readRuntimeConf() (string, error) {
