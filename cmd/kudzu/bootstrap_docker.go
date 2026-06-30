@@ -19,50 +19,11 @@ const (
 
 func bootstrapDockerCmd(args []string) {
 	fs := flag.NewFlagSet("bootstrap docker", flag.ExitOnError)
+	root       := fs.String("root", "", "host root prefix (for installer container use: --root /host)")
 	configPath := fs.String("config", "config.yaml", "path to kudzu config file")
 	fs.Parse(args)
 
-	cfg, err := config.Load(*configPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: failed to load kudzu config %q: %v\n", *configPath, err)
-		os.Exit(1)
-	}
-
-	httpHost, httpPort, err := net.SplitHostPort(cfg.Listen.HTTP)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: invalid http listen address %q: %v\n", cfg.Listen.HTTP, err)
-		os.Exit(1)
-	}
-	socks5Host, socks5Port, err := net.SplitHostPort(cfg.Listen.SOCKS5)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: invalid socks5 listen address %q: %v\n", cfg.Listen.SOCKS5, err)
-		os.Exit(1)
-	}
-
-	// Resolve addresses for two audiences:
-	//   daemonHTTP  — used by the Docker daemon itself (runs on host → loopback is fine)
-	//   containerHTTP / containerSocks5 — used by containers (must reach host via bridge GW)
-	daemonHTTP := net.JoinHostPort(hostAddr(httpHost), httpPort)
-	containerHTTP := net.JoinHostPort(containerAddr(httpHost), httpPort)
-	containerSocks5 := net.JoinHostPort(containerAddr(socks5Host), socks5Port)
-
-	ipS := net.ParseIP(socks5Host)
-	if ipS != nil && ipS.IsLoopback() {
-		fmt.Fprintf(os.Stderr, "warning: kudzu SOCKS5 is bound to %s — containers cannot reach it.\n", cfg.Listen.SOCKS5)
-		fmt.Fprintf(os.Stderr, "         Change listen.socks5 to 0.0.0.0:%s or %s:%s for transparent proxy to work.\n\n", socks5Port, dockerBridgeGW, socks5Port)
-	}
-
-	if err := writeDaemonJSON(daemonHTTP, containerHTTP); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
-	}
-
-	if err := writeDockerConfigJSON(containerHTTP); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
-	}
-
-	if err := writeRuntimeConf(containerSocks5); err != nil {
+	if err := runBootstrapDocker(*root, *configPath); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
@@ -77,6 +38,55 @@ func bootstrapDockerCmd(args []string) {
 	fmt.Println("")
 	fmt.Println("  3. Use the runtime for any container:")
 	fmt.Println("     docker run --runtime=kudzu -e KUDZU_PROXY=true <image>")
+}
+
+// runBootstrapDocker writes Docker daemon config and the kudzu runtime conf.
+// root is prepended to all write paths. When root is non-empty, ~/.docker/config.json
+// is skipped (no meaningful host-user home to prefix in a container context).
+func runBootstrapDocker(root, kudzuConfigPath string) error {
+	cfg, err := config.Load(kudzuConfigPath)
+	if err != nil {
+		return fmt.Errorf("failed to load kudzu config %q: %w", kudzuConfigPath, err)
+	}
+
+	httpHost, httpPort, err := net.SplitHostPort(cfg.Listen.HTTP)
+	if err != nil {
+		return fmt.Errorf("invalid http listen address %q: %w", cfg.Listen.HTTP, err)
+	}
+	socks5Host, socks5Port, err := net.SplitHostPort(cfg.Listen.SOCKS5)
+	if err != nil {
+		return fmt.Errorf("invalid socks5 listen address %q: %w", cfg.Listen.SOCKS5, err)
+	}
+
+	// Resolve addresses for two audiences:
+	//   daemonHTTP  — used by the Docker daemon itself (runs on host → loopback is fine)
+	//   containerHTTP / containerSocks5 — used by containers (must reach host via bridge GW)
+	daemonHTTP      := net.JoinHostPort(hostAddr(httpHost), httpPort)
+	containerHTTP   := net.JoinHostPort(containerAddr(httpHost), httpPort)
+	containerSocks5 := net.JoinHostPort(containerAddr(socks5Host), socks5Port)
+
+	ipS := net.ParseIP(socks5Host)
+	if ipS != nil && ipS.IsLoopback() {
+		fmt.Fprintf(os.Stderr, "warning: kudzu SOCKS5 is bound to %s — containers cannot reach it.\n", cfg.Listen.SOCKS5)
+		fmt.Fprintf(os.Stderr, "         Change listen.socks5 to 0.0.0.0:%s or %s:%s for transparent proxy to work.\n\n", socks5Port, dockerBridgeGW, socks5Port)
+	}
+
+	if err := writeDaemonJSON(root+daemonJSONPath, daemonHTTP, containerHTTP); err != nil {
+		return err
+	}
+
+	if root == "" {
+		if err := writeDockerConfigJSON(containerHTTP); err != nil {
+			return err
+		}
+	} else {
+		fmt.Println("skipped ~/.docker/config.json (not applicable with --root)")
+	}
+
+	if err := writeRuntimeConf(root+runtimeConfPath, containerSocks5); err != nil {
+		return err
+	}
+	return nil
 }
 
 // hostAddr maps a listen bind address to the address the Docker daemon (a host
@@ -102,13 +112,13 @@ func containerAddr(host string) string {
 	return host
 }
 
-// writeDaemonJSON merges kudzu runtime and proxy settings into /etc/docker/daemon.json.
+// writeDaemonJSON merges kudzu runtime and proxy settings into the given path.
 // daemonHTTP is used for the daemon's own pulls; it's a host-reachable address.
 // containerHTTP is written to the proxies block that is forwarded to containers.
-func writeDaemonJSON(daemonHTTP, containerHTTP string) error {
-	m, err := readJSONFile(daemonJSONPath)
+func writeDaemonJSON(path, daemonHTTP, containerHTTP string) error {
+	m, err := readJSONFile(path)
 	if err != nil {
-		return fmt.Errorf("reading %s: %w", daemonJSONPath, err)
+		return fmt.Errorf("reading %s: %w", path, err)
 	}
 
 	// Register kudzu runtime.
@@ -127,10 +137,13 @@ func writeDaemonJSON(daemonHTTP, containerHTTP string) error {
 		"no-proxy":    "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
 	}
 
-	if err := writeJSONFile(daemonJSONPath, m); err != nil {
-		return fmt.Errorf("writing %s: %w", daemonJSONPath, err)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("creating %s: %w", filepath.Dir(path), err)
 	}
-	fmt.Println("updated", daemonJSONPath)
+	if err := writeJSONFile(path, m); err != nil {
+		return fmt.Errorf("writing %s: %w", path, err)
+	}
+	fmt.Println("updated", path)
 	return nil
 }
 
@@ -166,17 +179,17 @@ func writeDockerConfigJSON(httpAddr string) error {
 	return nil
 }
 
-// writeRuntimeConf writes /etc/kudzu/runtime.json with the SOCKS5 address
+// writeRuntimeConf writes the runtime.json with the SOCKS5 address
 // kudzu-runtime's sidecar should dial into.
-func writeRuntimeConf(socks5Addr string) error {
-	if err := os.MkdirAll(filepath.Dir(runtimeConfPath), 0o755); err != nil {
-		return fmt.Errorf("creating %s: %w", filepath.Dir(runtimeConfPath), err)
+func writeRuntimeConf(path, socks5Addr string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("creating %s: %w", filepath.Dir(path), err)
 	}
 	conf := map[string]any{"socks5_addr": socks5Addr}
-	if err := writeJSONFile(runtimeConfPath, conf); err != nil {
-		return fmt.Errorf("writing %s: %w", runtimeConfPath, err)
+	if err := writeJSONFile(path, conf); err != nil {
+		return fmt.Errorf("writing %s: %w", path, err)
 	}
-	fmt.Println("wrote", runtimeConfPath)
+	fmt.Println("wrote", path)
 	return nil
 }
 

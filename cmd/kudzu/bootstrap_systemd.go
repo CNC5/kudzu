@@ -49,42 +49,15 @@ WantedBy=multi-user.target
 
 func bootstrapSystemdCmd(args []string) {
 	fs := flag.NewFlagSet("bootstrap systemd", flag.ExitOnError)
+	root       := fs.String("root", "", "host root prefix (for installer container use: --root /host)")
 	configPath := fs.String("config", "", "source config to install (omit to write a skeleton)")
-	configDest := fs.String("config-dest", systemdConfigDest, "where to install the config")
-	binPath := fs.String("bin-path", systemdBinPath, "where to install the kudzu binary")
-	unitPath := fs.String("unit-path", systemdUnitPath, "where to write the systemd unit file")
+	configDest := fs.String("config-dest", systemdConfigDest, "canonical config destination path")
+	binPath    := fs.String("bin-path", systemdBinPath, "canonical binary install path")
+	unitPath   := fs.String("unit-path", systemdUnitPath, "canonical unit file path")
 	fs.Parse(args)
 
-	if *configPath != "" {
-		cfg, err := config.Load(*configPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: load config %q: %v\n", *configPath, err)
-			os.Exit(1)
-		}
-		if !filepath.IsAbs(cfg.XrayBinary) {
-			fmt.Fprintf(os.Stderr, "warning: xray_binary is a relative path (%q).\n", cfg.XrayBinary)
-			fmt.Fprintf(os.Stderr, "         When running as a systemd service it resolves relative to WorkingDirectory=%s.\n", filepath.Dir(*configDest))
-			fmt.Fprintf(os.Stderr, "         Consider using an absolute path, e.g. /usr/local/bin/xray\n\n")
-		}
-		if err := installConfig(*configPath, *configDest); err != nil {
-			fmt.Fprintf(os.Stderr, "error: install config: %v\n", err)
-			os.Exit(1)
-		}
-	} else {
-		if err := writeSkeletonConfig(*configDest); err != nil {
-			fmt.Fprintf(os.Stderr, "error: write skeleton config: %v\n", err)
-			os.Exit(1)
-		}
-	}
-
-	if err := installBinary(*binPath); err != nil {
-		fmt.Fprintf(os.Stderr, "error: install binary: %v\n", err)
-		os.Exit(1)
-	}
-
-	unit := fmt.Sprintf(unitTemplate, *binPath, *configDest, filepath.Dir(*configDest))
-	if err := writeSystemdUnit(*unitPath, unit); err != nil {
-		fmt.Fprintf(os.Stderr, "error: write unit file: %v\n", err)
+	if err := runBootstrapSystemd(*root, *configPath, *binPath, *configDest, *unitPath); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 
@@ -101,6 +74,45 @@ func bootstrapSystemdCmd(args []string) {
 	fmt.Println("  3. Check status:")
 	fmt.Println("     sudo systemctl status kudzu")
 	fmt.Println("     sudo journalctl -u kudzu -f")
+}
+
+// runBootstrapSystemd installs the binary, config, and systemd unit.
+// root is prepended to all write paths; canonical paths (used in unit content) are unaffected.
+func runBootstrapSystemd(root, configSrc, binCanon, configCanon, unitCanon string) error {
+	writeBin    := root + binCanon
+	writeConfig := root + configCanon
+	writeUnit   := root + unitCanon
+
+	if configSrc != "" {
+		cfg, err := config.Load(configSrc)
+		if err != nil {
+			return fmt.Errorf("load config %q: %w", configSrc, err)
+		}
+		if !filepath.IsAbs(cfg.XrayBinary) {
+			fmt.Fprintf(os.Stderr, "warning: xray_binary is a relative path (%q).\n", cfg.XrayBinary)
+			fmt.Fprintf(os.Stderr, "         When running as a systemd service it resolves relative to WorkingDirectory=%s.\n", filepath.Dir(configCanon))
+			fmt.Fprintf(os.Stderr, "         Consider using an absolute path, e.g. /usr/local/bin/xray\n\n")
+		}
+		if err := installConfig(configSrc, writeConfig); err != nil {
+			return fmt.Errorf("install config: %w", err)
+		}
+	} else {
+		if err := writeSkeletonConfig(writeConfig); err != nil {
+			return fmt.Errorf("write skeleton config: %w", err)
+		}
+	}
+
+	if err := installBinary(writeBin); err != nil {
+		return fmt.Errorf("install binary: %w", err)
+	}
+
+	// Unit content uses canonical (non-root-prefixed) paths — systemd reads
+	// the unit on the host where these are the real paths.
+	unit := fmt.Sprintf(unitTemplate, binCanon, configCanon, filepath.Dir(configCanon))
+	if err := writeSystemdUnit(writeUnit, unit); err != nil {
+		return fmt.Errorf("write unit file: %w", err)
+	}
+	return nil
 }
 
 func installBinary(destPath string) error {
