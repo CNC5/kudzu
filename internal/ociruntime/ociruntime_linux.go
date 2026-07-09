@@ -120,6 +120,10 @@ func cmdCreate(args []string) error {
 		return nil
 	}
 
+	if err := stripProxyEnv(specMap); err != nil {
+		return fmt.Errorf("strip proxy env: %w", err)
+	}
+
 	if err := injectHook(specMap); err != nil {
 		return fmt.Errorf("inject hook: %w", err)
 	}
@@ -152,6 +156,46 @@ func hasKudzuProxy(specMap map[string]json.RawMessage) bool {
 		}
 	}
 	return false
+}
+
+// stripProxyEnv removes *_proxy / *_PROXY environment variables from the OCI
+// process spec. When KUDZU_PROXY=true the TUN provides transparent proxying;
+// application-level proxy vars would bypass it and break connectivity.
+func stripProxyEnv(specMap map[string]json.RawMessage) error {
+	if specMap["process"] == nil {
+		return nil
+	}
+	var proc map[string]json.RawMessage
+	if err := json.Unmarshal(specMap["process"], &proc); err != nil {
+		return err
+	}
+	if proc["env"] == nil {
+		return nil
+	}
+	var envs []string
+	if err := json.Unmarshal(proc["env"], &envs); err != nil {
+		return err
+	}
+	filtered := envs[:0]
+	for _, e := range envs {
+		key := e
+		if i := strings.IndexByte(e, '='); i >= 0 {
+			key = e[:i]
+		}
+		switch strings.ToLower(key) {
+		case "http_proxy", "https_proxy", "no_proxy", "all_proxy", "ftp_proxy":
+			// drop — TUN handles routing transparently
+		default:
+			filtered = append(filtered, e)
+		}
+	}
+	var err error
+	proc["env"], err = json.Marshal(filtered)
+	if err != nil {
+		return err
+	}
+	specMap["process"], err = json.Marshal(proc)
+	return err
 }
 
 func injectHook(specMap map[string]json.RawMessage) error {
