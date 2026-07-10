@@ -76,7 +76,7 @@ func runBootstrapDocker(root, kudzuConfigPath string) error {
 	}
 
 	if root == "" {
-		if err := writeDockerConfigJSON(containerHTTP); err != nil {
+		if err := cleanupDockerConfigJSON(containerHTTP); err != nil {
 			return err
 		}
 	} else {
@@ -147,9 +147,15 @@ func writeDaemonJSON(path, daemonHTTP, containerHTTP string) error {
 	return nil
 }
 
-// writeDockerConfigJSON merges proxy settings into ~/.docker/config.json so
-// new containers get HTTP_PROXY env vars injected (for apps that support it).
-func writeDockerConfigJSON(httpAddr string) error {
+// cleanupDockerConfigJSON removes the container-level proxy injection that
+// earlier kudzu versions wrote to ~/.docker/config.json. Docker injects those
+// settings as HTTP_PROXY env vars into every container the CLI creates —
+// regardless of runtime — pointing at httpAddr (the bridge gateway). kudzu now
+// proxies transparently through the runtime TUN, so this injection is obsolete:
+// for kudzu-runtime containers it is stripped anyway, and for containers run
+// without the kudzu runtime it points at an address they can't reach and breaks
+// plain "docker run". Only the entry matching our injected address is removed.
+func cleanupDockerConfigJSON(httpAddr string) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return fmt.Errorf("finding home dir: %w", err)
@@ -160,22 +166,25 @@ func writeDockerConfigJSON(httpAddr string) error {
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", path, err)
 	}
-
-	m["proxies"] = map[string]any{
-		"default": map[string]any{
-			"httpProxy":  "http://" + httpAddr,
-			"httpsProxy": "http://" + httpAddr,
-			"noProxy":    "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
-		},
+	proxies, ok := m["proxies"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	if def, ok := proxies["default"].(map[string]any); ok {
+		if def["httpProxy"] == "http://"+httpAddr || def["httpsProxy"] == "http://"+httpAddr {
+			delete(proxies, "default")
+		}
+	}
+	if len(proxies) == 0 {
+		delete(m, "proxies")
+	} else {
+		m["proxies"] = proxies
 	}
 
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("creating %s: %w", filepath.Dir(path), err)
-	}
 	if err := writeJSONFile(path, m); err != nil {
 		return fmt.Errorf("writing %s: %w", path, err)
 	}
-	fmt.Println("updated", path)
+	fmt.Println("removed container proxy injection from", path)
 	return nil
 }
 
