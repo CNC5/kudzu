@@ -50,7 +50,7 @@ func runCmd(args []string) {
 		cancel()
 	}()
 
-	d := daemon.New(cfg)
+	d := daemon.New(cfg, *configPath)
 	if err := d.Run(ctx); err != nil {
 		slog.Error("daemon error", "err", err)
 		os.Exit(1)
@@ -71,16 +71,5 @@ func discoverConfig() string {
 }
 
 func setupLogging(level string) {
-	var l slog.Level
-	switch level {
-	case "debug":
-		l = slog.LevelDebug
-	case "warn", "warning":
-		l = slog.LevelWarn
-	case "error":
-		l = slog.LevelError
-	default:
-		l = slog.LevelInfo
-	}
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: l})))
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: config.ParseLevel(level)})))
 }

@@ -2,32 +2,45 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"kudzu/internal/config"
 	"kudzu/internal/subscription"
 	"kudzu/internal/xray"
 	"log/slog"
 	"net"
+	"os"
+	"reflect"
+	"slices"
 	"sync/atomic"
 	"time"
 )
 
 type Daemon struct {
-	cfg            *config.Config
+	cfg            atomic.Pointer[config.Config] // swapped atomically on hot-reload
+	configPath     string
 	sub            *subscription.Manager
 	xraymgr        *xray.Manager
 	apiPort        int
-	activeProxyIdx atomic.Int32 // read by connectionMonitor goroutine, written by main loop
-	proxyCount     int          // only accessed by main loop
+	activeProxyIdx atomic.Int32       // read by connectionMonitor goroutine, written by main loop
+	proxyCount     int                // only accessed by main loop
+	reloadInterval chan time.Duration // signals refreshLoop to reset its ticker
 }
 
-func New(cfg *config.Config) *Daemon {
-	return &Daemon{
-		cfg:     cfg,
-		sub:     subscription.New(cfg.Subscriptions, cfg.CacheFile, cfg.Links),
-		xraymgr: xray.NewManager(cfg.XrayBinary, cfg.XrayVersion),
+func New(cfg *config.Config, configPath string) *Daemon {
+	d := &Daemon{
+		configPath:     configPath,
+		sub:            subscription.New(cfg.Subscriptions, cfg.CacheFile, cfg.Links),
+		xraymgr:        xray.NewManager(cfg.XrayBinary, cfg.XrayVersion),
+		reloadInterval: make(chan time.Duration, 1),
 	}
+	d.cfg.Store(cfg)
+	return d
 }
+
+// config returns the currently active configuration. Safe to call from any
+// goroutine; the pointer is swapped atomically on hot-reload.
+func (d *Daemon) config() *config.Config { return d.cfg.Load() }
 
 func (d *Daemon) Run(ctx context.Context) error {
 	slog.Info("starting kudzu")
@@ -61,6 +74,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	refreshCh := make(chan struct{}, 1)
 	failoverCh := make(chan struct{}, 1)
+	reloadCh := make(chan *config.Config, 1)
 
 	triggerRefresh := func() {
 		select {
@@ -77,6 +91,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	go d.refreshLoop(ctx, triggerRefresh)
 	go d.connectionMonitor(ctx, triggerFailover)
+	go d.watchConfig(ctx, reloadCh)
 
 	for {
 		select {
@@ -84,6 +99,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 			slog.Info("shutting down kudzu")
 			d.xraymgr.Stop()
 			return nil
+
+		case newCfg := <-reloadCh:
+			d.applyReload(ctx, newCfg, triggerRefresh)
 
 		case <-refreshCh:
 			slog.Info("subscription refresh triggered")
@@ -125,7 +143,8 @@ func (d *Daemon) applyProxies(ctx context.Context) error {
 	idx := int(d.activeProxyIdx.Load())
 	slog.Info("building xray config", "proxy_links", len(links), "active_idx", idx)
 
-	cfg, proxyCount, err := xray.Build(links, d.cfg.Listen.HTTP, d.cfg.Listen.SOCKS5, d.apiPort, d.cfg.LogLevel, idx)
+	c := d.config()
+	cfg, proxyCount, err := xray.Build(links, c.Listen.HTTP, c.Listen.SOCKS5, d.apiPort, c.LogLevel, idx)
 	if err != nil {
 		return err
 	}
@@ -138,12 +157,15 @@ func (d *Daemon) applyProxies(ctx context.Context) error {
 }
 
 func (d *Daemon) refreshLoop(ctx context.Context, triggerRefresh func()) {
-	ticker := time.NewTicker(d.cfg.RefreshInterval)
+	ticker := time.NewTicker(d.config().RefreshInterval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case iv := <-d.reloadInterval:
+			ticker.Reset(iv)
+			slog.Info("refresh interval updated", "interval", iv)
 		case <-ticker.C:
 			slog.Info("periodic subscription refresh")
 			triggerRefresh()
@@ -232,7 +254,7 @@ func (d *Daemon) connectionMonitor(ctx context.Context, triggerFailover func()) 
 				rstCount = 0
 			}
 
-			stallThreshold := d.cfg.StallDetectionWindow
+			stallThreshold := d.config().StallDetectionWindow
 			if stallCount >= stallThreshold {
 				slog.Warn("stall detected on active proxy, triggering failover",
 					"tag", activeTag, "polls", stallCount)
@@ -246,6 +268,96 @@ func (d *Daemon) connectionMonitor(ctx context.Context, triggerFailover func()) 
 			}
 		}
 	}
+}
+
+// watchConfig polls the config file for content changes and, when a changed
+// file loads and validates cleanly, delivers the new config to reloadCh. Invalid
+// or unreadable revisions are logged and ignored (the running config is kept);
+// because we advance the tracked hash regardless, a later fix re-triggers a
+// reload without spamming warnings for an unchanged bad file.
+func (d *Daemon) watchConfig(ctx context.Context, reloadCh chan<- *config.Config) {
+	if d.configPath == "" {
+		return
+	}
+	lastHash, _ := hashFile(d.configPath)
+
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			h, err := hashFile(d.configPath)
+			if err != nil {
+				// File may be mid-rename by an editor; retry next tick.
+				continue
+			}
+			if h == lastHash {
+				continue
+			}
+			lastHash = h
+
+			newCfg, err := config.Load(d.configPath)
+			if err != nil {
+				slog.Warn("config changed but failed to load; keeping current config", "path", d.configPath, "err", err)
+				continue
+			}
+			if err := newCfg.Validate(); err != nil {
+				slog.Warn("config changed but is invalid; keeping current config", "path", d.configPath, "err", err)
+				continue
+			}
+			select {
+			case reloadCh <- newCfg:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+// applyReload swaps in a freshly loaded config and applies the pieces that can
+// change at runtime: log level, refresh interval, subscription set, and the
+// xray outbound/listen configuration. Runs on the main loop goroutine.
+func (d *Daemon) applyReload(ctx context.Context, newCfg *config.Config, triggerRefresh func()) {
+	old := d.config()
+	d.cfg.Store(newCfg)
+	slog.Info("configuration reloaded", "path", d.configPath)
+
+	if newCfg.LogLevel != old.LogLevel {
+		slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: config.ParseLevel(newCfg.LogLevel)})))
+	}
+
+	if newCfg.RefreshInterval != old.RefreshInterval {
+		select {
+		case d.reloadInterval <- newCfg.RefreshInterval:
+		default:
+		}
+	}
+
+	// If the subscription set changed, rebuild the manager and refetch. Only the
+	// main loop touches d.sub, so this reassignment is race-free.
+	if !reflect.DeepEqual(old.Subscriptions, newCfg.Subscriptions) ||
+		!slices.Equal(old.Links, newCfg.Links) ||
+		old.CacheFile != newCfg.CacheFile {
+		d.sub = subscription.New(newCfg.Subscriptions, newCfg.CacheFile, newCfg.Links)
+		triggerRefresh()
+	}
+
+	// Rebuild the xray config so listen-address and log-level changes take effect
+	// via a blue-green restart.
+	if err := d.applyProxies(ctx); err != nil {
+		slog.Error("failed to apply reloaded config", "err", err)
+	}
+}
+
+// hashFile returns a content hash of the file at path.
+func hashFile(path string) ([32]byte, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return sha256.Sum256(data), nil
 }
 
 func allocPort() (int, error) {

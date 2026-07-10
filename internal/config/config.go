@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"time"
@@ -74,6 +75,21 @@ func (c *Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+// ParseLevel maps a config log_level string to an slog.Level, defaulting to
+// info for unrecognized values.
+func ParseLevel(level string) slog.Level {
+	switch level {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
+	}
 }
 
 func Load(path string) (*Config, error) {
