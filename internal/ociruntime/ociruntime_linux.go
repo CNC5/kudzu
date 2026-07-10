@@ -260,14 +260,27 @@ func cmdHook() error {
 	cmd.Env = append(os.Environ(),
 		fmt.Sprintf("_KUDZU_NETNS_PID=%d", state.Pid),
 	)
+	// Redirect the sidecar's output to a log file instead of inheriting the
+	// hook's stderr. The sidecar is long-lived (it runs for the whole container
+	// lifetime); if it held runc's hook stderr pipe open, runc would block
+	// waiting for EOF on that pipe and `runc create` would hang until the
+	// sidecar is killed. Writing to a file also preserves the sidecar's logs,
+	// which are otherwise lost once the hook exits.
+	if logf, err := os.OpenFile(sidecarLogPath(state.Pid), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640); err == nil {
+		cmd.Stdout = logf
+		cmd.Stderr = logf
+		defer logf.Close()
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start sidecar: %w", err)
 	}
 
-	// Wait for sidecar to signal readiness before allowing the container to start.
+	// Block container start until TUN is ready. Failing here aborts container
+	// creation — intentional: a KUDZU_PROXY=true container must not start with
+	// unproxied network access.
 	readyFile := fmt.Sprintf("/tmp/kudzu-sidecar-%d.ready", state.Pid)
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(readyFile); err == nil {
 			os.Remove(readyFile)
@@ -275,8 +288,7 @@ func cmdHook() error {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	// Non-fatal: sidecar may still be starting. Don't block container startup.
-	return nil
+	return fmt.Errorf("sidecar did not become ready within 5s (pid=%d socks5=%s)", state.Pid, socks5Addr)
 }
 
 func cmdSidecar(args []string) error {
@@ -296,33 +308,48 @@ func cmdSidecar(args []string) error {
 
 	log.SetPrefix(fmt.Sprintf("[kudzu-sidecar pid=%d] ", pid))
 
-	// Discover the current default route before we replace it.
-	gwIP, origDev, err := discoverDefaultRoute()
-	if err != nil {
-		log.Printf("discover default route: %v (proceeding)", err)
-	}
+	// Probe the container's network namespace. prestart hooks fire during runc
+	// create, BEFORE Docker attaches the veth and configures eth0/routes. The
+	// absence of a default route means the network isn't configured yet.
+	gwIP, origDev, routeErr := discoverDefaultRoute()
 
-	// Start the tun2socks engine. This synchronously creates kudzu0 via
-	// /dev/net/tun + TUNSETIFF, attaches gVisor's netstack, and starts
-	// forwarding goroutines. On failure engine.Start calls log.Fatalf.
-	engine.Insert(&engine.Key{
-		Device:     "tun://" + tunName,
-		Proxy:      "socks5://" + socks5Addr,
-		MTU:        1500,
-		LogLevel:   "warning",
-		UDPTimeout: 30 * time.Second,
-	})
-	engine.Start()
-	log.Printf("tun2socks engine started on %s (socks5=%s)", tunName, socks5Addr)
-
-	// kudzu0 now exists but is DOWN. Assign address, add routes, bring up.
-	if err := setupTUNRoutes(socks5Addr, gwIP, origDev); err != nil {
-		return fmt.Errorf("setup TUN routes: %w", err)
-	}
-
-	// Signal readiness so cmdHook unblocks and allows the container to start.
 	readyFile := fmt.Sprintf("/tmp/kudzu-sidecar-%d.ready", pid)
-	os.WriteFile(readyFile, []byte{}, 0o600)
+
+	if routeErr == nil {
+		// Network already configured (hook ran after Docker's network setup).
+		// Bring up the engine and routes now so the container starts proxied.
+		startEngine(socks5Addr)
+		if err := setupTUNRoutes(socks5Addr, gwIP, origDev); err != nil {
+			return fmt.Errorf("setup TUN routes: %w", err)
+		}
+		os.WriteFile(readyFile, []byte{}, 0o600)
+	} else {
+		// No default route yet: the hook fired during runc create. Creating the
+		// kudzu0 TUN now plants a device in the netns while Docker is still
+		// trying to attach the veth and configure eth0 — this stalls Docker's
+		// network setup and hangs the container until the sidecar is killed.
+		// So signal ready (unblocking the hook) and defer engine + TUN + route
+		// setup until the default route appears, i.e. until Docker is done.
+		log.Printf("no default route yet; deferring TUN setup until network is configured")
+		os.WriteFile(readyFile, []byte{}, 0o600)
+		go func() {
+			deadline := time.Now().Add(30 * time.Second)
+			for time.Now().Before(deadline) {
+				gwIP, origDev, err := discoverDefaultRoute()
+				if err == nil {
+					startEngine(socks5Addr)
+					if err := setupTUNRoutes(socks5Addr, gwIP, origDev); err != nil {
+						log.Printf("setup TUN routes: %v", err)
+					} else {
+						log.Printf("TUN routes configured after network setup")
+					}
+					return
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			log.Printf("timed out waiting for default route; container traffic will be unproxied")
+		}()
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -345,8 +372,32 @@ func cmdSidecar(args []string) error {
 	}()
 
 	<-ctx.Done()
-	engine.Stop()
+	if _, err := net.InterfaceByName(tunName); err == nil {
+		engine.Stop()
+	}
 	return nil
+}
+
+// startEngine creates the kudzu0 TUN via /dev/net/tun + TUNSETIFF, attaches
+// gVisor's netstack, and starts the tun2socks forwarding goroutines. It is a
+// no-op if kudzu0 already exists (a prior hook invocation created it). Must be
+// called only after Docker has finished configuring the container's netns,
+// otherwise the new device stalls Docker's network setup. engine.Start calls
+// log.Fatalf on failure.
+func startEngine(socks5Addr string) {
+	if _, err := net.InterfaceByName(tunName); err == nil {
+		log.Printf("%s already exists; skipping engine start", tunName)
+		return
+	}
+	engine.Insert(&engine.Key{
+		Device:     "tun://" + tunName,
+		Proxy:      "socks5://" + socks5Addr,
+		MTU:        1500,
+		LogLevel:   "warn",
+		UDPTimeout: 30 * time.Second,
+	})
+	engine.Start()
+	log.Printf("tun2socks engine started on %s (socks5=%s)", tunName, socks5Addr)
 }
 
 // discoverDefaultRoute reads /proc/net/route (which reflects the current
@@ -396,7 +447,11 @@ func setupTUNRoutes(socks5Addr, gwIP, origDev string) error {
 		{"addr", "add", tunCIDR, "dev", tunName},
 	} {
 		if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
-			return fmt.Errorf("ip %v: %w\n%s", args, err, out)
+			// "File exists" is fine — the first sidecar invocation already
+			// configured the interface; just proceed to route setup.
+			if !strings.Contains(string(out), "File exists") {
+				return fmt.Errorf("ip %v: %w\n%s", args, err, out)
+			}
 		}
 	}
 
@@ -424,6 +479,13 @@ func setupTUNRoutes(socks5Addr, gwIP, origDev string) error {
 		return fmt.Errorf("ip route replace default: %w\n%s", err, out)
 	}
 	return nil
+}
+
+// sidecarLogPath is where a container's sidecar writes its logs. Kept per-pid
+// so concurrent containers don't interleave, and so the file can be inspected
+// after the fact (the sidecar's stderr is otherwise lost once the hook exits).
+func sidecarLogPath(pid int) string {
+	return fmt.Sprintf("/var/log/kudzu-sidecar-%d.log", pid)
 }
 
 func readRuntimeConf() (string, error) {
