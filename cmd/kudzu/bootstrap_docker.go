@@ -37,7 +37,7 @@ func bootstrapDockerCmd(args []string) {
 	fmt.Println("     sudo systemctl restart docker")
 	fmt.Println("")
 	fmt.Println("  3. Use the runtime for any container:")
-	fmt.Println("     docker run --runtime=kudzu -e KUDZU_PROXY=true <image>")
+	fmt.Println("     docker run --runtime=kudzu <image>")
 }
 
 // runBootstrapDocker writes Docker daemon config and the kudzu runtime conf.

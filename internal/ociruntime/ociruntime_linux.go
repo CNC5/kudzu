@@ -88,8 +88,10 @@ func Run(args []string) int {
 	return 0
 }
 
-// cmdCreate intercepts the OCI create command, optionally injects a prestart
-// hook into the bundle spec, then delegates to runc.
+// cmdCreate intercepts the OCI create command, strips proxy env vars and
+// injects a prestart hook into the bundle spec, then delegates to runc. Any
+// container launched with --runtime=kudzu is transparently proxied; there is
+// no opt-in env var — selecting the runtime is the opt-in.
 func cmdCreate(args []string) error {
 	bundlePath := ""
 	for i, a := range args {
@@ -115,11 +117,6 @@ func cmdCreate(args []string) error {
 		return nil
 	}
 
-	if !hasKudzuProxy(specMap) {
-		execRunc(args)
-		return nil
-	}
-
 	if err := stripProxyEnv(specMap); err != nil {
 		return fmt.Errorf("strip proxy env: %w", err)
 	}
@@ -140,27 +137,10 @@ func cmdCreate(args []string) error {
 	return nil
 }
 
-func hasKudzuProxy(specMap map[string]json.RawMessage) bool {
-	if specMap["process"] == nil {
-		return false
-	}
-	var proc struct {
-		Env []string `json:"env"`
-	}
-	if err := json.Unmarshal(specMap["process"], &proc); err != nil {
-		return false
-	}
-	for _, e := range proc.Env {
-		if e == "KUDZU_PROXY=true" {
-			return true
-		}
-	}
-	return false
-}
-
 // stripProxyEnv removes *_proxy / *_PROXY environment variables from the OCI
-// process spec. When KUDZU_PROXY=true the TUN provides transparent proxying;
-// application-level proxy vars would bypass it and break connectivity.
+// process spec. The TUN provides transparent proxying, so application-level
+// proxy vars (e.g. the HTTP_PROXY that Docker injects from ~/.docker/config.json)
+// would point at an address the container can't reach and break connectivity.
 func stripProxyEnv(specMap map[string]json.RawMessage) error {
 	if specMap["process"] == nil {
 		return nil
@@ -277,7 +257,7 @@ func cmdHook() error {
 	}
 
 	// Block container start until TUN is ready. Failing here aborts container
-	// creation — intentional: a KUDZU_PROXY=true container must not start with
+	// creation — intentional: a kudzu-runtime container must not start with
 	// unproxied network access.
 	readyFile := fmt.Sprintf("/tmp/kudzu-sidecar-%d.ready", state.Pid)
 	deadline := time.Now().Add(5 * time.Second)
