@@ -71,6 +71,14 @@ type StreamSettingsConfig struct {
 	WSSettings      *WSSettingsConfig    `json:"wsSettings,omitempty"`
 	GRPCSettings    *GRPCSettingsConfig  `json:"grpcSettings,omitempty"`
 	XHTTPSettings   *XHTTPSettingsConfig `json:"xhttpSettings,omitempty"`
+	Sockopt         *SockoptConfig       `json:"sockopt,omitempty"`
+}
+
+// SockoptConfig carries socket-level options. Mark sets SO_MARK on outbound
+// sockets, used by the sidecar xray to fwmark its own egress so policy routing
+// can divert it around the container's TUN default route.
+type SockoptConfig struct {
+	Mark int `json:"mark,omitempty"`
 }
 
 type TLSSettingsConfig struct {
@@ -112,6 +120,7 @@ type RoutingRule struct {
 	Type        string   `json:"type"`
 	InboundTag  []string `json:"inboundTag,omitempty"`
 	OutboundTag string   `json:"outboundTag,omitempty"`
+	Domain      []string `json:"domain,omitempty"`
 	IP          []string `json:"ip,omitempty"`
 	Network     string   `json:"network,omitempty"`
 	RuleTag     string   `json:"ruleTag,omitempty"`
@@ -164,6 +173,14 @@ type ssServer struct {
 	Port     int    `json:"port"`
 	Method   string `json:"method"`
 	Password string `json:"password"`
+}
+
+type socksOutboundSettings struct {
+	Servers []socksServer `json:"servers"`
+}
+type socksServer struct {
+	Address string `json:"address"`
+	Port    int    `json:"port"`
 }
 
 // Build constructs a complete client-mode xray config from parsed proxy links.

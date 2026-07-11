@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"kudzu/internal/xray"
 	"log"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -21,7 +23,36 @@ const (
 	tunName         = "kudzu0"
 	tunCIDR         = "198.18.0.1/15"
 	runtimeConfPath = "/etc/kudzu/runtime.json"
+
+	// Policy-routing knobs used to divert the sidecar xray's own egress around
+	// the container's TUN default route. The sidecar xray marks its outbound
+	// sockets with kudzuFwmark; a matching ip rule sends marked traffic to
+	// kudzuRouteTable, whose default is the container's original gateway. All
+	// three are netns-local, so the same constants are reused for every container.
+	kudzuFwmark     = 0x1d
+	kudzuRouteTable = 129
+	kudzuRulePrio   = 100
+
+	// sidecarConfDir holds per-pid sidecar and xray config (tmpfs, per-boot).
+	sidecarConfDir = "/run/kudzu"
+	// localSocksPort is where each container's sidecar xray listens on loopback
+	// inside its own netns; tun2socks forwards to it. netns isolation lets every
+	// container reuse the same port.
+	localSocksPort = 10800
+
+	xrayReadyTimeout = 3 * time.Second
+	xrayMaxRestarts  = 3
 )
+
+// sidecarConf is the per-container control file the hook writes and the sidecar
+// reads. It carries everything the sidecar needs that is only available at hook
+// time (the container's routing policy from OCI annotations) plus the host proxy
+// address and xray binary path from runtime.json.
+type sidecarConf struct {
+	HostSocksAddr string              `json:"host_socks_addr"`
+	XrayBinary    string              `json:"xray_binary"`
+	Routing       xray.SidecarRouting `json:"routing"`
+}
 
 type ociState struct {
 	OciVersion string `json:"ociVersion"`
@@ -223,9 +254,26 @@ func cmdHook() error {
 		return fmt.Errorf("OCI state has no pid")
 	}
 
-	socks5Addr, err := readRuntimeConf()
+	socks5Addr, xrayBinary, err := readRuntimeConf()
 	if err != nil {
 		return fmt.Errorf("read runtime conf: %w", err)
+	}
+
+	// The per-container split-routing policy comes from OCI annotations (Docker
+	// labels). Read it now — the sidecar only receives OCI state, not the bundle
+	// spec — and persist it, together with the host proxy address and xray binary,
+	// to a per-pid control file the sidecar loads.
+	routing, err := readContainerRouting(state.Bundle)
+	if err != nil {
+		return fmt.Errorf("read container routing: %w", err)
+	}
+	confPath, err := writeSidecarConf(state.Pid, sidecarConf{
+		HostSocksAddr: socks5Addr,
+		XrayBinary:    xrayBinary,
+		Routing:       routing,
+	})
+	if err != nil {
+		return fmt.Errorf("write sidecar conf: %w", err)
 	}
 
 	self, err := os.Executable()
@@ -235,7 +283,7 @@ func cmdHook() error {
 
 	cmd := exec.Command(self, "runtime", "_sidecar",
 		"--pid", strconv.Itoa(state.Pid),
-		"--socks5", socks5Addr,
+		"--conf", confPath,
 	)
 	cmd.Env = append(os.Environ(),
 		fmt.Sprintf("_KUDZU_NETNS_PID=%d", state.Pid),
@@ -273,33 +321,58 @@ func cmdHook() error {
 
 func cmdSidecar(args []string) error {
 	var pid int
-	var socks5Addr string
+	var confPath string
 	for i := 0; i < len(args)-1; i++ {
 		switch args[i] {
 		case "--pid":
 			pid, _ = strconv.Atoi(args[i+1])
-		case "--socks5":
-			socks5Addr = args[i+1]
+		case "--conf":
+			confPath = args[i+1]
 		}
 	}
-	if pid == 0 || socks5Addr == "" {
-		return fmt.Errorf("usage: _sidecar --pid <n> --socks5 <addr>")
+	if pid == 0 || confPath == "" {
+		return fmt.Errorf("usage: _sidecar --pid <n> --conf <path>")
 	}
 
 	log.SetPrefix(fmt.Sprintf("[kudzu-sidecar pid=%d] ", pid))
+
+	// Always clean up per-pid state on return, including the fail-closed paths
+	// below that abort before the container ever starts.
+	defer cleanupSidecar(pid, confPath)
+
+	conf, err := readSidecarConf(confPath)
+	if err != nil {
+		return fmt.Errorf("read sidecar conf: %w", err)
+	}
+
+	// Fail-closed: bring up the local split-routing xray and confirm it accepts
+	// connections BEFORE installing any routes. If it never comes up we return
+	// without signaling ready, so the hook aborts container creation rather than
+	// letting the container start with an unproxied path.
+	xrayCmd, err := startLocalXray(pid, conf)
+	if err != nil {
+		return fmt.Errorf("start local xray: %w", err)
+	}
+	if err := waitLocalXrayReady(localSocksPort, xrayReadyTimeout); err != nil {
+		killProc(xrayCmd)
+		return fmt.Errorf("local xray not ready: %w", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	localAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(localSocksPort))
+	readyFile := fmt.Sprintf("/tmp/kudzu-sidecar-%d.ready", pid)
 
 	// Probe the container's network namespace. prestart hooks fire during runc
 	// create, BEFORE Docker attaches the veth and configures eth0/routes. The
 	// absence of a default route means the network isn't configured yet.
 	gwIP, origDev, routeErr := discoverDefaultRoute()
-
-	readyFile := fmt.Sprintf("/tmp/kudzu-sidecar-%d.ready", pid)
-
 	if routeErr == nil {
 		// Network already configured (hook ran after Docker's network setup).
 		// Bring up the engine and routes now so the container starts proxied.
-		startEngine(socks5Addr)
-		if err := setupTUNRoutes(socks5Addr, gwIP, origDev); err != nil {
+		startEngine(localAddr)
+		if err := setupTUNRoutes(conf.HostSocksAddr, gwIP, origDev); err != nil {
 			return fmt.Errorf("setup TUN routes: %w", err)
 		}
 		os.WriteFile(readyFile, []byte{}, 0o600)
@@ -317,8 +390,8 @@ func cmdSidecar(args []string) error {
 			for time.Now().Before(deadline) {
 				gwIP, origDev, err := discoverDefaultRoute()
 				if err == nil {
-					startEngine(socks5Addr)
-					if err := setupTUNRoutes(socks5Addr, gwIP, origDev); err != nil {
+					startEngine(localAddr)
+					if err := setupTUNRoutes(conf.HostSocksAddr, gwIP, origDev); err != nil {
 						log.Printf("setup TUN routes: %v", err)
 					} else {
 						log.Printf("TUN routes configured after network setup")
@@ -331,8 +404,10 @@ func cmdSidecar(args []string) error {
 		}()
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// Supervise the local xray: if it dies while the container lives, restart it
+	// a bounded number of times, then fail closed (cancel → engine stops → the
+	// container's default route points at a dead TUN and traffic is dropped).
+	go superviseXray(ctx, cancel, xrayCmd, pid, conf)
 
 	go func() {
 		ticker := time.NewTicker(time.Second)
@@ -355,7 +430,51 @@ func cmdSidecar(args []string) error {
 	if _, err := net.InterfaceByName(tunName); err == nil {
 		engine.Stop()
 	}
+	teardownTUNRoutes()
 	return nil
+}
+
+// superviseXray waits on the local xray child and restarts it if it exits while
+// the container is still running. After xrayMaxRestarts it cancels the sidecar
+// (fail-closed). On ctx cancellation it terminates the child.
+func superviseXray(ctx context.Context, cancel context.CancelFunc, cmd *exec.Cmd, pid int, conf sidecarConf) {
+	restarts := 0
+	for {
+		waitCh := make(chan error, 1)
+		go func(c *exec.Cmd) { waitCh <- c.Wait() }(cmd)
+
+		select {
+		case <-ctx.Done():
+			if cmd.Process != nil {
+				cmd.Process.Signal(syscall.SIGTERM)
+				select {
+				case <-waitCh:
+				case <-time.After(3 * time.Second):
+					cmd.Process.Kill()
+					<-waitCh
+				}
+			}
+			return
+		case err := <-waitCh:
+			if ctx.Err() != nil {
+				return
+			}
+			restarts++
+			if restarts > xrayMaxRestarts {
+				log.Printf("local xray exited %d times (%v); failing closed", restarts, err)
+				cancel()
+				return
+			}
+			log.Printf("local xray exited (%v); restarting (%d/%d)", err, restarts, xrayMaxRestarts)
+			nc, startErr := startLocalXray(pid, conf)
+			if startErr != nil {
+				log.Printf("local xray restart failed: %v; failing closed", startErr)
+				cancel()
+				return
+			}
+			cmd = nc
+		}
+	}
 }
 
 // startEngine creates the kudzu0 TUN via /dev/net/tun + TUNSETIFF, attaches
@@ -413,13 +532,15 @@ func discoverDefaultRoute() (gwIP, ifName string, err error) {
 	return "", "", fmt.Errorf("no default route in /proc/net/route")
 }
 
-// setupTUNRoutes brings kudzu0 up, assigns its address, adds a bypass host
-// route for the SOCKS5 proxy so it stays reachable via the original interface,
-// and replaces the default route to send all other traffic through the TUN.
-func setupTUNRoutes(socks5Addr, gwIP, origDev string) error {
-	socks5Host, _, err := net.SplitHostPort(socks5Addr)
+// setupTUNRoutes brings kudzu0 up, installs the fwmark bypass table + policy rule
+// that lets the sidecar xray's own (marked) egress escape the TUN, adds a host
+// bypass route for the host SOCKS5 proxy, and replaces the default route to send
+// all other traffic through the TUN. hostSocksAddr is the host proxy the sidecar
+// xray relays to. gwIP/origDev are the container's original default route.
+func setupTUNRoutes(hostSocksAddr, gwIP, origDev string) error {
+	socks5Host, _, err := net.SplitHostPort(hostSocksAddr)
 	if err != nil {
-		return fmt.Errorf("parse socks5 addr %q: %w", socks5Addr, err)
+		return fmt.Errorf("parse host socks addr %q: %w", hostSocksAddr, err)
 	}
 
 	for _, args := range [][]string{
@@ -435,13 +556,34 @@ func setupTUNRoutes(socks5Addr, gwIP, origDev string) error {
 		}
 	}
 
+	// Bypass table + policy rule: the sidecar xray marks its outbound sockets
+	// with kudzuFwmark; without this, its own egress would hit the kudzu0 default
+	// route below and loop back into tun2socks. Install these BEFORE swapping the
+	// default so there is never a window where marked traffic has no escape.
+	onLink := gwIP == "" || gwIP == "0.0.0.0"
+	var tableDefault []string
+	if onLink {
+		tableDefault = []string{"route", "replace", "default", "dev", origDev, "table", strconv.Itoa(kudzuRouteTable)}
+	} else {
+		tableDefault = []string{"route", "replace", "default", "via", gwIP, "dev", origDev, "table", strconv.Itoa(kudzuRouteTable)}
+	}
+	if out, err := exec.Command("ip", tableDefault...).CombinedOutput(); err != nil {
+		return fmt.Errorf("ip %v: %w\n%s", tableDefault, err, out)
+	}
+	// "replace" the rule via del-then-add so a re-run doesn't stack duplicates.
+	exec.Command("ip", "rule", "del", "fwmark", fmt.Sprintf("0x%x", kudzuFwmark), "table", strconv.Itoa(kudzuRouteTable)).Run()
+	ruleArgs := []string{"rule", "add", "fwmark", fmt.Sprintf("0x%x", kudzuFwmark), "table", strconv.Itoa(kudzuRouteTable), "priority", strconv.Itoa(kudzuRulePrio)}
+	if out, err := exec.Command("ip", ruleArgs...).CombinedOutput(); err != nil {
+		return fmt.Errorf("ip %v: %w\n%s", ruleArgs, err, out)
+	}
+
 	// Add a host route for the SOCKS5 server so it stays reachable after the
 	// default route moves to the TUN. When socks5Host == gwIP (the typical
 	// Docker bridge setup), "via <gw>" would be rejected by the kernel (nexthop
 	// equals destination), so use an on-link route instead.
 	if origDev != "" {
 		var bypassArgs []string
-		if socks5Host == gwIP || gwIP == "" {
+		if socks5Host == gwIP || onLink {
 			bypassArgs = []string{"route", "add", socks5Host + "/32", "dev", origDev}
 		} else {
 			bypassArgs = []string{"route", "add", socks5Host + "/32", "via", gwIP, "dev", origDev}
@@ -461,6 +603,14 @@ func setupTUNRoutes(socks5Addr, gwIP, origDev string) error {
 	return nil
 }
 
+// teardownTUNRoutes removes the fwmark policy rule and flushes the bypass table.
+// Best-effort: the netns is normally destroyed with the container, so this only
+// matters if the sidecar outlives a container restart in the same netns.
+func teardownTUNRoutes() {
+	exec.Command("ip", "rule", "del", "fwmark", fmt.Sprintf("0x%x", kudzuFwmark), "table", strconv.Itoa(kudzuRouteTable)).Run()
+	exec.Command("ip", "route", "flush", "table", strconv.Itoa(kudzuRouteTable)).Run()
+}
+
 // sidecarLogPath is where a container's sidecar writes its logs. Kept per-pid
 // so concurrent containers don't interleave, and so the file can be inspected
 // after the fact (the sidecar's stderr is otherwise lost once the hook exits).
@@ -468,21 +618,179 @@ func sidecarLogPath(pid int) string {
 	return fmt.Sprintf("/var/log/kudzu-sidecar-%d.log", pid)
 }
 
-func readRuntimeConf() (string, error) {
-	data, err := os.ReadFile(runtimeConfPath)
+func sidecarConfPath(pid int) string {
+	return filepath.Join(sidecarConfDir, fmt.Sprintf("sidecar-%d.json", pid))
+}
+
+func xrayConfPath(pid int) string {
+	return filepath.Join(sidecarConfDir, fmt.Sprintf("xray-%d.json", pid))
+}
+
+// readContainerRouting extracts the per-container split-routing policy from the
+// OCI annotations in the bundle spec (Docker surfaces container labels there).
+// A container with no kudzu.route.* annotations yields a zero-value policy, which
+// BuildSidecar treats as proxy-everything — the original all-through behavior.
+func readContainerRouting(bundle string) (xray.SidecarRouting, error) {
+	var r xray.SidecarRouting
+	if bundle == "" {
+		return r, nil
+	}
+	data, err := os.ReadFile(filepath.Join(bundle, "config.json"))
+	if err != nil {
+		// Missing/unreadable spec: proceed with the proxy-everything default
+		// rather than aborting; the sidecar still enforces proxying.
+		return r, nil
+	}
+	var spec struct {
+		Annotations map[string]string `json:"annotations"`
+	}
+	if err := json.Unmarshal(data, &spec); err != nil {
+		return r, fmt.Errorf("parse bundle spec: %w", err)
+	}
+	a := spec.Annotations
+	r.Default = a["kudzu.route.default"]
+	r.ProxyDomains = splitList(a["kudzu.route.proxy.domains"])
+	r.DirectDomains = splitList(a["kudzu.route.direct.domains"])
+	r.ProxyCIDRs = splitList(a["kudzu.route.proxy.cidrs"])
+	r.DirectCIDRs = splitList(a["kudzu.route.direct.cidrs"])
+	return r, nil
+}
+
+// splitList splits a comma-separated annotation value into trimmed, non-empty
+// entries.
+func splitList(s string) []string {
+	if s == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func writeSidecarConf(pid int, conf sidecarConf) (string, error) {
+	if err := os.MkdirAll(sidecarConfDir, 0o755); err != nil {
+		return "", err
+	}
+	data, err := json.Marshal(conf)
 	if err != nil {
 		return "", err
 	}
-	var conf struct {
-		Socks5Addr string `json:"socks5_addr"`
-	}
-	if err := json.Unmarshal(data, &conf); err != nil {
+	path := sidecarConfPath(pid)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
 		return "", err
 	}
-	if conf.Socks5Addr == "" {
-		return "", fmt.Errorf("socks5_addr not set in %s", runtimeConfPath)
+	return path, nil
+}
+
+func readSidecarConf(path string) (sidecarConf, error) {
+	var conf sidecarConf
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return conf, err
 	}
-	return conf.Socks5Addr, nil
+	if err := json.Unmarshal(data, &conf); err != nil {
+		return conf, err
+	}
+	if conf.HostSocksAddr == "" || conf.XrayBinary == "" {
+		return conf, fmt.Errorf("sidecar conf missing host_socks_addr or xray_binary")
+	}
+	return conf, nil
+}
+
+// startLocalXray generates the split-routing config for this container and starts
+// a dedicated xray-core inside the container netns. The child inherits the netns
+// (the sidecar already setns'd into it) and binds 127.0.0.1:localSocksPort there.
+// It runs in its own session so it can be signalled as a group on shutdown.
+func startLocalXray(pid int, conf sidecarConf) (*exec.Cmd, error) {
+	cfg, err := xray.BuildSidecar(localSocksPort, conf.HostSocksAddr, kudzuFwmark, conf.Routing, "")
+	if err != nil {
+		return nil, fmt.Errorf("build sidecar xray config: %w", err)
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(sidecarConfDir, 0o755); err != nil {
+		return nil, err
+	}
+	cfgPath := xrayConfPath(pid)
+	if err := os.WriteFile(cfgPath, data, 0o600); err != nil {
+		return nil, err
+	}
+
+	cmd := exec.Command(conf.XrayBinary, "run", "-c", cfgPath)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	log.Printf("local xray started (pid=%d cfg=%s socks=127.0.0.1:%d)", cmd.Process.Pid, cfgPath, localSocksPort)
+	return cmd, nil
+}
+
+// waitLocalXrayReady blocks until the local xray SOCKS port accepts a connection
+// or the timeout elapses.
+func waitLocalXrayReady(port int, timeout time.Duration) error {
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if err == nil {
+			c.Close()
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return fmt.Errorf("xray socks %s did not accept within %s", addr, timeout)
+}
+
+// killProc terminates a process (SIGTERM, then SIGKILL) and reaps it. Only used
+// on the early-failure path before the supervisor goroutine takes over waiting.
+func killProc(cmd *exec.Cmd) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	cmd.Process.Signal(syscall.SIGTERM)
+	done := make(chan struct{})
+	go func() { cmd.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		cmd.Process.Kill()
+		<-done
+	}
+}
+
+// cleanupSidecar removes the per-pid control and xray config files on shutdown.
+func cleanupSidecar(pid int, confPath string) {
+	os.Remove(confPath)
+	os.Remove(xrayConfPath(pid))
+}
+
+func readRuntimeConf() (socks5Addr, xrayBinary string, err error) {
+	data, err := os.ReadFile(runtimeConfPath)
+	if err != nil {
+		return "", "", err
+	}
+	var conf struct {
+		Socks5Addr string `json:"socks5_addr"`
+		XrayBinary string `json:"xray_binary"`
+	}
+	if err := json.Unmarshal(data, &conf); err != nil {
+		return "", "", err
+	}
+	if conf.Socks5Addr == "" {
+		return "", "", fmt.Errorf("socks5_addr not set in %s", runtimeConfPath)
+	}
+	if conf.XrayBinary == "" {
+		return "", "", fmt.Errorf("xray_binary not set in %s", runtimeConfPath)
+	}
+	return conf.Socks5Addr, conf.XrayBinary, nil
 }
 
 func execRunc(args []string) {

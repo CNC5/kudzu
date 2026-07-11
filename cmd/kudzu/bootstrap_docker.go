@@ -83,7 +83,16 @@ func runBootstrapDocker(root, kudzuConfigPath string) error {
 		fmt.Println("skipped ~/.docker/config.json (not applicable with --root)")
 	}
 
-	if err := writeRuntimeConf(root+runtimeConfPath, containerSocks5); err != nil {
+	// The sidecar (running in each container's netns but on the host filesystem)
+	// execs this xray binary. Resolve to an absolute path since the config default
+	// (./xray-bin) is relative to kudzu's working directory, which the sidecar
+	// does not share.
+	xrayBinary, err := filepath.Abs(cfg.XrayBinary)
+	if err != nil {
+		return fmt.Errorf("resolve xray binary path %q: %w", cfg.XrayBinary, err)
+	}
+
+	if err := writeRuntimeConf(root+runtimeConfPath, containerSocks5, xrayBinary); err != nil {
 		return err
 	}
 	return nil
@@ -188,13 +197,13 @@ func cleanupDockerConfigJSON(httpAddr string) error {
 	return nil
 }
 
-// writeRuntimeConf writes the runtime.json with the SOCKS5 address
-// kudzu-runtime's sidecar should dial into.
-func writeRuntimeConf(path, socks5Addr string) error {
+// writeRuntimeConf writes the runtime.json with the SOCKS5 address the sidecar's
+// local xray relays proxied traffic to, and the xray binary the sidecar execs.
+func writeRuntimeConf(path, socks5Addr, xrayBinary string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("creating %s: %w", filepath.Dir(path), err)
 	}
-	conf := map[string]any{"socks5_addr": socks5Addr}
+	conf := map[string]any{"socks5_addr": socks5Addr, "xray_binary": xrayBinary}
 	if err := writeJSONFile(path, conf); err != nil {
 		return fmt.Errorf("writing %s: %w", path, err)
 	}
