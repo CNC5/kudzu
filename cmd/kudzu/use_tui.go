@@ -419,9 +419,25 @@ func (m useModel) viewSelect() string {
 	return b.String()
 }
 
+// previewRules returns the committed rules plus the rule currently being typed
+// (when its value is non-empty), so the live preview reflects keystrokes before
+// the rule is committed with enter.
+func (m useModel) previewRules() []exprRule {
+	if v := strings.TrimSpace(m.value.Value()); v != "" {
+		rules := make([]exprRule, len(m.rules), len(m.rules)+1)
+		copy(rules, m.rules)
+		return append(rules, exprRule{
+			field: fieldChoices[m.fieldIdx],
+			op:    opChoices[m.opIdx],
+			value: v,
+		})
+	}
+	return m.rules
+}
+
 func (m useModel) viewExpr() string {
 	var b strings.Builder
-	f := buildExprFilter(m.rules, m.combinator)
+	f := buildExprFilter(m.previewRules(), m.combinator)
 	matched := 0
 	for _, l := range m.links {
 		if f.Match(l) {
