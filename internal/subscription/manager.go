@@ -136,6 +136,29 @@ func linkKey(l *link.ProxyLink) string {
 }
 
 func (m *Manager) fetchOne(ctx context.Context, sub config.SubscriptionConfig) ([]*link.ProxyLink, error) {
+	links, err := FetchLinks(ctx, m.client, sub)
+	if err != nil {
+		return nil, err
+	}
+	if sub.Filter != nil {
+		kept := links[:0:0]
+		for _, l := range links {
+			if sub.Filter.Match(l) {
+				kept = append(kept, l)
+			}
+		}
+		if dropped := len(links) - len(kept); dropped > 0 {
+			slog.Info("subscription links filtered", "name", sub.Name, "kept", len(kept), "dropped", dropped)
+		}
+		links = kept
+	}
+	return links, nil
+}
+
+// FetchLinks performs the HTTP GET for a subscription and decodes the body into
+// proxy links. It does not apply the subscription's filter or touch any cache,
+// so callers (e.g. the interactive `use` TUI) see the full, unfiltered list.
+func FetchLinks(ctx context.Context, client *http.Client, sub config.SubscriptionConfig) ([]*link.ProxyLink, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sub.URL, nil)
 	if err != nil {
 		return nil, err
@@ -149,7 +172,7 @@ func (m *Manager) fetchOne(ctx context.Context, sub config.SubscriptionConfig) (
 		req.Header.Set(k, v)
 	}
 
-	resp, err := m.client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -163,10 +186,10 @@ func (m *Manager) fetchOne(ctx context.Context, sub config.SubscriptionConfig) (
 		return nil, err
 	}
 
-	return m.decode(body), nil
+	return decode(body), nil
 }
 
-func (m *Manager) decode(body []byte) []*link.ProxyLink {
+func decode(body []byte) []*link.ProxyLink {
 	if decoded, err := looseBase64(strings.TrimSpace(string(body))); err == nil {
 		lines := splitLines(string(decoded))
 		if links := link.ParseLinks(lines); len(links) > 0 {

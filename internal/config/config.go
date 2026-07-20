@@ -7,6 +7,7 @@ import (
 	"os"
 	"time"
 
+	"kudzu/internal/filter"
 	"gopkg.in/yaml.v3"
 )
 
@@ -33,6 +34,7 @@ type SubscriptionConfig struct {
 	Name      string            `yaml:"name"`
 	UserAgent string            `yaml:"user_agent"`
 	Headers   map[string]string `yaml:"headers,omitempty"`
+	Filter    *filter.Filter    `yaml:"filter,omitempty"`
 }
 
 func (c *Config) Defaults() {
@@ -72,6 +74,11 @@ func (c *Config) Validate() error {
 	for _, addr := range []string{c.Listen.HTTP, c.Listen.SOCKS5} {
 		if _, _, err := net.SplitHostPort(addr); err != nil {
 			return fmt.Errorf("invalid listen address %q: %w", addr, err)
+		}
+	}
+	for _, sub := range c.Subscriptions {
+		if err := sub.Filter.Validate(); err != nil {
+			return fmt.Errorf("subscription %q filter: %w", sub.Name, err)
 		}
 	}
 	return nil

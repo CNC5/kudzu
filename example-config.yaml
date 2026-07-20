@@ -19,6 +19,25 @@ subscriptions:
       X-Hwid: a1b2c3d4e5f67890
       X-Real-Ip: 101.202.303.404
       X-Forwarded-For: 101.202.303.404
+    # Optional: keep only the links you want. A filter is a recursive tree of
+    # leaf and branch nodes; a link is used only if the tree matches it.
+    #
+    #   leaf:   field / op / value  (+ optional `not: true` to negate)
+    #   branch: `and:` or `or:` holding a list of sub-filters (also negatable)
+    #
+    #   fields: name protocol host port user network security sni alpn flow path
+    #   ops:    contains (default) · equals · prefix · suffix · regex
+    #           (all case-insensitive except regex)
+    #
+    # The interactive `kudzu use <url>` picker builds this block for you.
+    #
+    # Example: US or Germany servers, but never anything marked "expire".
+    filter:
+      and:
+        - or:
+            - { field: name, op: contains, value: "US" }
+            - { field: name, op: contains, value: "DE" }
+        - { field: name, op: contains, value: "expire", not: true }
 
 refresh_interval: 6h
 cache_file: ./kudzu-cache.json
