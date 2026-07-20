@@ -16,6 +16,7 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
 )
 
 // runUseTUI fetches the subscription and drives the interactive affinity picker.
@@ -75,10 +76,11 @@ type useModel struct {
 	err     error
 
 	// list navigation (shared by select + expr preview)
-	cursor int
-	top    int
-	height int
-	width  int
+	cursor     int
+	top        int
+	height     int // visible rows for the select list
+	width      int
+	termHeight int
 
 	// mode picker
 	modeCursor int
@@ -117,8 +119,22 @@ func newUseModel(sub config.SubscriptionConfig) useModel {
 		value:      ti,
 		combinator: "or",
 		height:     15,
-		width:      80,
+		width:      100,
+		termHeight: 24,
 	}
+}
+
+// selectChrome is the number of non-list lines in the select view (title,
+// spacing, scroll indicator, footer). listBudget subtracts it from the terminal
+// height so the proxy list fills the remaining space.
+const selectChrome = 6
+
+func (m useModel) listBudget() int {
+	h := m.termHeight - selectChrome
+	if h < 3 {
+		return 3
+	}
+	return h
 }
 
 func (m useModel) Init() tea.Cmd {
@@ -143,9 +159,8 @@ func (m useModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
-		if h := msg.Height - 8; h > 3 {
-			m.height = h
-		}
+		m.termHeight = msg.Height
+		m.height = m.listBudget()
 		return m, nil
 
 	case fetchedMsg:
@@ -391,12 +406,37 @@ func (m useModel) viewMode() string {
 	return b.String()
 }
 
+// linkLabel renders one proxy as its filterable field values, using the exact
+// filter field names (protocol, host, network, sni, …) so it is clear what can
+// be typed into the filter. The line is truncated to the terminal width.
 func (m useModel) linkLabel(l *link.ProxyLink) string {
 	name := l.Name
 	if name == "" {
 		name = "(unnamed)"
 	}
-	return fmt.Sprintf("%-32s %s %s:%d", truncateStr(name, 32), l.Protocol, l.Host, l.Port)
+	fields := []string{
+		"protocol=" + l.Protocol,
+		"host=" + l.Host,
+		fmt.Sprintf("port=%d", l.Port),
+	}
+	for _, kv := range []struct{ k, v string }{
+		{"network", l.Params.Network},
+		{"security", l.Params.Security},
+		{"sni", l.Params.SNI},
+		{"flow", l.Params.Flow},
+		{"alpn", l.Params.ALPN},
+		{"path", l.Params.Path},
+	} {
+		if kv.v != "" {
+			fields = append(fields, kv.k+"="+kv.v)
+		}
+	}
+	nameCol := runewidth.FillRight(runewidth.Truncate(name, 28, "…"), 28)
+	label := nameCol + " " + strings.Join(fields, " ")
+	if max := m.width - 8; max > 12 {
+		label = runewidth.Truncate(label, max, "…")
+	}
+	return label
 }
 
 func (m useModel) viewSelect() string {
@@ -458,16 +498,21 @@ func (m useModel) viewExpr() string {
 	fmt.Fprintf(&b, " new rule:  field=%s  op=%s\n", okStyle.Render(fieldChoices[m.fieldIdx]), okStyle.Render(opChoices[m.opIdx]))
 	fmt.Fprintf(&b, " %s\n\n", m.value.View())
 
-	// preview matching links
+	// preview matching links, filling the remaining terminal height
+	budget := m.termHeight - 11 - max(len(m.rules), 1)
+	if budget < 3 {
+		budget = 3
+	}
 	fmt.Fprintf(&b, " %s\n", dimStyle.Render("matching:"))
 	shown := 0
 	for _, l := range m.links {
 		if f.Match(l) {
-			fmt.Fprintf(&b, "   %s\n", m.linkLabel(l))
-			if shown++; shown >= 6 {
-				fmt.Fprintf(&b, "   %s\n", dimStyle.Render("..."))
+			if shown >= budget {
+				fmt.Fprintf(&b, "   %s\n", dimStyle.Render("…more"))
 				break
 			}
+			fmt.Fprintf(&b, "   %s\n", m.linkLabel(l))
+			shown++
 		}
 	}
 
@@ -508,15 +553,4 @@ func (m useModel) viewConfirm() string {
 	}
 	fmt.Fprintf(&b, "\n Write this subscription + filter to your config? %s\n", hintStyle.Render("[y/N]"))
 	return b.String()
-}
-
-func truncateStr(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	if n <= 1 {
-		return string(r[:n])
-	}
-	return string(r[:n-1]) + "…"
 }
