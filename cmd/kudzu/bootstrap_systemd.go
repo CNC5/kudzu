@@ -7,6 +7,9 @@ import (
 	"kudzu/internal/config"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"github.com/mattn/go-isatty"
 )
 
 const (
@@ -42,6 +45,7 @@ ExecStart=%s run --config %s
 Restart=on-failure
 RestartSec=5s
 WorkingDirectory=%s
+RuntimeDirectory=kudzu
 
 [Install]
 WantedBy=multi-user.target
@@ -54,9 +58,10 @@ func bootstrapSystemdCmd(args []string) {
 	configDest := fs.String("config-dest", systemdConfigDest, "canonical config destination path")
 	binPath    := fs.String("bin-path", systemdBinPath, "canonical binary install path")
 	unitPath   := fs.String("unit-path", systemdUnitPath, "canonical unit file path")
+	force      := fs.Bool("force", false, "overwrite an existing config without prompting")
 	fs.Parse(args)
 
-	if err := runBootstrapSystemd(*root, *configPath, *binPath, *configDest, *unitPath); err != nil {
+	if err := runBootstrapSystemd(*root, *configPath, *binPath, *configDest, *unitPath, *force); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
@@ -78,7 +83,9 @@ func bootstrapSystemdCmd(args []string) {
 
 // runBootstrapSystemd installs the binary, config, and systemd unit.
 // root is prepended to all write paths; canonical paths (used in unit content) are unaffected.
-func runBootstrapSystemd(root, configSrc, binCanon, configCanon, unitCanon string) error {
+// An existing config at the destination is preserved unless force is set or the
+// user confirms an overwrite on an interactive terminal.
+func runBootstrapSystemd(root, configSrc, binCanon, configCanon, unitCanon string, force bool) error {
 	writeBin    := root + binCanon
 	writeConfig := root + configCanon
 	writeUnit   := root + unitCanon
@@ -93,10 +100,12 @@ func runBootstrapSystemd(root, configSrc, binCanon, configCanon, unitCanon strin
 			fmt.Fprintf(os.Stderr, "         When running as a systemd service it resolves relative to WorkingDirectory=%s.\n", filepath.Dir(configCanon))
 			fmt.Fprintf(os.Stderr, "         Consider using an absolute path, e.g. /usr/local/bin/xray\n\n")
 		}
-		if err := installConfig(configSrc, writeConfig); err != nil {
-			return fmt.Errorf("install config: %w", err)
+		if confirmConfigWrite(writeConfig, force) {
+			if err := installConfig(configSrc, writeConfig); err != nil {
+				return fmt.Errorf("install config: %w", err)
+			}
 		}
-	} else {
+	} else if confirmConfigWrite(writeConfig, force) {
 		if err := writeSkeletonConfig(writeConfig); err != nil {
 			return fmt.Errorf("write skeleton config: %w", err)
 		}
@@ -149,6 +158,31 @@ func installBinary(destPath string) error {
 	}
 	fmt.Println("installed", destPath)
 	return nil
+}
+
+// confirmConfigWrite decides whether an existing config at destPath may be
+// overwritten. A missing file or --force allows the write outright. Otherwise,
+// on an interactive terminal the user is prompted; with no TTY (e.g. the
+// installer container) the existing config is kept.
+func confirmConfigWrite(destPath string, force bool) bool {
+	if _, err := os.Stat(destPath); err != nil {
+		return true // does not exist (or unreadable) — safe to write
+	}
+	if force {
+		return true
+	}
+	if !isatty.IsTerminal(os.Stdin.Fd()) {
+		fmt.Printf("keeping existing config %s (use --force to overwrite)\n", destPath)
+		return false
+	}
+	fmt.Fprintf(os.Stderr, "config %s already exists. overwrite? [y/N]: ", destPath)
+	var ans string
+	fmt.Fscan(os.Stdin, &ans)
+	if strings.ToLower(strings.TrimSpace(ans)) != "y" {
+		fmt.Println("keeping existing config", destPath)
+		return false
+	}
+	return true
 }
 
 func installConfig(srcPath, destPath string) error {

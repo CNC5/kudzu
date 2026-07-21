@@ -19,17 +19,22 @@ import (
 type Daemon struct {
 	cfg            atomic.Pointer[config.Config] // swapped atomically on hot-reload
 	configPath     string
+	controlSocket  string
 	sub            *subscription.Manager
 	xraymgr        *xray.Manager
 	apiPort        int
-	activeProxyIdx atomic.Int32       // read by connectionMonitor goroutine, written by main loop
-	proxyCount     int                // only accessed by main loop
-	reloadInterval chan time.Duration // signals refreshLoop to reset its ticker
+	activeProxyIdx atomic.Int32          // read by connectionMonitor goroutine, written by main loop
+	proxyCount     int                   // only accessed by main loop
+	reloadInterval chan time.Duration    // signals refreshLoop to reset its ticker
+	startTime      time.Time             // set once at Run; read by main loop
+	lastRefresh    time.Time             // only accessed by main loop
+	status         atomic.Pointer[Status] // published by main loop, read by control server
 }
 
-func New(cfg *config.Config, configPath string) *Daemon {
+func New(cfg *config.Config, configPath, controlSocket string) *Daemon {
 	d := &Daemon{
 		configPath:     configPath,
+		controlSocket:  controlSocket,
 		sub:            subscription.New(cfg.Subscriptions, cfg.CacheFile, cfg.Links),
 		xraymgr:        xray.NewManager(cfg.XrayBinary, cfg.XrayVersion),
 		reloadInterval: make(chan time.Duration, 1),
@@ -44,6 +49,7 @@ func (d *Daemon) config() *config.Config { return d.cfg.Load() }
 
 func (d *Daemon) Run(ctx context.Context) error {
 	slog.Info("starting kudzu")
+	d.startTime = time.Now()
 
 	if err := d.xraymgr.EnsureBinary(ctx); err != nil {
 		return fmt.Errorf("ensure xray binary: %w", err)
@@ -92,6 +98,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	go d.refreshLoop(ctx, triggerRefresh)
 	go d.connectionMonitor(ctx, triggerFailover)
 	go d.watchConfig(ctx, reloadCh)
+	go d.serveControl(ctx)
 
 	for {
 		select {
@@ -116,6 +123,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 				slog.Warn("no proxy links after refresh, keeping current config")
 				continue
 			}
+			d.lastRefresh = time.Now()
 			d.activeProxyIdx.Store(0)
 			if err := d.applyProxies(ctx); err != nil {
 				slog.Error("failed to apply refreshed proxy config", "err", err)
@@ -153,7 +161,9 @@ func (d *Daemon) applyProxies(ctx context.Context) error {
 	if proxyCount > 0 && idx >= proxyCount {
 		d.activeProxyIdx.Store(0)
 	}
-	return d.xraymgr.Apply(cfg, d.apiPort, 5*time.Second)
+	err = d.xraymgr.Apply(cfg, d.apiPort, 5*time.Second)
+	d.publishStatus()
+	return err
 }
 
 func (d *Daemon) refreshLoop(ctx context.Context, triggerRefresh func()) {

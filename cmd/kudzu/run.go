@@ -50,7 +50,7 @@ func runCmd(args []string) {
 		cancel()
 	}()
 
-	d := daemon.New(cfg, *configPath)
+	d := daemon.New(cfg, *configPath, cfg.ControlSocketPath())
 	if err := d.Run(ctx); err != nil {
 		slog.Error("daemon error", "err", err)
 		os.Exit(1)

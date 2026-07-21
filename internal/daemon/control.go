@@ -1,0 +1,101 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+// Status is a point-in-time snapshot of the daemon's state, served over the
+// control socket to `kudzu status`. It is built on the main loop and published
+// into an atomic pointer, so the control server never touches loop-owned state.
+type Status struct {
+	ActiveProxyIdx int       `json:"active_proxy_idx"`
+	ProxyCount     int       `json:"proxy_count"`
+	ActiveTag      string    `json:"active_tag"`
+	Subscriptions  int       `json:"subscriptions"`
+	Links          int       `json:"links"`
+	ListenHTTP     string    `json:"listen_http"`
+	ListenSOCKS5   string    `json:"listen_socks5"`
+	XrayRunning    bool      `json:"xray_running"`
+	StartTime      time.Time `json:"start_time"`
+	LastRefresh    time.Time `json:"last_refresh"`
+	Uptime         string    `json:"uptime"`
+}
+
+// publishStatus snapshots the current daemon state into d.status. Must be called
+// from the main loop goroutine (the sole writer of proxyCount/lastRefresh/etc.).
+func (d *Daemon) publishStatus() {
+	c := d.config()
+	idx := int(d.activeProxyIdx.Load())
+	s := &Status{
+		ActiveProxyIdx: idx,
+		ProxyCount:     d.proxyCount,
+		ActiveTag:      fmt.Sprintf("proxy-%d", idx),
+		Subscriptions:  len(c.Subscriptions),
+		Links:          len(c.Links),
+		ListenHTTP:     c.Listen.HTTP,
+		ListenSOCKS5:   c.Listen.SOCKS5,
+		XrayRunning:    d.xraymgr.Running(),
+		StartTime:      d.startTime,
+		LastRefresh:    d.lastRefresh,
+	}
+	d.status.Store(s)
+}
+
+// serveControl runs a small HTTP server over a Unix domain socket that reports
+// daemon status. The socket is removed on startup (clearing a stale one from an
+// unclean exit) and on shutdown.
+func (d *Daemon) serveControl(ctx context.Context) {
+	socketPath := d.controlSocket
+	if socketPath == "" {
+		return
+	}
+
+	if err := os.MkdirAll(filepath.Dir(socketPath), 0o755); err != nil {
+		slog.Error("control socket dir", "path", socketPath, "err", err)
+		return
+	}
+	_ = os.Remove(socketPath)
+
+	l, err := net.Listen("unix", socketPath)
+	if err != nil {
+		slog.Error("control socket listen failed", "path", socketPath, "err", err)
+		return
+	}
+	_ = os.Chmod(socketPath, 0o660)
+	slog.Info("control socket listening", "path", socketPath)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/status", d.handleStatus)
+	srv := &http.Server{Handler: mux}
+
+	go func() {
+		<-ctx.Done()
+		srv.Close()
+		os.Remove(socketPath)
+	}()
+
+	if err := srv.Serve(l); err != nil && err != http.ErrServerClosed {
+		slog.Warn("control server stopped", "err", err)
+	}
+}
+
+func (d *Daemon) handleStatus(w http.ResponseWriter, r *http.Request) {
+	s := d.status.Load()
+	if s == nil {
+		http.Error(w, "status not available yet", http.StatusServiceUnavailable)
+		return
+	}
+	// Copy so the live Uptime computation doesn't mutate the shared snapshot.
+	out := *s
+	out.Uptime = time.Since(s.StartTime).Round(time.Second).String()
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(&out)
+}

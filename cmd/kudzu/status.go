@@ -1,0 +1,124 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"kudzu/internal/config"
+	"net"
+	"net/http"
+	"os"
+)
+
+// daemonStatus mirrors daemon.Status for decoding. Kept local so the CLI doesn't
+// import the daemon package.
+type daemonStatus struct {
+	ActiveProxyIdx int    `json:"active_proxy_idx"`
+	ProxyCount     int    `json:"proxy_count"`
+	ActiveTag      string `json:"active_tag"`
+	Subscriptions  int    `json:"subscriptions"`
+	Links          int    `json:"links"`
+	ListenHTTP     string `json:"listen_http"`
+	ListenSOCKS5   string `json:"listen_socks5"`
+	XrayRunning    bool   `json:"xray_running"`
+	StartTime      string `json:"start_time"`
+	LastRefresh    string `json:"last_refresh"`
+	Uptime         string `json:"uptime"`
+}
+
+func statusCmd(args []string) {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	jsonOut := fs.Bool("json", false, "print the raw JSON status")
+	socket := fs.String("socket", "", "control socket path (default: from config or per-user convention)")
+	fs.Parse(args)
+
+	socketPath := *socket
+	if socketPath == "" {
+		socketPath = discoverControlSocket()
+	}
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", socketPath)
+			},
+		},
+	}
+
+	resp, err := client.Get("http://kudzu/status")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || isConnRefused(err) {
+			fmt.Fprintf(os.Stderr, "kudzu daemon not reachable at %s (is `kudzu run` running?)\n", socketPath)
+		} else {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		}
+		os.Exit(1)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: read response: %v\n", err)
+		os.Exit(1)
+	}
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "daemon returned %s: %s\n", resp.Status, string(body))
+		os.Exit(1)
+	}
+
+	if *jsonOut {
+		os.Stdout.Write(body)
+		if len(body) > 0 && body[len(body)-1] != '\n' {
+			fmt.Println()
+		}
+		return
+	}
+
+	var s daemonStatus
+	if err := json.Unmarshal(body, &s); err != nil {
+		fmt.Fprintf(os.Stderr, "error: decode status: %v\n", err)
+		os.Exit(1)
+	}
+	printStatus(s)
+}
+
+func printStatus(s daemonStatus) {
+	xray := "down"
+	if s.XrayRunning {
+		xray = "up"
+	}
+	fmt.Printf("xray:          %s\n", xray)
+	fmt.Printf("active proxy:  %s (%d of %d)\n", s.ActiveTag, s.ActiveProxyIdx+1, s.ProxyCount)
+	fmt.Printf("subscriptions: %d\n", s.Subscriptions)
+	fmt.Printf("links:         %d\n", s.Links)
+	fmt.Printf("listen http:   %s\n", s.ListenHTTP)
+	fmt.Printf("listen socks5: %s\n", s.ListenSOCKS5)
+	fmt.Printf("uptime:        %s\n", s.Uptime)
+	if lr := s.LastRefresh; lr != "" && lr != "0001-01-01T00:00:00Z" {
+		fmt.Printf("last refresh:  %s\n", lr)
+	} else {
+		fmt.Printf("last refresh:  never\n")
+	}
+}
+
+// discoverControlSocket resolves the socket path the daemon would use: honoring a
+// control_socket override in a discoverable config, else the per-user default.
+func discoverControlSocket() string {
+	if path := discoverConfig(); path != "" {
+		if cfg, err := config.LoadRaw(path); err == nil {
+			return cfg.ControlSocketPath()
+		}
+	}
+	return config.DefaultControlSocket()
+}
+
+func isConnRefused(err error) bool {
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	return false
+}

@@ -46,3 +46,7 @@ data_dir: .
 stall_detection_window: 50
 
 log_level: info
+
+# Unix socket the daemon serves status on, queried by `kudzu status`. Omit to use
+# the per-user default (/run/kudzu/kudzu.sock as root, else $XDG_RUNTIME_DIR/kudzu/kudzu.sock).
+# control_socket: /run/kudzu/kudzu.sock

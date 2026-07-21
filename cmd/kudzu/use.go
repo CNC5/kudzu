@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/hex"
 	"flag"
@@ -9,6 +10,7 @@ import (
 	"kudzu/internal/link"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 
 	"github.com/mattn/go-isatty"
@@ -46,52 +48,53 @@ func useCmd(args []string) {
 	}
 
 	// Interactive path: fetch the subscription live and let the user pick which
-	// links to keep, then write the subscription + filter to config.
+	// links to keep, then merge the subscription + filter into config.
 	if isSub && outPath != "-" && !*noTUI && isatty.IsTerminal(os.Stdout.Fd()) {
 		useInteractive(input, outPath)
 		return
 	}
 
+	// Build the new entry to add.
+	var sub *config.SubscriptionConfig
+	if isSub {
+		s := defaultSubscription(input)
+		sub = &s
+	}
+
+	// Stdout: always emit a fresh, standalone config (never merge a file).
 	if outPath == "-" {
-		fmt.Print(buildUseConfig(input, isSub, ""))
+		cfg := &useConfigFile{}
+		cfg.backfillDefaults(etcConfigPath)
+		addEntry(cfg, sub, input, isSub)
+		content, err := marshalUseConfig(cfg)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: build config: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Print(content)
 		return
 	}
 
-	if fileHasEntries(outPath) {
-		fmt.Fprintf(os.Stderr, "config at %s already has entries. overwrite? [y/N]: ", outPath)
-		var ans string
-		fmt.Fscan(os.Stdin, &ans)
-		if strings.ToLower(strings.TrimSpace(ans)) != "y" {
-			fmt.Fprintln(os.Stderr, "aborted")
-			os.Exit(0)
-		}
-	}
+	// File path: merge into an existing config, preserving its settings.
+	cfg := loadForMerge(outPath)
+	cfg.backfillDefaults(outPath)
+	addEntry(cfg, sub, input, isSub)
 
-	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-		fmt.Fprintf(os.Stderr, "error: create dir: %v\n", err)
+	content, err := marshalUseConfig(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: build config: %v\n", err)
+		os.Exit(1)
+	}
+	if err := writeConfigAtomic(outPath, content); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
 
-	content := buildUseConfig(input, isSub, outPath)
-	tmp := outPath + ".kudzu.tmp"
-	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
-		fmt.Fprintf(os.Stderr, "error: write config: %v\n", err)
-		os.Exit(1)
-	}
-	if err := os.Rename(tmp, outPath); err != nil {
-		os.Remove(tmp)
-		fmt.Fprintf(os.Stderr, "error: install config: %v\n", err)
-		os.Exit(1)
-	}
-
-	fmt.Println("wrote", outPath)
-	fmt.Println("")
-	fmt.Println("Run kudzu:")
-	fmt.Println("  kudzu run")
+	reportWritten(outPath)
 }
 
-// useInteractive fetches the subscription, runs the affinity picker, and writes
-// the resulting subscription (with its filter) to outPath.
+// useInteractive fetches the subscription, runs the affinity picker, and merges
+// the resulting subscription (with its filter) into outPath.
 func useInteractive(url, outPath string) {
 	sub := defaultSubscription(url)
 
@@ -106,17 +109,11 @@ func useInteractive(url, outPath string) {
 	}
 	sub.Filter = filt
 
-	if fileHasEntries(outPath) {
-		fmt.Fprintf(os.Stderr, "config at %s already has entries. overwrite? [y/N]: ", outPath)
-		var ans string
-		fmt.Fscan(os.Stdin, &ans)
-		if strings.ToLower(strings.TrimSpace(ans)) != "y" {
-			fmt.Fprintln(os.Stderr, "aborted")
-			os.Exit(0)
-		}
-	}
+	cfg := loadForMerge(outPath)
+	cfg.backfillDefaults(outPath)
+	mergeSubscription(cfg, sub)
 
-	content, err := marshalUseConfig(sub, outPath)
+	content, err := marshalUseConfig(cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: build config: %v\n", err)
 		os.Exit(1)
@@ -126,6 +123,10 @@ func useInteractive(url, outPath string) {
 		os.Exit(1)
 	}
 
+	reportWritten(outPath)
+}
+
+func reportWritten(outPath string) {
 	fmt.Println("wrote", outPath)
 	fmt.Println("")
 	fmt.Println("Run kudzu:")
@@ -133,7 +134,7 @@ func useInteractive(url, outPath string) {
 }
 
 // defaultSubscription builds the subscription entry used by the interactive
-// path, mirroring the header defaults baked into subConfigTemplate.
+// path, mirroring the header defaults baked into the generated config.
 func defaultSubscription(url string) config.SubscriptionConfig {
 	return config.SubscriptionConfig{
 		Name:      "default",
@@ -151,32 +152,121 @@ func defaultSubscription(url string) config.SubscriptionConfig {
 	}
 }
 
-// useConfigFile is a write-only view of the config used by the interactive path.
-// It has omitempty on optional fields so the emitted YAML stays clean, and
-// serializes the subscription's nested filter via config.SubscriptionConfig.
+// useConfigFile is a read/write view of the config used by the `use` command. It
+// carries every config field with omitempty on optionals so merged output stays
+// clean, and round-trips refresh_interval as a string to sidestep time.Duration
+// YAML handling.
 type useConfigFile struct {
-	XrayBinary      string                      `yaml:"xray_binary,omitempty"`
-	Listen          config.ListenConfig         `yaml:"listen"`
-	Subscriptions   []config.SubscriptionConfig `yaml:"subscriptions"`
-	RefreshInterval string                      `yaml:"refresh_interval,omitempty"`
-	CacheFile       string                      `yaml:"cache_file,omitempty"`
-	DataDir         string                      `yaml:"data_dir,omitempty"`
-	LogLevel        string                      `yaml:"log_level,omitempty"`
+	XrayBinary           string                      `yaml:"xray_binary,omitempty"`
+	XrayVersion          string                      `yaml:"xray_version,omitempty"`
+	Listen               config.ListenConfig         `yaml:"listen"`
+	Subscriptions        []config.SubscriptionConfig `yaml:"subscriptions,omitempty"`
+	Links                []string                    `yaml:"links,omitempty"`
+	RefreshInterval      string                      `yaml:"refresh_interval,omitempty"`
+	CacheFile            string                      `yaml:"cache_file,omitempty"`
+	StallDetectionWindow int                         `yaml:"stall_detection_window,omitempty"`
+	LogLevel             string                      `yaml:"log_level,omitempty"`
+	DataDir              string                      `yaml:"data_dir,omitempty"`
+	ControlSocket        string                      `yaml:"control_socket,omitempty"`
 }
 
-func marshalUseConfig(sub config.SubscriptionConfig, outPath string) (string, error) {
+// backfillDefaults fills only the settings the user hasn't set, so an existing
+// config's listens and other tuning are preserved during a merge while a fresh
+// config still gets sensible values.
+func (cfg *useConfigFile) backfillDefaults(outPath string) {
 	dir := filepath.Dir(outPath)
-	cfg := useConfigFile{
-		Listen:          config.ListenConfig{HTTP: "127.0.0.1:8080", SOCKS5: "0.0.0.0:1080"},
-		Subscriptions:   []config.SubscriptionConfig{sub},
-		RefreshInterval: "6h",
-		CacheFile:       filepath.Join(dir, "cache.json"),
-		DataDir:         dir,
-		LogLevel:        "info",
+	if cfg.Listen.HTTP == "" {
+		cfg.Listen.HTTP = "127.0.0.1:8080"
 	}
-	if os.Getuid() == 0 {
+	if cfg.Listen.SOCKS5 == "" {
+		cfg.Listen.SOCKS5 = "0.0.0.0:1080"
+	}
+	if cfg.RefreshInterval == "" {
+		cfg.RefreshInterval = "6h"
+	}
+	if cfg.CacheFile == "" {
+		cfg.CacheFile = filepath.Join(dir, "cache.json")
+	}
+	if cfg.DataDir == "" {
+		cfg.DataDir = dir
+	}
+	if cfg.LogLevel == "" {
+		cfg.LogLevel = "info"
+	}
+	if os.Getuid() == 0 && cfg.XrayBinary == "" {
 		cfg.XrayBinary = "/usr/local/bin/xray"
 	}
+}
+
+// loadForMerge reads outPath into a write-view for merging. A missing or
+// unparseable file yields an empty config (the caller starts fresh).
+func loadForMerge(outPath string) *useConfigFile {
+	data, err := os.ReadFile(outPath)
+	if err != nil {
+		return &useConfigFile{}
+	}
+	var cfg useConfigFile
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not parse existing config %s (%v); writing a fresh config\n", outPath, err)
+		return &useConfigFile{}
+	}
+	return &cfg
+}
+
+func addEntry(cfg *useConfigFile, sub *config.SubscriptionConfig, rawLink string, isSub bool) {
+	if isSub {
+		mergeSubscription(cfg, *sub)
+	} else {
+		mergeLink(cfg, rawLink)
+	}
+}
+
+// mergeSubscription adds sub, matching an existing entry by URL. An identical
+// entry is a no-op; a differing one prompts for replacement (defaulting to
+// replace).
+func mergeSubscription(cfg *useConfigFile, sub config.SubscriptionConfig) {
+	for i, existing := range cfg.Subscriptions {
+		if existing.URL != sub.URL {
+			continue
+		}
+		if reflect.DeepEqual(existing, sub) {
+			fmt.Fprintf(os.Stderr, "subscription %s already present; no change\n", sub.URL)
+			return
+		}
+		if confirmReplace(fmt.Sprintf("subscription %s already exists with different settings. replace?", sub.URL)) {
+			cfg.Subscriptions[i] = sub
+		} else {
+			fmt.Fprintln(os.Stderr, "keeping existing subscription", sub.URL)
+		}
+		return
+	}
+	cfg.Subscriptions = append(cfg.Subscriptions, sub)
+}
+
+// mergeLink appends a bare proxy link, deduplicating by exact string.
+func mergeLink(cfg *useConfigFile, rawLink string) {
+	for _, l := range cfg.Links {
+		if l == rawLink {
+			fmt.Fprintln(os.Stderr, "link already present; no change")
+			return
+		}
+	}
+	cfg.Links = append(cfg.Links, rawLink)
+}
+
+// confirmReplace prompts for a yes/no decision defaulting to yes. With no TTY it
+// returns true so non-interactive merges resolve conflicts by replacing.
+func confirmReplace(prompt string) bool {
+	if !isatty.IsTerminal(os.Stdin.Fd()) {
+		return true
+	}
+	fmt.Fprintf(os.Stderr, "%s [Y/n]: ", prompt)
+	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	ans := strings.ToLower(strings.TrimSpace(line))
+	return ans == "" || ans == "y" || ans == "yes"
+}
+
+func marshalUseConfig(cfg *useConfigFile) (string, error) {
 	out, err := yaml.Marshal(cfg)
 	if err != nil {
 		return "", err
@@ -213,70 +303,8 @@ func resolveOutputPath(flag string) string {
 	return filepath.Join(home, userConfigPath)
 }
 
-func fileHasEntries(path string) bool {
-	cfg, err := config.Load(path)
-	if err != nil {
-		return false
-	}
-	return len(cfg.Subscriptions) > 0 || len(cfg.Links) > 0
-}
-
-const subConfigTemplate = `listen:
-  http: "127.0.0.1:8080"
-  socks5: "0.0.0.0:1080"
-
-subscriptions:
-  - name: default
-    url: "%s"
-    user_agent: "Happ/3.13.0"
-    headers:
-      X-Device-Os: Android
-      X-Device-Locale: en
-      X-Device-Model: ELP-NX1
-      X-Ver-Os: "15"
-      X-Hwid: %s
-      X-Real-Ip: 101.202.303.404
-      X-Forwarded-For: 101.202.303.404
-
-refresh_interval: 6h
-cache_file: %s
-data_dir: %s
-log_level: info
-`
-
-const linkConfigTemplate = `listen:
-  http: "127.0.0.1:8080"
-  socks5: "0.0.0.0:1080"
-
-links:
-  - "%s"
-
-cache_file: %s
-data_dir: %s
-log_level: info
-`
-
 func generateHWID() string {
 	b := make([]byte, 8)
 	rand.Read(b)
 	return hex.EncodeToString(b)
-}
-
-func buildUseConfig(input string, isSub bool, outPath string) string {
-	dir := filepath.Dir(outPath)
-	if outPath == "" {
-		dir = "/etc/kudzu"
-	}
-	cacheFile := filepath.Join(dir, "cache.json")
-	dataDir := dir
-
-	var prefix string
-	if os.Getuid() == 0 {
-		prefix = "xray_binary: /usr/local/bin/xray\n\n"
-	}
-
-	if isSub {
-		return prefix + fmt.Sprintf(subConfigTemplate, input, generateHWID(), cacheFile, dataDir)
-	}
-	return prefix + fmt.Sprintf(linkConfigTemplate, input, cacheFile, dataDir)
 }

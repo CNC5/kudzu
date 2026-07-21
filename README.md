@@ -56,6 +56,36 @@ Edit `/etc/kudzu/config.yaml` and add your subscription URLs, then:
 sudo systemctl restart kudzu
 ```
 
+## Configure
+
+```sh
+kudzu use https://example.com/your-subscription-url   # interactive picker
+kudzu use "vless://uuid@host:443?security=tls#node"   # add a single link
+```
+
+`use` merges into an existing config rather than replacing it: your listens and
+other settings are preserved, and the new subscription/link is appended (deduped
+by URL). If a subscription URL already exists with different settings you're asked
+whether to replace it.
+
+`bootstrap systemd`/`install` won't clobber an existing `/etc/kudzu/config.yaml`:
+on a terminal it prompts, non-interactively it keeps the current file. Pass
+`--force` to overwrite.
+
+## Status
+
+Query a running daemon over its control socket:
+
+```sh
+kudzu status          # human-readable summary
+kudzu status --json   # machine-readable snapshot
+```
+
+Reports the active proxy, proxy count, whether xray is up, listen addresses,
+uptime, and last subscription refresh. The socket path defaults to
+`/run/kudzu/kudzu.sock` (root) or `$XDG_RUNTIME_DIR/kudzu/kudzu.sock`, and can be
+overridden with `control_socket` in the config or `--socket`.
+
 ## Per-container routing
 
 Any container started with `--runtime=kudzu` is transparently proxied. By default

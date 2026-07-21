@@ -41,6 +41,12 @@ func (m *Manager) StatsSamples() <-chan []TagTraffic {
 	return m.statsCh
 }
 
+// Running reports whether an xray instance is currently active. Only touched by
+// the daemon's main loop, matching the rest of the Manager's single-writer use.
+func (m *Manager) Running() bool {
+	return m.active != nil
+}
+
 // EnsureBinary downloads the xray binary if it doesn't already exist at binaryPath.
 func (m *Manager) EnsureBinary(ctx context.Context) error {
 	if _, err := os.Stat(m.binaryPath); err == nil {

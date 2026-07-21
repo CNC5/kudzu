@@ -12,9 +12,10 @@ func bootstrapInstallCmd(args []string) {
 	root    := fs.String("root", "", "host root prefix; use /host when running as installer container")
 	config  := fs.String("config", "", "kudzu config.yaml to install (omit to write a skeleton)")
 	restart := fs.Bool("restart", false, "reload systemd and restart docker+kudzu on the host via nsenter (requires --pid=host)")
+	force   := fs.Bool("force", false, "overwrite an existing config without prompting")
 	fs.Parse(args)
 
-	if err := runBootstrapSystemd(*root, *config, systemdBinPath, systemdConfigDest, systemdUnitPath); err != nil {
+	if err := runBootstrapSystemd(*root, *config, systemdBinPath, systemdConfigDest, systemdUnitPath, *force); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}

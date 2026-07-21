@@ -31,6 +31,7 @@ cp example-config.yaml config.yaml
 | `internal/xray/manager.go` | xray process lifecycle with blue-green restarts |
 | `internal/xray/stats.go` | gRPC stats + observatory polling via raw protowire (no xray-core import) |
 | `internal/daemon` | Orchestration loop: refresh trigger, stall detection, observatory polling |
+| `internal/daemon/control.go` | Status snapshot + control server (Unix-socket HTTP/JSON `/status`) |
 
 ## Key behaviors
 
@@ -41,6 +42,8 @@ cp example-config.yaml config.yaml
   - Stall detector: all proxy outbounds show zero traffic while inbound is active for 50 consecutive 100ms stats polls
 - **Blue-green restart**: old xray process gets 5s drain before SIGTERM when config changes
 - **Cache**: fetched proxy links written atomically to `cache_file`; loaded at startup so xray can start without network
+- **Control socket**: the main loop publishes a `Status` snapshot into an atomic pointer; a goroutine serves it as JSON over a Unix socket (`control_socket`, default `/run/kudzu/kudzu.sock` or `$XDG_RUNTIME_DIR/kudzu/kudzu.sock`) for `kudzu status`
+- **Config safety**: `kudzu use` merges into an existing config (preserves listens/settings, dedups subs/links); `bootstrap systemd`/`install` won't overwrite an existing config without a TTY confirmation or `--force`
 
 ## gRPC stats trick
 
