@@ -23,12 +23,20 @@ type Daemon struct {
 	sub            *subscription.Manager
 	xraymgr        *xray.Manager
 	apiPort        int
-	activeProxyIdx atomic.Int32          // read by connectionMonitor goroutine, written by main loop
-	proxyCount     int                   // only accessed by main loop
-	reloadInterval chan time.Duration    // signals refreshLoop to reset its ticker
-	startTime      time.Time             // set once at Run; read by main loop
-	lastRefresh    time.Time             // only accessed by main loop
-	status         atomic.Pointer[Status] // published by main loop, read by control server
+	probePort      int                  // loopback port the liveness probe dials
+	activeProxyIdx atomic.Int32         // read by connectionMonitor/probe goroutines, written by main loop
+	proxyCount     atomic.Int32         // written by main loop, read by the probe goroutine
+	reloadInterval chan time.Duration   // signals refreshLoop to reset its ticker
+	startTime      time.Time            // set once at Run; read by main loop
+	lastRefresh    time.Time            // only accessed by main loop
+
+	// lastInboundActivity holds the unix-nanos of the most recent real user
+	// traffic, written by connectionMonitor and read by the probe so it can stay
+	// silent (gap-filling only) while genuine browsing is underway.
+	lastInboundActivity atomic.Int64
+
+	status atomic.Pointer[Status]      // published by main loop, read by control server
+	probe  atomic.Pointer[probeState] // published by the probe goroutine, read by control server
 }
 
 func New(cfg *config.Config, configPath, controlSocket string) *Daemon {
@@ -73,6 +81,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	d.apiPort = port
 
+	if d.config().Probe.IsEnabled() {
+		probePort, err := allocPort()
+		if err != nil {
+			return fmt.Errorf("allocate probe port: %w", err)
+		}
+		d.probePort = probePort
+	}
+
 	if err := d.applyProxies(ctx); err != nil {
 		return fmt.Errorf("initial xray apply: %w", err)
 	}
@@ -97,6 +113,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	go d.refreshLoop(ctx, triggerRefresh)
 	go d.connectionMonitor(ctx, triggerFailover)
+	go d.livenessProbe(ctx, triggerFailover)
 	go d.watchConfig(ctx, reloadCh)
 	go d.serveControl(ctx)
 
@@ -131,7 +148,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 		case <-failoverCh:
 			next := int(d.activeProxyIdx.Load()) + 1
-			if d.proxyCount == 0 || next >= d.proxyCount {
+			if pc := int(d.proxyCount.Load()); pc == 0 || next >= pc {
 				slog.Warn("all proxies exhausted, triggering subscription refresh")
 				d.activeProxyIdx.Store(0)
 				triggerRefresh()
@@ -152,11 +169,11 @@ func (d *Daemon) applyProxies(ctx context.Context) error {
 	slog.Info("building xray config", "proxy_links", len(links), "active_idx", idx)
 
 	c := d.config()
-	cfg, proxyCount, err := xray.Build(links, c.Listen.HTTP, c.Listen.SOCKS5, d.apiPort, c.LogLevel, idx)
+	cfg, proxyCount, err := xray.Build(links, c.Listen.HTTP, c.Listen.SOCKS5, d.apiPort, d.probePort, c.LogLevel, idx)
 	if err != nil {
 		return err
 	}
-	d.proxyCount = proxyCount
+	d.proxyCount.Store(int32(proxyCount))
 	// Clamp idx in case it went out of range (e.g. after subscription shrinks)
 	if proxyCount > 0 && idx >= proxyCount {
 		d.activeProxyIdx.Store(0)
@@ -241,6 +258,9 @@ func (d *Daemon) connectionMonitor(ctx context.Context, triggerFailover func()) 
 
 			if inboundBytes > 0 {
 				inboundIdlePoll = 0
+				// Record real user activity so the liveness probe stays silent
+				// while genuine traffic is flowing.
+				d.lastInboundActivity.Store(time.Now().UnixNano())
 			} else {
 				inboundIdlePoll++
 			}

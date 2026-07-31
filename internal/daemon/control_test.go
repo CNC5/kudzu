@@ -17,7 +17,7 @@ func TestHandleStatus(t *testing.T) {
 	}
 	d := New(cfg, "", "")
 	d.startTime = time.Now().Add(-90 * time.Second)
-	d.proxyCount = 3
+	d.proxyCount.Store(3)
 	d.activeProxyIdx.Store(1)
 	d.publishStatus()
 

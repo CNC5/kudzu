@@ -27,6 +27,12 @@ type Status struct {
 	StartTime      time.Time `json:"start_time"`
 	LastRefresh    time.Time `json:"last_refresh"`
 	Uptime         string    `json:"uptime"`
+
+	ProbeEnabled    bool      `json:"probe_enabled"`
+	LastProbeTime   time.Time `json:"last_probe_time"`
+	LastProbeOK     bool      `json:"last_probe_ok"`
+	LastProbeDest   string    `json:"last_probe_dest"`
+	ProbeFailStreak int       `json:"probe_fail_streak"`
 }
 
 // publishStatus snapshots the current daemon state into d.status. Must be called
@@ -36,7 +42,7 @@ func (d *Daemon) publishStatus() {
 	idx := int(d.activeProxyIdx.Load())
 	s := &Status{
 		ActiveProxyIdx: idx,
-		ProxyCount:     d.proxyCount,
+		ProxyCount:     int(d.proxyCount.Load()),
 		ActiveTag:      fmt.Sprintf("proxy-%d", idx),
 		Subscriptions:  len(c.Subscriptions),
 		Links:          len(c.Links),
@@ -45,6 +51,7 @@ func (d *Daemon) publishStatus() {
 		XrayRunning:    d.xraymgr.Running(),
 		StartTime:      d.startTime,
 		LastRefresh:    d.lastRefresh,
+		ProbeEnabled:   c.Probe.IsEnabled(),
 	}
 	d.status.Store(s)
 }
@@ -96,6 +103,14 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, r *http.Request) {
 	// Copy so the live Uptime computation doesn't mutate the shared snapshot.
 	out := *s
 	out.Uptime = time.Since(s.StartTime).Round(time.Second).String()
+	// Overlay the freshest probe result; it updates far more often than the main
+	// loop republishes the snapshot.
+	if p := d.probe.Load(); p != nil {
+		out.LastProbeTime = p.At
+		out.LastProbeOK = p.OK
+		out.LastProbeDest = p.Dest
+		out.ProbeFailStreak = p.Streak
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(&out)
 }

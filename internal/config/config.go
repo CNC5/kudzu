@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"time"
@@ -24,7 +25,30 @@ type Config struct {
 	LogLevel             string               `yaml:"log_level"`
 	DataDir              string               `yaml:"data_dir"`
 	ControlSocket        string               `yaml:"control_socket,omitempty"`
+	Probe                ProbeConfig          `yaml:"probe"`
 }
+
+// ProbeConfig configures the active liveness probe. The probe drives synthetic
+// traffic through the active proxy shaped like real web browsing: bursts of a few
+// requests (fast intra-page frequency) separated by long, heavy-tailed think-time
+// gaps (slow inter-page frequency). It stays silent while real user traffic flows
+// and triggers failover after FailureThreshold consecutive failed requests.
+type ProbeConfig struct {
+	Enabled          *bool         `yaml:"enabled"`
+	ThinkMedian      time.Duration `yaml:"think_median"`
+	ThinkMax         time.Duration `yaml:"think_max"`
+	BurstMin         int           `yaml:"burst_min"`
+	BurstMax         int           `yaml:"burst_max"`
+	IntraMean        time.Duration `yaml:"intra_mean"`
+	IdleGrace        time.Duration `yaml:"idle_grace"`
+	Timeout          time.Duration `yaml:"timeout"`
+	FailureThreshold int           `yaml:"failure_threshold"`
+	Destinations     []string      `yaml:"destinations,omitempty"`
+}
+
+// IsEnabled reports whether the probe should run, defaulting to true when the
+// user leaves `enabled` unset.
+func (p ProbeConfig) IsEnabled() bool { return p.Enabled == nil || *p.Enabled }
 
 type ListenConfig struct {
 	HTTP   string `yaml:"http"`
@@ -67,6 +91,34 @@ func (c *Config) Defaults() {
 	if c.Listen.SOCKS5 == "" {
 		c.Listen.SOCKS5 = "127.0.0.1:1080"
 	}
+	c.Probe.defaults()
+}
+
+func (p *ProbeConfig) defaults() {
+	if p.ThinkMedian == 0 {
+		p.ThinkMedian = 45 * time.Second
+	}
+	if p.ThinkMax == 0 {
+		p.ThinkMax = 300 * time.Second
+	}
+	if p.BurstMin == 0 {
+		p.BurstMin = 1
+	}
+	if p.BurstMax == 0 {
+		p.BurstMax = 4
+	}
+	if p.IntraMean == 0 {
+		p.IntraMean = 1200 * time.Millisecond
+	}
+	if p.IdleGrace == 0 {
+		p.IdleGrace = 8 * time.Second
+	}
+	if p.Timeout == 0 {
+		p.Timeout = 10 * time.Second
+	}
+	if p.FailureThreshold == 0 {
+		p.FailureThreshold = 3
+	}
 }
 
 func (c *Config) Validate() error {
@@ -81,6 +133,39 @@ func (c *Config) Validate() error {
 	for _, sub := range c.Subscriptions {
 		if err := sub.Filter.Validate(); err != nil {
 			return fmt.Errorf("subscription %q filter: %w", sub.Name, err)
+		}
+	}
+	if err := c.Probe.validate(); err != nil {
+		return fmt.Errorf("probe: %w", err)
+	}
+	return nil
+}
+
+func (p ProbeConfig) validate() error {
+	if !p.IsEnabled() {
+		return nil
+	}
+	for name, d := range map[string]time.Duration{
+		"think_median": p.ThinkMedian, "think_max": p.ThinkMax,
+		"intra_mean": p.IntraMean, "idle_grace": p.IdleGrace, "timeout": p.Timeout,
+	} {
+		if d <= 0 {
+			return fmt.Errorf("%s must be positive", name)
+		}
+	}
+	if p.ThinkMedian > p.ThinkMax {
+		return fmt.Errorf("think_median (%s) must not exceed think_max (%s)", p.ThinkMedian, p.ThinkMax)
+	}
+	if p.BurstMin < 1 || p.BurstMax < p.BurstMin {
+		return fmt.Errorf("require 1 <= burst_min (%d) <= burst_max (%d)", p.BurstMin, p.BurstMax)
+	}
+	if p.FailureThreshold < 1 {
+		return fmt.Errorf("failure_threshold must be >= 1")
+	}
+	for _, dst := range p.Destinations {
+		u, err := url.Parse(dst)
+		if err != nil || u.Scheme != "https" || u.Host == "" {
+			return fmt.Errorf("destination %q must be an https:// URL", dst)
 		}
 	}
 	return nil

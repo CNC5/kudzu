@@ -9,6 +9,9 @@ import (
 	"strings"
 )
 
+// ProbeInboundTag is the loopback HTTP inbound the active liveness probe dials.
+const ProbeInboundTag = "probe-in"
+
 // ClientConfig is the top-level xray JSON config for client (outbound proxy) mode.
 type ClientConfig struct {
 	Log       LogConfig        `json:"log,omitempty"`
@@ -188,7 +191,7 @@ type socksServer struct {
 // allocated port for the internal stats API. proxyIdx selects which proxy outbound
 // (0-based among valid links) receives all traffic; it is wrapped modulo the count
 // of valid proxies. Returns the config and the number of valid proxy outbounds.
-func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort int, logLevel string, proxyIdx int) (*ClientConfig, int, error) {
+func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort, probePort int, logLevel string, proxyIdx int) (*ClientConfig, int, error) {
 	httpHost, httpPortStr, err := net.SplitHostPort(httpListen)
 	if err != nil {
 		return nil, 0, fmt.Errorf("invalid http listen %q: %w", httpListen, err)
@@ -240,6 +243,19 @@ func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort int
 			Protocol: "dokodemo-door",
 			Settings: mustMarshal(map[string]any{"address": "127.0.0.1"}),
 		},
+	}
+
+	// Dedicated loopback HTTP inbound for the active liveness probe. Kept separate
+	// from http-in/socks-in so probe traffic is excluded from the passive
+	// stall/idle accounting in the daemon's connectionMonitor. The catch-all
+	// routing rule below funnels it through the active proxy like user traffic.
+	if probePort != 0 {
+		inbounds = append(inbounds, InboundConfig{
+			Tag:      ProbeInboundTag,
+			Listen:   "127.0.0.1",
+			Port:     probePort,
+			Protocol: "http",
+		})
 	}
 
 	outbounds := []OutboundConfig{

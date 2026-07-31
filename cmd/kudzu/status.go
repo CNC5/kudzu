@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"time"
 )
 
 // daemonStatus mirrors daemon.Status for decoding. Kept local so the CLI doesn't
@@ -27,6 +28,12 @@ type daemonStatus struct {
 	StartTime      string `json:"start_time"`
 	LastRefresh    string `json:"last_refresh"`
 	Uptime         string `json:"uptime"`
+
+	ProbeEnabled    bool   `json:"probe_enabled"`
+	LastProbeTime   string `json:"last_probe_time"`
+	LastProbeOK     bool   `json:"last_probe_ok"`
+	LastProbeDest   string `json:"last_probe_dest"`
+	ProbeFailStreak int    `json:"probe_fail_streak"`
 }
 
 func statusCmd(args []string) {
@@ -97,11 +104,31 @@ func printStatus(s daemonStatus) {
 	fmt.Printf("listen http:   %s\n", s.ListenHTTP)
 	fmt.Printf("listen socks5: %s\n", s.ListenSOCKS5)
 	fmt.Printf("uptime:        %s\n", s.Uptime)
+	fmt.Printf("probe:         %s\n", probeLine(s))
 	if lr := s.LastRefresh; lr != "" && lr != "0001-01-01T00:00:00Z" {
 		fmt.Printf("last refresh:  %s\n", lr)
 	} else {
 		fmt.Printf("last refresh:  never\n")
 	}
+}
+
+// probeLine renders the active liveness probe state for the human-readable status.
+func probeLine(s daemonStatus) string {
+	if !s.ProbeEnabled {
+		return "disabled"
+	}
+	if s.LastProbeTime == "" || s.LastProbeTime == "0001-01-01T00:00:00Z" {
+		return "pending"
+	}
+	age := ""
+	if t, err := time.Parse(time.RFC3339, s.LastProbeTime); err == nil {
+		age = fmt.Sprintf(" (%s ago)", time.Since(t).Round(time.Second))
+	}
+	dest := s.LastProbeDest
+	if s.LastProbeOK {
+		return fmt.Sprintf("ok via %s%s", dest, age)
+	}
+	return fmt.Sprintf("failing %d via %s%s", s.ProbeFailStreak, dest, age)
 }
 
 // discoverControlSocket resolves the socket path the daemon would use: honoring a

@@ -45,6 +45,25 @@ data_dir: .
 
 stall_detection_window: 50
 
+# Active liveness probe. Drives synthetic browser-like traffic through the active
+# proxy to catch a dead link even while you are idle, and fails over after
+# `failure_threshold` consecutive failed requests. Timing mimics real browsing (a
+# bursty ON/OFF process) instead of a fixed beacon, and it stays silent while your
+# own traffic is flowing, so it is not fingerprintable by DPI or timing analysis.
+# The whole block is optional; omit it to accept the defaults shown here.
+probe:
+  enabled: true
+  think_median: 45s      # median of the long, heavy-tailed gap between bursts
+  think_max: 300s        # ceiling on a single gap
+  burst_min: 1           # requests per burst (a synthetic "page load")
+  burst_max: 4
+  intra_mean: 1200ms     # mean spacing between requests within a burst
+  idle_grace: 8s         # skip a burst if real traffic was seen this recently
+  timeout: 10s           # per-request deadline
+  failure_threshold: 3   # consecutive failed requests before failover
+  # destinations: []     # optional override; empty uses a built-in pool of
+                         # popular HTTPS sites (apple.com, cloudflare.com, ...)
+
 log_level: info
 
 # Unix socket the daemon serves status on, queried by `kudzu status`. Omit to use
