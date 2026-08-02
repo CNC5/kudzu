@@ -1,5 +1,5 @@
 VERSION := $(shell git describe --tags --always)
-IMAGE   ?= registry.example.com/kudzu
+IMAGE   ?= harbor.lolava.xyz/kudzu/kudzu
 
 TAG := $(shell git tag --points-at HEAD --sort=-version:refname | head -1)
 ifeq ($(TAG),)
