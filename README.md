@@ -1,6 +1,6 @@
 # kudzu
 
-Server-side daemon that manages xray-core as a load-balancing outbound proxy client. See `CLAUDE.md` for architecture details.
+Server-side daemon that manages xray-core as a failover outbound proxy client. See `CLAUDE.md` for architecture details.
 
 ## Build
 

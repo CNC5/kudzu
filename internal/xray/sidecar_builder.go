@@ -53,16 +53,6 @@ func BuildSidecar(localSocksPort int, hostSocksAddr string, mark int, r SidecarR
 		return nil, fmt.Errorf("invalid host socks port %q: %w", hostSocksPortStr, err)
 	}
 
-	xlogLevel := "warning"
-	switch logLevel {
-	case "debug":
-		xlogLevel = "debug"
-	case "info":
-		xlogLevel = "info"
-	case "error":
-		xlogLevel = "error"
-	}
-
 	inbounds := []InboundConfig{
 		{
 			Tag:      "socks-in",
@@ -120,7 +110,7 @@ func BuildSidecar(localSocksPort int, hostSocksAddr string, mark int, r SidecarR
 
 	return &ClientConfig{
 		Log: LogConfig{
-			Loglevel: xlogLevel,
+			Loglevel: xrayLogLevel(logLevel),
 			Access:   "none",
 		},
 		Inbounds:  inbounds,

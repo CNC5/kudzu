@@ -1,6 +1,12 @@
 xray_binary: ./xray-bin
 xray_version: v25.9.11
 
+# TrustTunnel (tt://) links run through AdGuard's official trusttunnel_client
+# (xray has no TrustTunnel outbound). It is downloaded from the TrustTunnelClient
+# GitHub release on first use, only when a tt:// link becomes the active proxy.
+trusttunnel_binary: ./trusttunnel_client
+trusttunnel_version: v1.1.7
+
 listen:
   http: "127.0.0.1:8080"
   socks5: "127.0.0.1:1080"
@@ -38,6 +44,13 @@ subscriptions:
             - { field: name, op: contains, value: "US" }
             - { field: name, op: contains, value: "DE" }
         - { field: name, op: contains, value: "expire", not: true }
+
+# Optional: individual proxy links, always included ahead of subscription links.
+# Schemes: vless, vmess, trojan, ss, tt (TrustTunnel deep link, tt://?<base64url>).
+# Check any link without touching the running daemon: kudzu test '<link>'
+# links:
+#   - "vless://uuid@host:443?security=reality&sni=example.com&pbk=...#My server"
+#   - "tt://?AAECAQ92cG4uZXhhbXBsZS5jb20..."
 
 refresh_interval: 6h
 cache_file: ./kudzu-cache.json

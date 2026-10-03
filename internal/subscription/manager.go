@@ -78,7 +78,7 @@ func (m *Manager) Refresh(ctx context.Context) ([]*link.ProxyLink, error) {
 		}
 		slog.Info("subscription fetched", "name", m.subs[i].Name, "count", len(r.links))
 		for _, l := range r.links {
-			key := linkKey(l)
+			key := l.Key()
 			if !seen[key] {
 				seen[key] = true
 				merged = append(merged, l)
@@ -104,7 +104,7 @@ func (m *Manager) Refresh(ctx context.Context) ([]*link.ProxyLink, error) {
 	return combined, nil
 }
 
-// mergeWithExtra prepends extra links to base, deduplicating by linkKey.
+// mergeWithExtra prepends extra links to base, deduplicating by link key.
 // Extra links take precedence (appear first, duplicates in base are dropped).
 func mergeWithExtra(extra, base []*link.ProxyLink) []*link.ProxyLink {
 	if len(extra) == 0 {
@@ -115,24 +115,20 @@ func mergeWithExtra(extra, base []*link.ProxyLink) []*link.ProxyLink {
 	seen := make(map[string]bool, len(extra))
 	out := make([]*link.ProxyLink, 0, len(extra)+len(base))
 	for _, l := range extra {
-		k := linkKey(l)
+		k := l.Key()
 		if !seen[k] {
 			seen[k] = true
 			out = append(out, l)
 		}
 	}
 	for _, l := range base {
-		k := linkKey(l)
+		k := l.Key()
 		if !seen[k] {
 			seen[k] = true
 			out = append(out, l)
 		}
 	}
 	return out
-}
-
-func linkKey(l *link.ProxyLink) string {
-	return fmt.Sprintf("%s:%s:%d:%s", l.Protocol, l.Host, l.Port, l.User)
 }
 
 func (m *Manager) fetchOne(ctx context.Context, sub config.SubscriptionConfig) ([]*link.ProxyLink, error) {

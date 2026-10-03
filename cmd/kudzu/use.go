@@ -33,6 +33,7 @@ func useCmd(args []string) {
 		fmt.Fprintln(os.Stderr, "")
 		fmt.Fprintln(os.Stderr, "  subscription URL:  https://example.com/sub")
 		fmt.Fprintln(os.Stderr, "  proxy link:        vless://uuid@host:443?security=tls")
+		fmt.Fprintln(os.Stderr, "                     (vless, vmess, trojan, ss, tt)")
 		os.Exit(1)
 	}
 
@@ -155,10 +156,13 @@ func defaultSubscription(url string) config.SubscriptionConfig {
 // useConfigFile is a read/write view of the config used by the `use` command. It
 // carries every config field with omitempty on optionals so merged output stays
 // clean, and round-trips refresh_interval as a string to sidestep time.Duration
-// YAML handling.
+// YAML handling. Blocks `use` never edits (probe) are kept as raw YAML nodes so
+// a merge writes them back exactly as the user wrote them.
 type useConfigFile struct {
 	XrayBinary           string                      `yaml:"xray_binary,omitempty"`
 	XrayVersion          string                      `yaml:"xray_version,omitempty"`
+	TrustTunnelBinary    string                      `yaml:"trusttunnel_binary,omitempty"`
+	TrustTunnelVersion   string                      `yaml:"trusttunnel_version,omitempty"`
 	Listen               config.ListenConfig         `yaml:"listen"`
 	Subscriptions        []config.SubscriptionConfig `yaml:"subscriptions,omitempty"`
 	Links                []string                    `yaml:"links,omitempty"`
@@ -168,6 +172,7 @@ type useConfigFile struct {
 	LogLevel             string                      `yaml:"log_level,omitempty"`
 	DataDir              string                      `yaml:"data_dir,omitempty"`
 	ControlSocket        string                      `yaml:"control_socket,omitempty"`
+	Probe                yaml.Node                   `yaml:"probe,omitempty"`
 }
 
 // backfillDefaults fills only the settings the user hasn't set, so an existing
@@ -195,6 +200,9 @@ func (cfg *useConfigFile) backfillDefaults(outPath string) {
 	}
 	if os.Getuid() == 0 && cfg.XrayBinary == "" {
 		cfg.XrayBinary = "/usr/local/bin/xray"
+	}
+	if os.Getuid() == 0 && cfg.TrustTunnelBinary == "" {
+		cfg.TrustTunnelBinary = "/usr/local/bin/trusttunnel_client"
 	}
 }
 

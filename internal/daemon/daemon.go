@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"kudzu/internal/config"
+	"kudzu/internal/link"
+	"kudzu/internal/netutil"
 	"kudzu/internal/subscription"
+	"kudzu/internal/trusttunnel"
 	"kudzu/internal/xray"
 	"log/slog"
-	"net"
 	"os"
 	"reflect"
 	"slices"
@@ -22,11 +24,13 @@ type Daemon struct {
 	controlSocket  string
 	sub            *subscription.Manager
 	xraymgr        *xray.Manager
+	tt             *trusttunnel.Manager // trusttunnel_client processes backing tt:// outbounds
 	apiPort        int
 	probePort      int                  // loopback port the liveness probe dials
 	activeProxyIdx atomic.Int32         // read by connectionMonitor/probe goroutines, written by main loop
 	proxyCount     atomic.Int32         // written by main loop, read by the probe goroutine
 	reloadInterval chan time.Duration   // signals refreshLoop to reset its ticker
+	triggerFailover func()              // set once in Run before the first applyProxies
 	startTime      time.Time            // set once at Run; read by main loop
 	lastRefresh    time.Time            // only accessed by main loop
 
@@ -45,6 +49,7 @@ func New(cfg *config.Config, configPath, controlSocket string) *Daemon {
 		controlSocket:  controlSocket,
 		sub:            subscription.New(cfg.Subscriptions, cfg.CacheFile, cfg.Links),
 		xraymgr:        xray.NewManager(cfg.XrayBinary, cfg.XrayVersion),
+		tt:             trusttunnel.NewManager(cfg.TrustTunnelBinary, cfg.TrustTunnelVersion, cfg.LogLevel),
 		reloadInterval: make(chan time.Duration, 1),
 	}
 	d.cfg.Store(cfg)
@@ -75,24 +80,19 @@ func (d *Daemon) Run(ctx context.Context) error {
 		slog.Warn("no proxy links available at startup; waiting for subscription refresh")
 	}
 
-	port, err := allocPort()
+	port, err := netutil.FreePort()
 	if err != nil {
 		return fmt.Errorf("allocate api port: %w", err)
 	}
 	d.apiPort = port
 
 	if d.config().Probe.IsEnabled() {
-		probePort, err := allocPort()
+		probePort, err := netutil.FreePort()
 		if err != nil {
 			return fmt.Errorf("allocate probe port: %w", err)
 		}
 		d.probePort = probePort
 	}
-
-	if err := d.applyProxies(ctx); err != nil {
-		return fmt.Errorf("initial xray apply: %w", err)
-	}
-	_ = links // consumed via sub.Current() inside applyProxies
 
 	refreshCh := make(chan struct{}, 1)
 	failoverCh := make(chan struct{}, 1)
@@ -110,6 +110,12 @@ func (d *Daemon) Run(ctx context.Context) error {
 		default:
 		}
 	}
+	d.triggerFailover = triggerFailover
+
+	if err := d.applyProxies(ctx); err != nil {
+		return fmt.Errorf("initial xray apply: %w", err)
+	}
+	_ = links // consumed via sub.Current() inside applyProxies
 
 	go d.refreshLoop(ctx, triggerRefresh)
 	go d.connectionMonitor(ctx, triggerFailover)
@@ -122,6 +128,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			slog.Info("shutting down kudzu")
 			d.xraymgr.Stop()
+			d.tt.Stop()
 			return nil
 
 		case newCfg := <-reloadCh:
@@ -169,16 +176,32 @@ func (d *Daemon) applyProxies(ctx context.Context) error {
 	slog.Info("building xray config", "proxy_links", len(links), "active_idx", idx)
 
 	c := d.config()
-	cfg, proxyCount, err := xray.Build(links, c.Listen.HTTP, c.Listen.SOCKS5, d.apiPort, d.probePort, c.LogLevel, idx)
+	cfg, valid, err := xray.Build(links, c.Listen.HTTP, c.Listen.SOCKS5, d.apiPort, d.probePort, c.LogLevel, idx, d.tt.Port)
 	if err != nil {
 		return err
 	}
+	proxyCount := len(valid)
 	d.proxyCount.Store(int32(proxyCount))
 	// Clamp idx in case it went out of range (e.g. after subscription shrinks)
 	if proxyCount > 0 && idx >= proxyCount {
 		d.activeProxyIdx.Store(0)
 	}
-	err = d.xraymgr.Apply(cfg, d.apiPort, 5*time.Second)
+
+	// Bring up the trusttunnel client for the active link (if it is tt://) before
+	// xray starts routing to it; any previous client outlives the xray drain.
+	const drain = 5 * time.Second
+	var active *link.ProxyLink
+	if proxyCount > 0 {
+		active = valid[idx%proxyCount]
+	}
+	if err := d.tt.Activate(ctx, active, drain); err != nil {
+		slog.Error("trusttunnel client failed for active proxy, failing over", "err", err)
+		if d.triggerFailover != nil {
+			d.triggerFailover()
+		}
+	}
+
+	err = d.xraymgr.Apply(cfg, d.apiPort, drain)
 	d.publishStatus()
 	return err
 }
@@ -388,14 +411,4 @@ func hashFile(path string) ([32]byte, error) {
 		return [32]byte{}, err
 	}
 	return sha256.Sum256(data), nil
-}
-
-func allocPort() (int, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	port := l.Addr().(*net.TCPAddr).Port
-	l.Close()
-	return port, nil
 }

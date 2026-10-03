@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"kudzu/internal/netutil"
 	"kudzu/internal/xray"
 	"log"
 	"net"
@@ -353,7 +354,7 @@ func cmdSidecar(args []string) error {
 	if err != nil {
 		return fmt.Errorf("start local xray: %w", err)
 	}
-	if err := waitLocalXrayReady(localSocksPort, xrayReadyTimeout); err != nil {
+	if err := netutil.WaitPort(localSocksPort, xrayReadyTimeout); err != nil {
 		killProc(xrayCmd)
 		return fmt.Errorf("local xray not ready: %w", err)
 	}
@@ -731,22 +732,6 @@ func startLocalXray(pid int, conf sidecarConf) (*exec.Cmd, error) {
 	}
 	log.Printf("local xray started (pid=%d cfg=%s socks=127.0.0.1:%d)", cmd.Process.Pid, cfgPath, localSocksPort)
 	return cmd, nil
-}
-
-// waitLocalXrayReady blocks until the local xray SOCKS port accepts a connection
-// or the timeout elapses.
-func waitLocalXrayReady(port int, timeout time.Duration) error {
-	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
-		if err == nil {
-			c.Close()
-			return nil
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	return fmt.Errorf("xray socks %s did not accept within %s", addr, timeout)
 }
 
 // killProc terminates a process (SIGTERM, then SIGKILL) and reaps it. Only used

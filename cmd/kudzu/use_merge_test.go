@@ -4,7 +4,10 @@ import (
 	"kudzu/internal/config"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"kudzu/internal/filter"
 )
@@ -72,5 +75,64 @@ func TestConfirmConfigWrite(t *testing.T) {
 	}
 	if !confirmConfigWrite(exists, true) {
 		t.Errorf("--force should overwrite an existing file")
+	}
+}
+
+// Every key the daemon's config accepts must survive a `use` merge, or merging
+// silently deletes the user's settings for it.
+func TestUseConfigFileCoversConfig(t *testing.T) {
+	keys := func(typ reflect.Type) map[string]bool {
+		m := map[string]bool{}
+		for i := 0; i < typ.NumField(); i++ {
+			if k := strings.Split(typ.Field(i).Tag.Get("yaml"), ",")[0]; k != "" && k != "-" {
+				m[k] = true
+			}
+		}
+		return m
+	}
+	have := keys(reflect.TypeOf(useConfigFile{}))
+	for k := range keys(reflect.TypeOf(config.Config{})) {
+		if !have[k] {
+			t.Errorf("config key %q is missing from useConfigFile and would be dropped on merge", k)
+		}
+	}
+}
+
+func TestMergePreservesProbe(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	orig := `links: ["vless://a@host:443"]
+probe:
+  enabled: false
+  think_median: 90s
+  destinations:
+    - https://example.com/
+`
+	if err := os.WriteFile(path, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadForMerge(path)
+	cfg.backfillDefaults(path)
+	mergeLink(cfg, "trojan://b@host:443")
+	out, err := marshalUseConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(out), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := config.LoadRaw(path)
+	if err != nil {
+		t.Fatalf("merged config no longer loads: %v\n%s", err, out)
+	}
+	p := got.Probe
+	if p.IsEnabled() || p.ThinkMedian != 90*time.Second || len(p.Destinations) != 1 || p.Destinations[0] != "https://example.com/" {
+		t.Errorf("probe block not preserved: %+v\n%s", p, out)
+	}
+
+	// A config without a probe block must not grow one.
+	cfg = &useConfigFile{}
+	mergeLink(cfg, "trojan://b@host:443")
+	if out, _ := marshalUseConfig(cfg); strings.Contains(out, "probe") {
+		t.Errorf("empty probe should be omitted:\n%s", out)
 	}
 }

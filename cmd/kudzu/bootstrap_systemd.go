@@ -19,6 +19,7 @@ const (
 )
 
 const skeletonConfig = `xray_binary: /usr/local/bin/xray
+trusttunnel_binary: /usr/local/bin/trusttunnel_client
 
 listen:
   http: "127.0.0.1:8080"
@@ -35,7 +36,7 @@ log_level: info
 `
 
 const unitTemplate = `[Unit]
-Description=kudzu xray-core load-balancing proxy client
+Description=kudzu xray-core failover proxy client
 After=network-online.target
 Wants=network-online.target
 

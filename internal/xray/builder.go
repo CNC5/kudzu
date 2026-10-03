@@ -186,33 +186,29 @@ type socksServer struct {
 	Port    int    `json:"port"`
 }
 
+// LocalPortFunc resolves the loopback SOCKS port of a local helper process that
+// fronts a link xray can't speak natively (TrustTunnel). It reports false when
+// the link has no such helper.
+type LocalPortFunc func(*link.ProxyLink) (int, bool)
+
 // Build constructs a complete client-mode xray config from parsed proxy links.
 // httpListen and socks5Listen are "host:port" strings. apiPort is the dynamically
 // allocated port for the internal stats API. proxyIdx selects which proxy outbound
 // (0-based among valid links) receives all traffic; it is wrapped modulo the count
-// of valid proxies. Returns the config and the number of valid proxy outbounds.
-func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort, probePort int, logLevel string, proxyIdx int) (*ClientConfig, int, error) {
+// of valid proxies. localPort resolves helper-backed links (tt://); nil skips
+// them. Returns the config and the valid links in proxy-N order.
+func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort, probePort int, logLevel string, proxyIdx int, localPort LocalPortFunc) (*ClientConfig, []*link.ProxyLink, error) {
 	httpHost, httpPortStr, err := net.SplitHostPort(httpListen)
 	if err != nil {
-		return nil, 0, fmt.Errorf("invalid http listen %q: %w", httpListen, err)
+		return nil, nil, fmt.Errorf("invalid http listen %q: %w", httpListen, err)
 	}
 	httpPort, _ := strconv.Atoi(httpPortStr)
 
 	socks5Host, socks5PortStr, err := net.SplitHostPort(socks5Listen)
 	if err != nil {
-		return nil, 0, fmt.Errorf("invalid socks5 listen %q: %w", socks5Listen, err)
+		return nil, nil, fmt.Errorf("invalid socks5 listen %q: %w", socks5Listen, err)
 	}
 	socks5Port, _ := strconv.Atoi(socks5PortStr)
-
-	xlogLevel := "warning"
-	switch logLevel {
-	case "debug":
-		xlogLevel = "debug"
-	case "info":
-		xlogLevel = "info"
-	case "error":
-		xlogLevel = "error"
-	}
 
 	sniffing := &SniffingConfig{
 		Enabled:      true,
@@ -264,17 +260,19 @@ func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort, pr
 	}
 	// Proxy outbounds use sequential indices so proxy-0, proxy-1, ... map cleanly
 	// to valid links regardless of how many links are malformed or unsupported.
-	proxyCount := 0
+	var valid []*link.ProxyLink
 	for _, l := range links {
-		ob, err := linkToOutbound(l, proxyCount)
+		ob, err := linkToOutbound(l, len(valid), localPort)
 		if err != nil {
 			continue
 		}
 		outbounds = append(outbounds, ob)
-		proxyCount++
+		valid = append(valid, l)
 	}
+	proxyCount := len(valid)
 
-	// All traffic is funnelled to a single active proxy. No balancer, no active probing.
+	// All traffic is funnelled to a single active proxy. No balancer and no xray-side
+	// health checks: the daemon's stats monitor and liveness probe drive failover.
 	// On failure the daemon rebuilds the config with the next proxyIdx (failover).
 	activeTag := "block"
 	if proxyCount > 0 {
@@ -283,7 +281,7 @@ func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort, pr
 
 	cfg := &ClientConfig{
 		Log: LogConfig{
-			Loglevel: xlogLevel,
+			Loglevel: xrayLogLevel(logLevel),
 			Access:   "none",
 		},
 		Stats: &struct{}{},
@@ -324,14 +322,70 @@ func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort, pr
 		},
 	}
 
-	return cfg, proxyCount, nil
+	return cfg, valid, nil
 }
 
-func linkToOutbound(l *link.ProxyLink, idx int) (OutboundConfig, error) {
+// BuildTest constructs a minimal throwaway config for `kudzu test`: a single
+// loopback HTTP inbound on httpPort routed entirely through the one link. No
+// stats, API, or private-range bypass, so nothing about it overlaps the daemon.
+func BuildTest(l *link.ProxyLink, httpPort int, localPort LocalPortFunc, logLevel string) (*ClientConfig, error) {
+	ob, err := linkToOutbound(l, 0, localPort)
+	if err != nil {
+		return nil, err
+	}
+	return &ClientConfig{
+		Log: LogConfig{
+			Loglevel: xrayLogLevel(logLevel),
+			Access:   "none",
+		},
+		Inbounds: []InboundConfig{{
+			Tag:      "test-in",
+			Listen:   "127.0.0.1",
+			Port:     httpPort,
+			Protocol: "http",
+		}},
+		Outbounds: []OutboundConfig{ob, {Tag: "block", Protocol: "blackhole"}},
+		Routing: RoutingConfig{
+			DomainStrategy: "AsIs",
+			Rules: []RoutingRule{{
+				Type:        "field",
+				Network:     "tcp,udp",
+				OutboundTag: ob.Tag,
+			}},
+		},
+	}, nil
+}
+
+// xrayLogLevel maps kudzu's log level onto xray's, defaulting to "warning".
+func xrayLogLevel(level string) string {
+	switch level {
+	case "debug", "info", "error":
+		return level
+	default:
+		return "warning"
+	}
+}
+
+func linkToOutbound(l *link.ProxyLink, idx int, localPort LocalPortFunc) (OutboundConfig, error) {
 	tag := fmt.Sprintf("proxy-%d", idx)
 	stream := buildStreamSettings(l.Params)
 
 	switch l.Protocol {
+	case "tt":
+		// xray has no TrustTunnel outbound; a local trusttunnel_client exposes
+		// the tunnel as SOCKS5 on loopback and xray just forwards to it.
+		if localPort == nil {
+			return OutboundConfig{}, fmt.Errorf("tt link needs a local trusttunnel client")
+		}
+		port, ok := localPort(l)
+		if !ok {
+			return OutboundConfig{}, fmt.Errorf("no local trusttunnel port for %s:%d", l.Host, l.Port)
+		}
+		return OutboundConfig{
+			Tag:      tag,
+			Protocol: "socks",
+			Settings: mustMarshal(socksOutboundSettings{Servers: []socksServer{{Address: "127.0.0.1", Port: port}}}),
+		}, nil
 	case "vless":
 		settings := vlessOutboundSettings{
 			Vnext: []vlessServer{{

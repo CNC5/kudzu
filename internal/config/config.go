@@ -16,6 +16,8 @@ import (
 type Config struct {
 	XrayBinary           string               `yaml:"xray_binary"`
 	XrayVersion          string               `yaml:"xray_version"`
+	TrustTunnelBinary    string               `yaml:"trusttunnel_binary,omitempty"`
+	TrustTunnelVersion   string               `yaml:"trusttunnel_version,omitempty"`
 	Listen               ListenConfig         `yaml:"listen"`
 	Subscriptions        []SubscriptionConfig `yaml:"subscriptions"`
 	Links                []string             `yaml:"links,omitempty"`
@@ -69,6 +71,13 @@ func (c *Config) Defaults() {
 	}
 	if c.XrayVersion == "" {
 		c.XrayVersion = "v25.9.11"
+	}
+	// trusttunnel_client is only downloaded once a tt:// link becomes active.
+	if c.TrustTunnelBinary == "" {
+		c.TrustTunnelBinary = "./trusttunnel_client"
+	}
+	if c.TrustTunnelVersion == "" {
+		c.TrustTunnelVersion = "v1.1.7"
 	}
 	if c.RefreshInterval == 0 {
 		c.RefreshInterval = 24 * time.Hour

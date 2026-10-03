@@ -18,7 +18,14 @@ type ProxyLink struct {
 	Port     int
 	Name     string
 	Params   LinkParams
-	Raw      string // original URI, stored verbatim for cache round-trips
+	TT       *TrustTunnelParams // tt:// only
+	Raw      string             // original URI, stored verbatim for cache round-trips
+}
+
+// Key identifies a link for deduplication: two links with the same protocol,
+// endpoint and credentials are the same proxy.
+func (l *ProxyLink) Key() string {
+	return fmt.Sprintf("%s:%s:%d:%s", l.Protocol, l.Host, l.Port, l.User)
 }
 
 type LinkParams struct {
@@ -55,7 +62,19 @@ type vmessJSON struct {
 	FP   string `json:"fp"`
 }
 
+// ParseLink parses a single proxy URI. A tt:// link listing several server
+// addresses yields only its first address here; ParseLinks expands all of them.
 func ParseLink(raw string) (*ProxyLink, error) {
+	links, err := parseAll(raw)
+	if err != nil {
+		return nil, err
+	}
+	return links[0], nil
+}
+
+// parseAll parses a proxy URI into one or more links (more than one only for
+// multi-address tt:// links).
+func parseAll(raw string) ([]*ProxyLink, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil, fmt.Errorf("empty link")
@@ -84,6 +103,24 @@ func ParseLink(raw string) (*ProxyLink, error) {
 		l, err = parseVmess(raw)
 	case "ss":
 		l, err = parseSS(raw)
+	case "tt":
+		links, err := parseTrustTunnel(raw)
+		if err != nil {
+			return nil, err
+		}
+		for _, l := range links {
+			// The deep link carries its own name (tag 0x0C); a fragment overrides it.
+			if name != "" {
+				l.Name = name
+			}
+			l.Raw = original
+			if len(links) > 1 {
+				// Give each expanded address its own single-address Raw so a cache
+				// round-trip doesn't resurrect addresses a filter dropped.
+				l.Raw = EncodeTrustTunnel(l)
+			}
+		}
+		return links, nil
 	default:
 		return nil, fmt.Errorf("unsupported scheme %q", scheme)
 	}
@@ -92,7 +129,7 @@ func ParseLink(raw string) (*ProxyLink, error) {
 	}
 	l.Name = name
 	l.Raw = original
-	return l, nil
+	return []*ProxyLink{l}, nil
 }
 
 func ParseLinks(lines []string) []*ProxyLink {
@@ -102,12 +139,12 @@ func ParseLinks(lines []string) []*ProxyLink {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		l, err := ParseLink(line)
+		links, err := parseAll(line)
 		if err != nil {
 			slog.Debug("skip unparseable link", "err", err, "raw", truncate(line, 80))
 			continue
 		}
-		out = append(out, l)
+		out = append(out, links...)
 	}
 	return out
 }

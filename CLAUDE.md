@@ -1,10 +1,10 @@
 # kudzu
 
-Server-side daemon that manages xray-core as a load-balancing outbound proxy client.
+Server-side daemon that manages xray-core as a failover outbound proxy client.
 
 ## What it does
 
-Consumes subscription URLs (base64-encoded proxy link lists), builds an xray-core config with a `leastload` balancer + observatory health checking, runs xray as a subprocess, and automatically re-fetches subscriptions when all outbounds die.
+Consumes subscription URLs (base64-encoded proxy link lists) and standalone links, builds an xray-core config that routes all traffic through a single active proxy, runs xray as a subprocess, fails over to the next proxy when the active one dies, and re-fetches subscriptions once every proxy has been exhausted.
 
 ## Build
 
@@ -17,7 +17,7 @@ go build -o kudzu ./cmd/kudzu
 ```
 cp example-config.yaml config.yaml
 # edit subscriptions[] with real URLs
-./kudzu --config config.yaml
+./kudzu run --config config.yaml
 ```
 
 ## Package structure
@@ -25,23 +25,31 @@ cp example-config.yaml config.yaml
 | Package | Role |
 |---|---|
 | `internal/config` | YAML config loading and validation |
-| `internal/link` | Proxy URI parsing: vless, vmess, trojan, shadowsocks |
+| `internal/link` | Proxy URI parsing: vless, vmess, trojan, shadowsocks, TrustTunnel (`tt://` TLV deep links) |
 | `internal/subscription` | HTTP fetch + base64 decode of subscription URLs; disk cache |
-| `internal/xray/builder.go` | Builds client-mode xray JSON config (inbounds, outbounds, balancer, observatory) |
+| `internal/xray/builder.go` | Builds client-mode xray JSON config (inbounds, `proxy-N` outbounds, routing to the active proxy, stats API) |
 | `internal/xray/manager.go` | xray process lifecycle with blue-green restarts |
-| `internal/xray/stats.go` | gRPC stats + observatory polling via raw protowire (no xray-core import) |
-| `internal/daemon` | Orchestration loop: refresh trigger, stall detection, observatory polling |
+| `internal/xray/stats.go` | gRPC `StatsService` polling (100ms) via raw protowire (no xray-core import) |
+| `internal/xray/standalone.go` | One-off xray process (no blue-green/stats) used by `kudzu test` |
+| `internal/trusttunnel` | Supervises the official `trusttunnel_client` (SOCKS5 listener mode) backing `tt://` outbounds; TOML config rendering; release download |
+| `internal/netutil` | Loopback helpers: `FreePort`, `WaitPort` |
+| `internal/daemon` | Orchestration loop: failover, subscription refresh, stall/RST detection, config hot-reload |
 | `internal/daemon/probe.go` | Active liveness probe: jittery, DPI/timing-resistant browser-like traffic through the active proxy |
 | `internal/daemon/control.go` | Status snapshot + control server (Unix-socket HTTP/JSON `/status`) |
 
 ## Key behaviors
 
-- **Balancer**: xray's built-in `leastload` strategy; all proxy outbounds tagged `proxy-{n}` so the balancer selector picks them by prefix
-- **Observatory**: xray probes each outbound every 30s to `connectivitycheck.gstatic.com/generate_204`
-- **Recovery triggers** (coalesced via buffered channel, re-fetch subscriptions on fire):
-  - Observatory poller: all `proxy-*` outbounds `alive=false` (checked every 60s)
-  - Stall detector: all proxy outbounds show zero traffic while inbound is active for 50 consecutive 100ms stats polls
+- **Single active proxy**: every valid link becomes an outbound tagged `proxy-{n}` (unsupported links are skipped, so indices stay dense); one catch-all routing rule sends all traffic to `proxy-{activeIdx}`, private ranges go `direct`. No balancer, no observatory
+- **Failover**: triggers are coalesced via a buffered channel; on fire the main loop rebuilds the config with the next index (blue-green restart). When the index runs past the last proxy it resets to 0 and triggers a subscription refresh
+- **Failover triggers** (passive, from per-outbound stats polled every 100ms; only while the user's `http-in`/`socks-in` traffic is active):
+  - Stall: active proxy carries zero bytes in both directions for `stall_detection_window` (default 50) consecutive polls
+  - RST/block: active proxy shows uplink but no downlink for 30 consecutive polls (~3s)
+  - plus the active liveness probe below
+- **Subscription refresh**: every `refresh_interval` (default 24h), on proxy exhaustion, and when the subscription set changes on reload
+- **Config hot-reload**: the config file is hashed every 2s; a changed file that loads and validates is applied (log level, refresh interval, subscriptions/links, listens); an invalid one is logged and ignored
 - **Active liveness probe** (`internal/daemon/probe.go`): drives synthetic traffic through the active proxy via a dedicated loopback `probe-in` inbound (excluded from the passive stall/idle accounting), catching a dead link even while the user is idle; triggers failover after `probe.failure_threshold` consecutive failed requests. Anti-fingerprint: timing is a two-timescale ON/OFF process (short request bursts separated by heavy-tailed log-normal think-time gaps) rather than a fixed beacon, destinations/User-Agents rotate over a pool of popular HTTPS sites, response reads are randomly bounded to vary tunnel volume, and it stays silent (gap-filling only) while real user traffic is flowing
+- **TrustTunnel**: xray-core has no TrustTunnel outbound, so each `tt://` link maps to a plain xray `socks` outbound pointing at a stable loopback port. Only the active proxy's `trusttunnel_client` runs (`trusttunnel.Manager.Activate`, called before `xray.Manager.Apply`); it is restarted with backoff on any exit, outlives the old xray through the 5s drain, and runs with `killswitch_enabled = true` so a reconnect never leaks traffic direct. Multi-address deep links expand to one link per address
+- **`kudzu test <link>`**: spawns a throwaway xray (plus a `trusttunnel_client` for tt links) on OS-chosen loopback ports via `xray.BuildTest`, requests `--url` (default `https://www.gstatic.com/generate_204`) through it, and exits 0 on any HTTP response. Shares no ports, files, or state with the daemon
 - **Blue-green restart**: old xray process gets 5s drain before SIGTERM when config changes
 - **Cache**: fetched proxy links written atomically to `cache_file`; loaded at startup so xray can start without network
 - **Control socket**: the main loop publishes a `Status` snapshot into an atomic pointer; a goroutine serves it as JSON over a Unix socket (`control_socket`, default `/run/kudzu/kudzu.sock` or `$XDG_RUNTIME_DIR/kudzu/kudzu.sock`) for `kudzu status`
@@ -49,7 +57,7 @@ cp example-config.yaml config.yaml
 
 ## gRPC stats trick
 
-Xray's stats and observatory APIs are queried using a `rawBytesCodec` that names itself `"proto"` so xray accepts the `Content-Type` header, then raw `protowire` decoding — no generated stubs, no xray-core Go dependency.
+Xray's `StatsService` is queried using a `rawBytesCodec` that names itself `"proto"` so xray accepts the `Content-Type` header, then raw `protowire` decoding — no generated stubs, no xray-core Go dependency.
 
 ## Config reference
 
