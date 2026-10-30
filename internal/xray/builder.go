@@ -265,7 +265,6 @@ func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort, pr
 				"overlap":  true,
 				"stack":    "system",
 			}),
-			Sniffing: sniffing,
 		})
 	}
 
