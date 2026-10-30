@@ -19,6 +19,7 @@ type Config struct {
 	TrustTunnelBinary    string               `yaml:"trusttunnel_binary,omitempty"`
 	TrustTunnelVersion   string               `yaml:"trusttunnel_version,omitempty"`
 	Listen               ListenConfig         `yaml:"listen"`
+	TUN                  TUNConfig            `yaml:"tun"`
 	Subscriptions        []SubscriptionConfig `yaml:"subscriptions"`
 	Links                []string             `yaml:"links,omitempty"`
 	RefreshInterval      time.Duration        `yaml:"refresh_interval"`
@@ -28,6 +29,14 @@ type Config struct {
 	DataDir              string               `yaml:"data_dir"`
 	ControlSocket        string               `yaml:"control_socket,omitempty"`
 	Probe                ProbeConfig          `yaml:"probe"`
+}
+
+type TUNConfig struct {
+	Enabled bool   `yaml:"enabled"`
+	Name    string `yaml:"name"`
+	Address string `yaml:"address"`
+	MTU     int    `yaml:"mtu"`
+	Bridge  string `yaml:"bridge"`
 }
 
 // ProbeConfig configures the active liveness probe. The probe drives synthetic
@@ -100,6 +109,15 @@ func (c *Config) Defaults() {
 	if c.Listen.SOCKS5 == "" {
 		c.Listen.SOCKS5 = "127.0.0.1:1080"
 	}
+	if c.TUN.Name == "" {
+		c.TUN.Name = "tun0"
+	}
+	if c.TUN.Address == "" {
+		c.TUN.Address = "10.0.0.1/24"
+	}
+	if c.TUN.MTU == 0 {
+		c.TUN.MTU = 1500
+	}
 	c.Probe.defaults()
 }
 
@@ -137,6 +155,11 @@ func (c *Config) Validate() error {
 	for _, addr := range []string{c.Listen.HTTP, c.Listen.SOCKS5} {
 		if _, _, err := net.SplitHostPort(addr); err != nil {
 			return fmt.Errorf("invalid listen address %q: %w", addr, err)
+		}
+	}
+	if c.TUN.Enabled {
+		if _, _, err := net.ParseCIDR(c.TUN.Address); err != nil {
+			return fmt.Errorf("tun address %q must be a valid CIDR: %w", c.TUN.Address, err)
 		}
 	}
 	for _, sub := range c.Subscriptions {

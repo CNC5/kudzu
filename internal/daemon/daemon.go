@@ -12,6 +12,7 @@ import (
 	"kudzu/internal/xray"
 	"log/slog"
 	"os"
+	"os/exec"
 	"reflect"
 	"slices"
 	"sync/atomic"
@@ -176,7 +177,7 @@ func (d *Daemon) applyProxies(ctx context.Context) error {
 	slog.Info("building xray config", "proxy_links", len(links), "active_idx", idx)
 
 	c := d.config()
-	cfg, valid, err := xray.Build(links, c.Listen.HTTP, c.Listen.SOCKS5, d.apiPort, d.probePort, c.LogLevel, idx, d.tt.Port)
+	cfg, valid, err := xray.Build(links, c.Listen.HTTP, c.Listen.SOCKS5, d.apiPort, d.probePort, c.LogLevel, idx, d.tt.Port, c.TUN)
 	if err != nil {
 		return err
 	}
@@ -202,8 +203,18 @@ func (d *Daemon) applyProxies(ctx context.Context) error {
 	}
 
 	err = d.xraymgr.Apply(cfg, d.apiPort, drain)
+	if err != nil {
+		return err
+	}
+
+	if c.TUN.Enabled {
+		if err := d.joinBridge(ctx, c.TUN.Name, c.TUN.Bridge); err != nil {
+			slog.Error("failed to join tun to bridge", "err", err)
+		}
+	}
+
 	d.publishStatus()
-	return err
+	return nil
 }
 
 func (d *Daemon) refreshLoop(ctx context.Context, triggerRefresh func()) {
@@ -411,4 +422,26 @@ func hashFile(path string) ([32]byte, error) {
 		return [32]byte{}, err
 	}
 	return sha256.Sum256(data), nil
+}
+
+func (d *Daemon) joinBridge(ctx context.Context, tunName, bridgeName string) error {
+	if bridgeName == "" {
+		return nil
+	}
+
+	// Retry loop to wait for Xray to create the interface
+	for i := 0; i < 5; i++ {
+		cmd := exec.CommandContext(ctx, "ip", "link", "set", tunName, "master", bridgeName)
+		if out, err := cmd.CombinedOutput(); err == nil {
+			return nil
+		} else {
+			slog.Debug("waiting for tun interface to join bridge", "attempt", i+1, "err", err, "out", string(out))
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(200 * time.Millisecond):
+			}
+		}
+	}
+	return fmt.Errorf("failed to join %s to bridge %s after retries", tunName, bridgeName)
 }

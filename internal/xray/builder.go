@@ -197,7 +197,7 @@ type LocalPortFunc func(*link.ProxyLink) (int, bool)
 // (0-based among valid links) receives all traffic; it is wrapped modulo the count
 // of valid proxies. localPort resolves helper-backed links (tt://); nil skips
 // them. Returns the config and the valid links in proxy-N order.
-func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort, probePort int, logLevel string, proxyIdx int, localPort LocalPortFunc) (*ClientConfig, []*link.ProxyLink, error) {
+func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort, probePort int, logLevel string, proxyIdx int, localPort LocalPortFunc, tun config.TUNConfig) (*ClientConfig, []*link.ProxyLink, error) {
 	httpHost, httpPortStr, err := net.SplitHostPort(httpListen)
 	if err != nil {
 		return nil, nil, fmt.Errorf("invalid http listen %q: %w", httpListen, err)
@@ -251,6 +251,20 @@ func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort, pr
 			Listen:   "127.0.0.1",
 			Port:     probePort,
 			Protocol: "http",
+		})
+	}
+
+	if tun.Enabled {
+		inbounds = append(inbounds, InboundConfig{
+			Tag:      "tun-in",
+			Protocol: "tun",
+			Settings: mustMarshal(map[string]any{
+				"address": []string{tun.Address},
+				"mtu":     tun.MTU,
+				"overlap":  true,
+				"stack":    "system",
+			}),
+			Sniffing: sniffing,
 		})
 	}
 
