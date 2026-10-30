@@ -3,6 +3,7 @@ package xray
 import (
 	"encoding/json"
 	"fmt"
+	"kudzu/internal/config"
 	"kudzu/internal/link"
 	"net"
 	"strconv"
