@@ -2,6 +2,7 @@ package xray
 
 import (
 	"encoding/json"
+	"kudzu/internal/config"
 	"testing"
 
 	"kudzu/internal/link"
@@ -24,7 +25,7 @@ func ttPorts(l *link.ProxyLink) (int, bool) {
 }
 
 func TestBuildTrustTunnelOutbound(t *testing.T) {
-	cfg, valid, err := Build(testLinks(), "127.0.0.1:8080", "127.0.0.1:1080", 9000, 0, "info", 1, ttPorts)
+	cfg, valid, err := Build(testLinks(), "127.0.0.1:8080", "127.0.0.1:1080", 9000, 0, "info", 1, ttPorts, config.TUNConfig{})
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -62,7 +63,7 @@ func TestBuildTrustTunnelOutbound(t *testing.T) {
 }
 
 func TestBuildSkipsTrustTunnelWithoutResolver(t *testing.T) {
-	_, valid, err := Build(testLinks(), "127.0.0.1:8080", "127.0.0.1:1080", 9000, 0, "info", 0, nil)
+	_, valid, err := Build(testLinks(), "127.0.0.1:8080", "127.0.0.1:1080", 9000, 0, "info", 0, nil, config.TUNConfig{})
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}

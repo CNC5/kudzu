@@ -1,5 +1,5 @@
 xray_binary: ./xray-bin
-xray_version: v25.9.11
+xray_version: v26.9.30
 
 # TrustTunnel (tt://) links run through AdGuard's official trusttunnel_client
 # (xray has no TrustTunnel outbound). It is downloaded from the TrustTunnelClient
@@ -76,6 +76,20 @@ probe:
   failure_threshold: 3   # consecutive failed requests before failover
   # destinations: []     # optional override; empty uses a built-in pool of
                          # popular HTTPS sites (apple.com, cloudflare.com, ...)
+
+# Optional TUN inbound (Linux, needs CAP_NET_ADMIN and the `ip` tool). Requires
+# xray >= v26.1.13; earlier releases have no tun inbound. xray creates the
+# device; kudzu assigns the address, brings it up and can enslave it to a bridge.
+# Routing the host's traffic into it (ip rule/route) is up to you; keep the proxy
+# servers themselves out of that route or their traffic will loop.
+# Failover restarts xray without a blue-green drain here (a tun name can't be
+# shared), so expect a brief traffic interruption when the active proxy changes.
+# tun:
+#   enabled: true
+#   name: tun0               # default tun0
+#   address: 10.0.0.1/24     # CIDR, default 10.0.0.1/24
+#   mtu: 1500                # default 1500
+#   bridge: ""               # optional bridge to join (ip link set <name> master <bridge>)
 
 log_level: info
 

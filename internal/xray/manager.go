@@ -27,6 +27,7 @@ type Manager struct {
 type process struct {
 	configPath string
 	cmd        *exec.Cmd
+	done       chan struct{} // closed when the process has exited
 }
 
 func NewManager(binaryPath, version string) *Manager {
@@ -128,6 +129,22 @@ func extractXrayFromZip(zipPath, destPath string) error {
 // Apply writes the config to a temp file, starts a new xray process, and begins
 // blue-green draining of the old one. apiPort is the port for the stats API inbound.
 func (m *Manager) Apply(cfg *ClientConfig, apiPort int, drainTimeout time.Duration) error {
+	// A tun device name can only be held by one process, so blue-green overlap
+	// is impossible: stop the old instance and wait for it to release the device.
+	if hasTun(cfg) {
+		for _, p := range []*process{m.draining, m.active} {
+			stopProcess(p)
+			if p != nil {
+				select {
+				case <-p.done:
+				case <-time.After(5 * time.Second):
+				}
+			}
+		}
+		m.draining, m.active = nil, nil
+		drainTimeout = 0
+	}
+
 	configPath := fmt.Sprintf("/tmp/kudzu-xray-%d.json", time.Now().UnixNano())
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -156,14 +173,14 @@ func (m *Manager) Apply(cfg *ClientConfig, apiPort int, drainTimeout time.Durati
 
 	go forwardLogs(stdout, "stdout")
 	go forwardLogs(stderr, "stderr")
+	inst := &process{configPath: configPath, cmd: cmd, done: make(chan struct{})}
 	go func() {
 		if err := cmd.Wait(); err != nil {
 			slog.Warn("xray process exited", "err", err)
 		}
 		os.Remove(configPath)
+		close(inst.done)
 	}()
-
-	inst := &process{configPath: configPath, cmd: cmd}
 
 	// Blue-green: drain old instance
 	if m.active != nil {
@@ -198,6 +215,15 @@ func (m *Manager) Apply(cfg *ClientConfig, apiPort int, drainTimeout time.Durati
 
 	slog.Info("xray instance started", "apiPort", apiPort)
 	return nil
+}
+
+func hasTun(cfg *ClientConfig) bool {
+	for _, in := range cfg.Inbounds {
+		if in.Protocol == "tun" {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) Stop() {

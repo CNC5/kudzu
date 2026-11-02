@@ -173,6 +173,7 @@ type useConfigFile struct {
 	DataDir              string                      `yaml:"data_dir,omitempty"`
 	ControlSocket        string                      `yaml:"control_socket,omitempty"`
 	Probe                yaml.Node                   `yaml:"probe,omitempty"`
+	TUN                  yaml.Node                   `yaml:"tun,omitempty"`
 }
 
 // backfillDefaults fills only the settings the user hasn't set, so an existing

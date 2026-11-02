@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -15,32 +16,33 @@ import (
 	"os/exec"
 	"reflect"
 	"slices"
+	"strconv"
 	"sync/atomic"
 	"time"
 )
 
 type Daemon struct {
-	cfg            atomic.Pointer[config.Config] // swapped atomically on hot-reload
-	configPath     string
-	controlSocket  string
-	sub            *subscription.Manager
-	xraymgr        *xray.Manager
-	tt             *trusttunnel.Manager // trusttunnel_client processes backing tt:// outbounds
-	apiPort        int
-	probePort      int                  // loopback port the liveness probe dials
-	activeProxyIdx atomic.Int32         // read by connectionMonitor/probe goroutines, written by main loop
-	proxyCount     atomic.Int32         // written by main loop, read by the probe goroutine
-	reloadInterval chan time.Duration   // signals refreshLoop to reset its ticker
-	triggerFailover func()              // set once in Run before the first applyProxies
-	startTime      time.Time            // set once at Run; read by main loop
-	lastRefresh    time.Time            // only accessed by main loop
+	cfg             atomic.Pointer[config.Config] // swapped atomically on hot-reload
+	configPath      string
+	controlSocket   string
+	sub             *subscription.Manager
+	xraymgr         *xray.Manager
+	tt              *trusttunnel.Manager // trusttunnel_client processes backing tt:// outbounds
+	apiPort         int
+	probePort       int                // loopback port the liveness probe dials
+	activeProxyIdx  atomic.Int32       // read by connectionMonitor/probe goroutines, written by main loop
+	proxyCount      atomic.Int32       // written by main loop, read by the probe goroutine
+	reloadInterval  chan time.Duration // signals refreshLoop to reset its ticker
+	triggerFailover func()             // set once in Run before the first applyProxies
+	startTime       time.Time          // set once at Run; read by main loop
+	lastRefresh     time.Time          // only accessed by main loop
 
 	// lastInboundActivity holds the unix-nanos of the most recent real user
 	// traffic, written by connectionMonitor and read by the probe so it can stay
 	// silent (gap-filling only) while genuine browsing is underway.
 	lastInboundActivity atomic.Int64
 
-	status atomic.Pointer[Status]      // published by main loop, read by control server
+	status atomic.Pointer[Status]     // published by main loop, read by control server
 	probe  atomic.Pointer[probeState] // published by the probe goroutine, read by control server
 }
 
@@ -208,8 +210,8 @@ func (d *Daemon) applyProxies(ctx context.Context) error {
 	}
 
 	if c.TUN.Enabled {
-		if err := d.joinBridge(ctx, c.TUN.Name, c.TUN.Bridge); err != nil {
-			slog.Error("failed to join tun to bridge", "err", err)
+		if err := d.configureTUN(ctx, c.TUN); err != nil {
+			slog.Error("failed to configure tun interface", "err", err)
 		}
 	}
 
@@ -281,7 +283,7 @@ func (d *Daemon) connectionMonitor(ctx context.Context, triggerFailover func()) 
 			var inboundBytes, proxyUplink, proxyDownlink int64
 			for _, entry := range batch {
 				switch {
-				case entry.Tag == "http-in" || entry.Tag == "socks-in":
+				case entry.Tag == "http-in" || entry.Tag == "socks-in" || entry.Tag == xray.TunInboundTag:
 					inboundBytes += entry.DeltaBytes
 				case entry.Tag == activeTag && entry.Direction == "outbound_uplink":
 					proxyUplink += entry.DeltaBytes
@@ -424,24 +426,35 @@ func hashFile(path string) ([32]byte, error) {
 	return sha256.Sum256(data), nil
 }
 
-func (d *Daemon) joinBridge(ctx context.Context, tunName, bridgeName string) error {
-	if bridgeName == "" {
-		return nil
+// configureTUN assigns the address, brings the xray-created device up and, if
+// configured, enslaves it to a bridge. xray only creates the device, so each
+// step retries until it appears. All steps are idempotent.
+func (d *Daemon) configureTUN(ctx context.Context, t config.TUNConfig) error {
+	steps := [][]string{
+		{"addr", "replace", t.Address, "dev", t.Name},
+		{"link", "set", t.Name, "mtu", strconv.Itoa(t.MTU), "up"},
 	}
-
-	// Retry loop to wait for Xray to create the interface
-	for i := 0; i < 5; i++ {
-		cmd := exec.CommandContext(ctx, "ip", "link", "set", tunName, "master", bridgeName)
-		if out, err := cmd.CombinedOutput(); err == nil {
-			return nil
-		} else {
-			slog.Debug("waiting for tun interface to join bridge", "attempt", i+1, "err", err, "out", string(out))
+	if t.Bridge != "" {
+		steps = append(steps, []string{"link", "set", t.Name, "master", t.Bridge})
+	}
+	for _, args := range steps {
+		var err error
+		for i := 0; i < 25; i++ {
+			var out []byte
+			out, err = exec.CommandContext(ctx, "ip", args...).CombinedOutput()
+			if err == nil {
+				break
+			}
+			err = fmt.Errorf("ip %v: %w: %s", args, err, bytes.TrimSpace(out))
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-time.After(200 * time.Millisecond):
 			}
 		}
+		if err != nil {
+			return err
+		}
 	}
-	return fmt.Errorf("failed to join %s to bridge %s after retries", tunName, bridgeName)
+	return nil
 }

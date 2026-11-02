@@ -13,6 +13,9 @@ import (
 // ProbeInboundTag is the loopback HTTP inbound the active liveness probe dials.
 const ProbeInboundTag = "probe-in"
 
+// TunInboundTag is the xray tun inbound; its traffic counts as user traffic.
+const TunInboundTag = "tun-in"
+
 // ClientConfig is the top-level xray JSON config for client (outbound proxy) mode.
 type ClientConfig struct {
 	Log       LogConfig        `json:"log,omitempty"`
@@ -68,14 +71,14 @@ type OutboundConfig struct {
 }
 
 type StreamSettingsConfig struct {
-	Network         string               `json:"network,omitempty"`
-	Security        string               `json:"security,omitempty"`
-	TLSSettings     *TLSSettingsConfig   `json:"tlsSettings,omitempty"`
+	Network         string                 `json:"network,omitempty"`
+	Security        string                 `json:"security,omitempty"`
+	TLSSettings     *TLSSettingsConfig     `json:"tlsSettings,omitempty"`
 	RealitySettings *RealitySettingsConfig `json:"realitySettings,omitempty"`
-	WSSettings      *WSSettingsConfig    `json:"wsSettings,omitempty"`
-	GRPCSettings    *GRPCSettingsConfig  `json:"grpcSettings,omitempty"`
-	XHTTPSettings   *XHTTPSettingsConfig `json:"xhttpSettings,omitempty"`
-	Sockopt         *SockoptConfig       `json:"sockopt,omitempty"`
+	WSSettings      *WSSettingsConfig      `json:"wsSettings,omitempty"`
+	GRPCSettings    *GRPCSettingsConfig    `json:"grpcSettings,omitempty"`
+	XHTTPSettings   *XHTTPSettingsConfig   `json:"xhttpSettings,omitempty"`
+	Sockopt         *SockoptConfig         `json:"sockopt,omitempty"`
 }
 
 // SockoptConfig carries socket-level options. Mark sets SO_MARK on outbound
@@ -257,13 +260,13 @@ func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort, pr
 
 	if tun.Enabled {
 		inbounds = append(inbounds, InboundConfig{
-			Tag:      "tun-in",
+			Tag:      TunInboundTag,
 			Protocol: "tun",
+			// xray's tun inbound only knows name/MTU; addressing and link-up are
+			// done by the daemon once the device exists.
 			Settings: mustMarshal(map[string]any{
-				"address": []string{tun.Address},
-				"mtu":     tun.MTU,
-				"overlap":  true,
-				"stack":    "system",
+				"name": tun.Name,
+				"MTU":  tun.MTU,
 			}),
 		})
 	}

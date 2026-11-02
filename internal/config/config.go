@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"kudzu/internal/filter"
 	"gopkg.in/yaml.v3"
+	"kudzu/internal/filter"
 )
 
 type Config struct {
@@ -79,7 +79,7 @@ func (c *Config) Defaults() {
 		c.XrayBinary = "./xray-bin"
 	}
 	if c.XrayVersion == "" {
-		c.XrayVersion = "v25.9.11"
+		c.XrayVersion = "v26.9.30"
 	}
 	// trusttunnel_client is only downloaded once a tt:// link becomes active.
 	if c.TrustTunnelBinary == "" {
