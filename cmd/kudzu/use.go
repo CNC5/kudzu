@@ -165,7 +165,7 @@ type useConfigFile struct {
 	TrustTunnelBinary    string                      `yaml:"trusttunnel_binary,omitempty"`
 	TrustTunnelVersion   string                      `yaml:"trusttunnel_version,omitempty"`
 	TrustTunnelSHA256    string                      `yaml:"trusttunnel_sha256,omitempty"`
-	Listen               config.ListenConfig         `yaml:"listen"`
+	Listeners            yaml.Node                   `yaml:"listeners,omitempty"`
 	Subscriptions        []config.SubscriptionConfig `yaml:"subscriptions,omitempty"`
 	Links                []string                    `yaml:"links,omitempty"`
 	RefreshInterval      string                      `yaml:"refresh_interval,omitempty"`
@@ -175,7 +175,6 @@ type useConfigFile struct {
 	DataDir              string                      `yaml:"data_dir,omitempty"`
 	ControlSocket        string                      `yaml:"control_socket,omitempty"`
 	Probe                yaml.Node                   `yaml:"probe,omitempty"`
-	TUN                  yaml.Node                   `yaml:"tun,omitempty"`
 }
 
 // backfillDefaults fills only the settings the user hasn't set, so an existing
@@ -183,11 +182,12 @@ type useConfigFile struct {
 // config still gets sensible values.
 func (cfg *useConfigFile) backfillDefaults(outPath string) {
 	dir := filepath.Dir(outPath)
-	if cfg.Listen.HTTP == "" {
-		cfg.Listen.HTTP = "127.0.0.1:8080"
-	}
-	if cfg.Listen.SOCKS5 == "" {
-		cfg.Listen.SOCKS5 = "0.0.0.0:1080"
+	// An existing listeners block is left alone.
+	if cfg.Listeners.IsZero() {
+		_ = cfg.Listeners.Encode(config.ListenersConfig{
+			HTTP:  &config.ListenerConfig{Listen: "127.0.0.1:8080"},
+			SOCKS: &config.ListenerConfig{Listen: "0.0.0.0:1080"},
+		})
 	}
 	if cfg.RefreshInterval == "" {
 		cfg.RefreshInterval = "6h"

@@ -23,6 +23,7 @@ type Status struct {
 	Links          int       `json:"links"`
 	ListenHTTP     string    `json:"listen_http"`
 	ListenSOCKS5   string    `json:"listen_socks5"`
+	ListenTUN      string    `json:"listen_tun"`
 	XrayRunning    bool      `json:"xray_running"`
 	StartTime      time.Time `json:"start_time"`
 	LastRefresh    time.Time `json:"last_refresh"`
@@ -40,14 +41,19 @@ type Status struct {
 func (d *Daemon) publishStatus() {
 	c := d.config()
 	idx := int(d.activeProxyIdx.Load())
+	var tunName string
+	if t := c.Listeners.TUN; t.IsEnabled() {
+		tunName = t.Name
+	}
 	s := &Status{
 		ActiveProxyIdx: idx,
 		ProxyCount:     int(d.proxyCount.Load()),
 		ActiveTag:      fmt.Sprintf("proxy-%d", idx),
 		Subscriptions:  len(c.Subscriptions),
 		Links:          len(c.Links),
-		ListenHTTP:     c.Listen.HTTP,
-		ListenSOCKS5:   c.Listen.SOCKS5,
+		ListenHTTP:     c.Listeners.HTTP.Addr(),
+		ListenSOCKS5:   c.Listeners.SOCKS.Addr(),
+		ListenTUN:      tunName,
 		XrayRunning:    d.xraymgr.Running(),
 		StartTime:      d.startTime,
 		LastRefresh:    d.lastRefresh,

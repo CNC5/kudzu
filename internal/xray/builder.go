@@ -190,60 +190,72 @@ type socksServer struct {
 	Port    int    `json:"port"`
 }
 
+func splitListen(name, addr string) (string, int, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", 0, fmt.Errorf("invalid %s listen %q: %w", name, addr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return "", 0, fmt.Errorf("invalid %s listen %q: %w", name, addr, err)
+	}
+	return host, port, nil
+}
+
 // LocalPortFunc resolves the loopback SOCKS port of a local helper process that
 // fronts a link xray can't speak natively (TrustTunnel). It reports false when
 // the link has no such helper.
 type LocalPortFunc func(*link.ProxyLink) (int, bool)
 
 // Build constructs a complete client-mode xray config from parsed proxy links.
-// httpListen and socks5Listen are "host:port" strings. apiPort is the dynamically
+// listeners selects which user-facing inbounds (http, socks, tun) are emitted;
+// disabled ones are omitted. apiPort is the dynamically
 // allocated port for the internal stats API. proxyIdx selects which proxy outbound
 // (0-based among valid links) receives all traffic; it is wrapped modulo the count
 // of valid proxies. localPort resolves helper-backed links (tt://); nil skips
 // them. Returns the config and the valid links in proxy-N order.
-func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort, probePort int, logLevel string, proxyIdx int, localPort LocalPortFunc, tun config.TUNConfig) (*ClientConfig, []*link.ProxyLink, error) {
-	httpHost, httpPortStr, err := net.SplitHostPort(httpListen)
-	if err != nil {
-		return nil, nil, fmt.Errorf("invalid http listen %q: %w", httpListen, err)
-	}
-	httpPort, _ := strconv.Atoi(httpPortStr)
-
-	socks5Host, socks5PortStr, err := net.SplitHostPort(socks5Listen)
-	if err != nil {
-		return nil, nil, fmt.Errorf("invalid socks5 listen %q: %w", socks5Listen, err)
-	}
-	socks5Port, _ := strconv.Atoi(socks5PortStr)
-
+func Build(links []*link.ProxyLink, listeners config.ListenersConfig, apiPort, probePort int, logLevel string, proxyIdx int, localPort LocalPortFunc) (*ClientConfig, []*link.ProxyLink, error) {
 	sniffing := &SniffingConfig{
 		Enabled:      true,
 		DestOverride: []string{"http", "tls", "quic"},
 		RouteOnly:    true,
 	}
 
-	inbounds := []InboundConfig{
-		{
+	var inbounds []InboundConfig
+	if addr := listeners.HTTP.Addr(); addr != "" {
+		host, port, err := splitListen("http", addr)
+		if err != nil {
+			return nil, nil, err
+		}
+		inbounds = append(inbounds, InboundConfig{
 			Tag:      "http-in",
-			Listen:   httpHost,
-			Port:     httpPort,
+			Listen:   host,
+			Port:     port,
 			Protocol: "http",
 			Sniffing: sniffing,
-		},
-		{
+		})
+	}
+	if addr := listeners.SOCKS.Addr(); addr != "" {
+		host, port, err := splitListen("socks", addr)
+		if err != nil {
+			return nil, nil, err
+		}
+		inbounds = append(inbounds, InboundConfig{
 			Tag:      "socks-in",
-			Listen:   socks5Host,
-			Port:     socks5Port,
+			Listen:   host,
+			Port:     port,
 			Protocol: "socks",
 			Settings: mustMarshal(map[string]any{"auth": "noauth", "udp": true}),
 			Sniffing: sniffing,
-		},
-		{
-			Tag:      StatsAPITag,
-			Listen:   "127.0.0.1",
-			Port:     apiPort,
-			Protocol: "dokodemo-door",
-			Settings: mustMarshal(map[string]any{"address": "127.0.0.1"}),
-		},
+		})
 	}
+	inbounds = append(inbounds, InboundConfig{
+		Tag:      StatsAPITag,
+		Listen:   "127.0.0.1",
+		Port:     apiPort,
+		Protocol: "dokodemo-door",
+		Settings: mustMarshal(map[string]any{"address": "127.0.0.1"}),
+	})
 
 	// Dedicated loopback HTTP inbound for the active liveness probe. Kept separate
 	// from http-in/socks-in so probe traffic is excluded from the passive
@@ -258,7 +270,7 @@ func Build(links []*link.ProxyLink, httpListen, socks5Listen string, apiPort, pr
 		})
 	}
 
-	if tun.Enabled {
+	if tun := listeners.TUN; tun.IsEnabled() {
 		inbounds = append(inbounds, InboundConfig{
 			Tag:      TunInboundTag,
 			Protocol: "tun",

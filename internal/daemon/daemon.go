@@ -181,7 +181,7 @@ func (d *Daemon) applyProxies(ctx context.Context) error {
 	slog.Info("building xray config", "proxy_links", len(links), "active_idx", idx)
 
 	c := d.config()
-	cfg, valid, err := xray.Build(links, c.Listen.HTTP, c.Listen.SOCKS5, d.apiPort, d.probePort, c.LogLevel, idx, d.tt.Port, c.TUN)
+	cfg, valid, err := xray.Build(links, c.Listeners, d.apiPort, d.probePort, c.LogLevel, idx, d.tt.Port)
 	if err != nil {
 		return err
 	}
@@ -211,8 +211,8 @@ func (d *Daemon) applyProxies(ctx context.Context) error {
 		return err
 	}
 
-	if c.TUN.Enabled {
-		if err := d.configureTUN(ctx, c.TUN); err != nil {
+	if c.Listeners.TUN.IsEnabled() {
+		if err := d.configureTUN(ctx, *c.Listeners.TUN); err != nil {
 			slog.Error("failed to configure tun interface", "err", err)
 		}
 	}

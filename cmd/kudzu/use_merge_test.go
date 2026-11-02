@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.in/yaml.v3"
 	"kudzu/internal/filter"
 )
 
@@ -48,14 +49,27 @@ func TestMergeSubscriptionAppendAndReplace(t *testing.T) {
 	}
 }
 
-func TestBackfillPreservesExistingListen(t *testing.T) {
-	cfg := &useConfigFile{Listen: config.ListenConfig{HTTP: "0.0.0.0:9999"}}
-	cfg.backfillDefaults("/etc/kudzu/config.yaml")
-	if cfg.Listen.HTTP != "0.0.0.0:9999" {
-		t.Errorf("backfill overwrote a set listen: %q", cfg.Listen.HTTP)
+func TestBackfillPreservesExistingListeners(t *testing.T) {
+	var cfg useConfigFile
+	if err := yaml.Unmarshal([]byte("listeners:\n  tun:\n    name: tun9\n"), &cfg); err != nil {
+		t.Fatal(err)
 	}
-	if cfg.Listen.SOCKS5 == "" {
-		t.Errorf("backfill should fill the empty socks5 listen")
+	cfg.backfillDefaults("/etc/kudzu/config.yaml")
+	out, err := yaml.Marshal(&cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "tun9") || strings.Contains(string(out), "8080") {
+		t.Errorf("backfill must keep an existing listeners block untouched:\n%s", out)
+	}
+}
+
+func TestBackfillDefaultListeners(t *testing.T) {
+	cfg := &useConfigFile{}
+	cfg.backfillDefaults("/etc/kudzu/config.yaml")
+	out, _ := yaml.Marshal(cfg)
+	if !strings.Contains(string(out), "8080") || !strings.Contains(string(out), "1080") {
+		t.Errorf("fresh config should get default http+socks listeners:\n%s", out)
 	}
 }
 

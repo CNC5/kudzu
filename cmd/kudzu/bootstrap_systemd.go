@@ -21,9 +21,11 @@ const (
 const skeletonConfig = `xray_binary: /usr/local/bin/xray
 trusttunnel_binary: /usr/local/bin/trusttunnel_client
 
-listen:
-  http: "127.0.0.1:8080"
-  socks5: "127.0.0.1:1080"
+listeners:
+  http:
+    listen: "127.0.0.1:8080"
+  socks:
+    listen: "127.0.0.1:1080"
 
 subscriptions:
   - name: my-provider

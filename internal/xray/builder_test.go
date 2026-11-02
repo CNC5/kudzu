@@ -25,7 +25,7 @@ func ttPorts(l *link.ProxyLink) (int, bool) {
 }
 
 func TestBuildTrustTunnelOutbound(t *testing.T) {
-	cfg, valid, err := Build(testLinks(), "127.0.0.1:8080", "127.0.0.1:1080", 9000, 0, "info", 1, ttPorts, config.TUNConfig{})
+	cfg, valid, err := Build(testLinks(), testListeners(), 9000, 0, "info", 1, ttPorts)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -63,7 +63,7 @@ func TestBuildTrustTunnelOutbound(t *testing.T) {
 }
 
 func TestBuildSkipsTrustTunnelWithoutResolver(t *testing.T) {
-	_, valid, err := Build(testLinks(), "127.0.0.1:8080", "127.0.0.1:1080", 9000, 0, "info", 0, nil, config.TUNConfig{})
+	_, valid, err := Build(testLinks(), testListeners(), 9000, 0, "info", 0, nil)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -98,5 +98,31 @@ func TestBuildTest(t *testing.T) {
 
 	if _, err := BuildTest(l, 50000, nil, ""); err == nil {
 		t.Error("tt link without resolver: expected error")
+	}
+}
+
+func testListeners() config.ListenersConfig {
+	return config.ListenersConfig{
+		HTTP:  &config.ListenerConfig{Listen: "127.0.0.1:8080"},
+		SOCKS: &config.ListenerConfig{Listen: "127.0.0.1:1080"},
+	}
+}
+
+func TestBuildOmitsDisabledListeners(t *testing.T) {
+	off := false
+	cfg, _, err := Build(testLinks(), config.ListenersConfig{
+		HTTP:  &config.ListenerConfig{Enabled: &off, Listen: "127.0.0.1:8080"},
+		SOCKS: &config.ListenerConfig{Listen: "127.0.0.1:1080"},
+	}, 9000, 0, "info", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ib := range cfg.Inbounds {
+		if ib.Tag == "http-in" || ib.Tag == TunInboundTag {
+			t.Errorf("unexpected inbound %q", ib.Tag)
+		}
+	}
+	if len(cfg.Inbounds) != 2 { // socks-in + stats api
+		t.Errorf("got %d inbounds, want 2", len(cfg.Inbounds))
 	}
 }

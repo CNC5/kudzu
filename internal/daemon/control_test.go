@@ -11,7 +11,10 @@ import (
 
 func TestHandleStatus(t *testing.T) {
 	cfg := &config.Config{
-		Listen:        config.ListenConfig{HTTP: "127.0.0.1:8080", SOCKS5: "0.0.0.0:1080"},
+		Listeners: config.ListenersConfig{
+			HTTP:  &config.ListenerConfig{Listen: "127.0.0.1:8080"},
+			SOCKS: &config.ListenerConfig{Listen: "0.0.0.0:1080"},
+		},
 		Subscriptions: []config.SubscriptionConfig{{URL: "https://x/sub"}},
 		Links:         []string{"vless://a@h:443"},
 	}

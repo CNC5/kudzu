@@ -24,6 +24,7 @@ type daemonStatus struct {
 	Links          int    `json:"links"`
 	ListenHTTP     string `json:"listen_http"`
 	ListenSOCKS5   string `json:"listen_socks5"`
+	ListenTUN      string `json:"listen_tun"`
 	XrayRunning    bool   `json:"xray_running"`
 	StartTime      string `json:"start_time"`
 	LastRefresh    string `json:"last_refresh"`
@@ -101,8 +102,9 @@ func printStatus(s daemonStatus) {
 	fmt.Printf("active proxy:  %s (%d of %d)\n", s.ActiveTag, s.ActiveProxyIdx+1, s.ProxyCount)
 	fmt.Printf("subscriptions: %d\n", s.Subscriptions)
 	fmt.Printf("links:         %d\n", s.Links)
-	fmt.Printf("listen http:   %s\n", s.ListenHTTP)
-	fmt.Printf("listen socks5: %s\n", s.ListenSOCKS5)
+	fmt.Printf("http:          %s\n", orOff(s.ListenHTTP))
+	fmt.Printf("socks:         %s\n", orOff(s.ListenSOCKS5))
+	fmt.Printf("tun:           %s\n", orOff(s.ListenTUN))
 	fmt.Printf("uptime:        %s\n", s.Uptime)
 	fmt.Printf("probe:         %s\n", probeLine(s))
 	if lr := s.LastRefresh; lr != "" && lr != "0001-01-01T00:00:00Z" {
@@ -148,4 +150,11 @@ func isConnRefused(err error) bool {
 		return true
 	}
 	return false
+}
+
+func orOff(v string) string {
+	if v == "" {
+		return "off"
+	}
+	return v
 }

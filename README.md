@@ -63,7 +63,7 @@ kudzu use https://example.com/your-subscription-url   # interactive picker
 kudzu use "vless://uuid@host:443?security=tls#node"   # add a single link
 ```
 
-`use` merges into an existing config rather than replacing it: your listens and
+`use` merges into an existing config rather than replacing it: your listeners and
 other settings are preserved, and the new subscription/link is appended (deduped
 by URL). If a subscription URL already exists with different settings you're asked
 whether to replace it.
