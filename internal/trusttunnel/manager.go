@@ -20,6 +20,7 @@ import (
 type Manager struct {
 	binary   string
 	version  string
+	sha256   string // optional pin for the downloaded archive
 	logLevel string
 	portWait time.Duration // how long Activate waits for the client's SOCKS port
 
@@ -37,6 +38,9 @@ type instance struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 }
+
+// SetSHA256 pins the expected SHA-256 of the downloaded release archive.
+func (m *Manager) SetSHA256(sum string) { m.sha256 = sum }
 
 func NewManager(binary, version, logLevel string) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -92,7 +96,7 @@ func (m *Manager) Activate(ctx context.Context, l *link.ProxyLink, drain time.Du
 		if !ok {
 			return fmt.Errorf("no loopback port for tt link")
 		}
-		if err := EnsureBinary(ctx, m.binary, m.version); err != nil {
+		if err := EnsureBinary(ctx, m.binary, m.version, m.sha256); err != nil {
 			return err
 		}
 		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))

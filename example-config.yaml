@@ -1,11 +1,17 @@
 xray_binary: ./xray-bin
 xray_version: v26.9.30
+# Optional but recommended: pin the SHA-256 of the downloaded Xray-linux-64.zip.
+# When unset, the release's published .dgst is used. A mismatch aborts the download.
+# xray_sha256: ""
 
 # TrustTunnel (tt://) links run through AdGuard's official trusttunnel_client
 # (xray has no TrustTunnel outbound). It is downloaded from the TrustTunnelClient
 # GitHub release on first use, only when a tt:// link becomes the active proxy.
 trusttunnel_binary: ./trusttunnel_client
 trusttunnel_version: v1.1.7
+# Optional: pin the SHA-256 of the trusttunnel_client tar.gz (else the GitHub
+# release asset digest is used).
+# trusttunnel_sha256: ""
 
 listen:
   http: "127.0.0.1:8080"

@@ -8,15 +8,19 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"time"
+
+	"kudzu/internal/fetch"
 )
 
 type Manager struct {
 	binaryPath    string
 	version       string
+	sha256        string // optional pin for the downloaded archive
+	releaseBase   string // release download base URL; overridden in tests
 	active        *process
 	draining      *process
 	statsCh       chan []TagTraffic
@@ -37,6 +41,10 @@ func NewManager(binaryPath, version string) *Manager {
 		statsCh:    make(chan []TagTraffic, 200),
 	}
 }
+
+// SetSHA256 pins the expected SHA-256 of the downloaded release archive. When
+// empty, the release's published digest is used instead.
+func (m *Manager) SetSHA256(sum string) { m.sha256 = sum }
 
 func (m *Manager) StatsSamples() <-chan []TagTraffic {
 	return m.statsCh
@@ -59,39 +67,46 @@ func (m *Manager) EnsureBinary(ctx context.Context) error {
 		return fmt.Errorf("xray binary not found at %q and xray_version not set in config", m.binaryPath)
 	}
 
-	url := fmt.Sprintf("https://github.com/XTLS/Xray-core/releases/download/%s/Xray-linux-64.zip", m.version)
+	base := m.releaseBase
+	if base == "" {
+		base = "https://github.com/XTLS/Xray-core/releases/download"
+	}
+	url := fmt.Sprintf("%s/%s/Xray-linux-64.zip", base, m.version)
 	slog.Info("downloading xray binary", "url", url)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := http.DefaultClient.Do(req)
+	dir := filepath.Dir(m.binaryPath)
+	zipPath, sum, err := fetch.Download(ctx, url, dir, fetch.MaxArchiveBytes)
 	if err != nil {
 		return fmt.Errorf("download xray: %w", err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download xray: HTTP %d", resp.StatusCode)
-	}
-
-	zipPath := m.binaryPath + ".zip"
-	f, err := os.Create(zipPath)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(f, resp.Body); err != nil {
-		f.Close()
-		return err
-	}
-	f.Close()
 	defer os.Remove(zipPath)
 
-	if err := extractXrayFromZip(zipPath, m.binaryPath); err != nil {
+	want, source, err := fetch.Expected(m.sha256, func() (string, error) {
+		data, err := fetch.Get(ctx, url+".dgst", 64<<10)
+		if err != nil {
+			return "", err
+		}
+		return fetch.ParseDGST(data)
+	})
+	if err != nil {
+		return fmt.Errorf("verify xray: %w", err)
+	}
+	if err := fetch.Verify(sum, want); err != nil {
+		return fmt.Errorf("verify xray (%s): %w", source, err)
+	}
+	slog.Info("xray archive verified", "sha256", sum, "source", source)
+
+	tmp := m.binaryPath + ".tmp"
+	if err := extractXrayFromZip(zipPath, tmp); err != nil {
+		os.Remove(tmp)
 		return fmt.Errorf("extract xray: %w", err)
 	}
-
-	if err := os.Chmod(m.binaryPath, 0o755); err != nil {
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, m.binaryPath); err != nil {
+		os.Remove(tmp)
 		return err
 	}
 	slog.Info("xray binary ready", "path", m.binaryPath)
@@ -120,7 +135,9 @@ func extractXrayFromZip(zipPath, destPath string) error {
 		}
 		_, err = io.Copy(dst, src)
 		src.Close()
-		dst.Close()
+		if cerr := dst.Close(); err == nil {
+			err = cerr
+		}
 		return err
 	}
 	return fmt.Errorf("xray binary not found in zip")
@@ -145,12 +162,22 @@ func (m *Manager) Apply(cfg *ClientConfig, apiPort int, drainTimeout time.Durati
 		drainTimeout = 0
 	}
 
-	configPath := fmt.Sprintf("/tmp/kudzu-xray-%d.json", time.Now().UnixNano())
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal xray config: %w", err)
 	}
-	if err := os.WriteFile(configPath, data, 0o644); err != nil {
+	// CreateTemp gives a random name and mode 0600: the config holds proxy credentials.
+	cf, err := os.CreateTemp("", "kudzu-xray-*.json")
+	if err != nil {
+		return fmt.Errorf("write xray config: %w", err)
+	}
+	configPath := cf.Name()
+	_, err = cf.Write(data)
+	if cerr := cf.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(configPath)
 		return fmt.Errorf("write xray config: %w", err)
 	}
 

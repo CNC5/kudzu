@@ -64,6 +64,8 @@ Xray's `StatsService` is queried using a `rawBytesCodec` that names itself `"pro
 
 See `example-config.yaml`. Required fields: `subscriptions[].url`. Everything else has defaults.
 
+Auto-downloaded `xray`/`trusttunnel_client` archives are SHA-256 verified (fail closed): against `xray_sha256`/`trusttunnel_sha256` if pinned, else the release's published digest (xray `.dgst`, GitHub release asset digest). Files holding secrets (config, cache, xray temp config) are written 0600; a non-loopback `listen` logs a warning because the inbounds are unauthenticated.
+
 ## Git commit rules
 
 Format: `type: short description` (conventional commits, imperative mood, lowercase).

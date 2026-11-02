@@ -7,15 +7,17 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"runtime"
+
+	"kudzu/internal/fetch"
 )
 
 // EnsureBinary downloads trusttunnel_client to binaryPath from the official
 // TrustTunnel/TrustTunnelClient GitHub release if it doesn't already exist.
-func EnsureBinary(ctx context.Context, binaryPath, version string) error {
+func EnsureBinary(ctx context.Context, binaryPath, version, pin string) error {
 	if _, err := os.Stat(binaryPath); err == nil {
 		return nil
 	}
@@ -36,21 +38,37 @@ func EnsureBinary(ctx context.Context, binaryPath, version string) error {
 	url := fmt.Sprintf("https://github.com/TrustTunnel/TrustTunnelClient/releases/download/%s/trusttunnel_client-%s-linux-%s.tar.gz", version, version, arch)
 	slog.Info("downloading trusttunnel_client", "url", url)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := http.DefaultClient.Do(req)
+	archive, sum, err := fetch.Download(ctx, url, filepath.Dir(binaryPath), fetch.MaxArchiveBytes)
 	if err != nil {
 		return fmt.Errorf("download trusttunnel_client: %w", err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download trusttunnel_client: HTTP %d", resp.StatusCode)
+	defer os.Remove(archive)
+
+	asset := fmt.Sprintf("trusttunnel_client-%s-linux-%s.tar.gz", version, arch)
+	want, source, err := fetch.Expected(pin, func() (string, error) {
+		api := fmt.Sprintf("https://api.github.com/repos/TrustTunnel/TrustTunnelClient/releases/tags/%s", version)
+		data, err := fetch.Get(ctx, api, 4<<20)
+		if err != nil {
+			return "", err
+		}
+		return fetch.ParseReleaseDigest(data, asset)
+	})
+	if err != nil {
+		return fmt.Errorf("verify trusttunnel_client: %w", err)
 	}
+	if err := fetch.Verify(sum, want); err != nil {
+		return fmt.Errorf("verify trusttunnel_client (%s): %w", source, err)
+	}
+	slog.Info("trusttunnel_client archive verified", "sha256", sum, "source", source)
 
 	tmp := binaryPath + ".tmp"
-	if err := extractClientFromTarGz(resp.Body, tmp); err != nil {
+	af, err := os.Open(archive)
+	if err != nil {
+		return err
+	}
+	err = extractClientFromTarGz(af, tmp)
+	af.Close()
+	if err != nil {
 		os.Remove(tmp)
 		return fmt.Errorf("extract trusttunnel_client: %w", err)
 	}

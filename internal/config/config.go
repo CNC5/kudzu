@@ -16,8 +16,10 @@ import (
 type Config struct {
 	XrayBinary           string               `yaml:"xray_binary"`
 	XrayVersion          string               `yaml:"xray_version"`
+	XraySHA256           string               `yaml:"xray_sha256,omitempty"`
 	TrustTunnelBinary    string               `yaml:"trusttunnel_binary,omitempty"`
 	TrustTunnelVersion   string               `yaml:"trusttunnel_version,omitempty"`
+	TrustTunnelSHA256    string               `yaml:"trusttunnel_sha256,omitempty"`
 	Listen               ListenConfig         `yaml:"listen"`
 	TUN                  TUNConfig            `yaml:"tun"`
 	Subscriptions        []SubscriptionConfig `yaml:"subscriptions"`
@@ -157,6 +159,11 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("invalid listen address %q: %w", addr, err)
 		}
 	}
+	for name, addr := range map[string]string{"http": c.Listen.HTTP, "socks5": c.Listen.SOCKS5} {
+		if !isLoopbackAddr(addr) {
+			slog.Warn("listener is not loopback-only; the proxy inbound is unauthenticated, so anyone who can reach it can relay traffic", "inbound", name, "addr", addr)
+		}
+	}
 	if c.TUN.Enabled {
 		if _, _, err := net.ParseCIDR(c.TUN.Address); err != nil {
 			return fmt.Errorf("tun address %q must be a valid CIDR: %w", c.TUN.Address, err)
@@ -268,4 +275,18 @@ func LoadRaw(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 	return &cfg, nil
+}
+
+// isLoopbackAddr reports whether a host:port binds only to the loopback
+// interface. Empty hosts and wildcards bind everywhere and so are not loopback.
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

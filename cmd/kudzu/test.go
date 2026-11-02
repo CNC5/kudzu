@@ -79,7 +79,9 @@ func runTest(rawLink, configPath, testURL string, timeout time.Duration, verbose
 	defer stop()
 
 	if err := ensureBinary(cfg.XrayBinary, "xray", func() error {
-		return xray.NewManager(cfg.XrayBinary, cfg.XrayVersion).EnsureBinary(ctx)
+		xm := xray.NewManager(cfg.XrayBinary, cfg.XrayVersion)
+		xm.SetSHA256(cfg.XraySHA256)
+		return xm.EnsureBinary(ctx)
 	}); err != nil {
 		return fail("%v", err)
 	}
@@ -91,7 +93,7 @@ func runTest(rawLink, configPath, testURL string, timeout time.Duration, verbose
 	var localPort xray.LocalPortFunc
 	if l.Protocol == "tt" {
 		if err := ensureBinary(cfg.TrustTunnelBinary, "trusttunnel_client", func() error {
-			return trusttunnel.EnsureBinary(ctx, cfg.TrustTunnelBinary, cfg.TrustTunnelVersion)
+			return trusttunnel.EnsureBinary(ctx, cfg.TrustTunnelBinary, cfg.TrustTunnelVersion, cfg.TrustTunnelSHA256)
 		}); err != nil {
 			return fail("%v", err)
 		}

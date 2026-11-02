@@ -55,6 +55,8 @@ func New(cfg *config.Config, configPath, controlSocket string) *Daemon {
 		tt:             trusttunnel.NewManager(cfg.TrustTunnelBinary, cfg.TrustTunnelVersion, cfg.LogLevel),
 		reloadInterval: make(chan time.Duration, 1),
 	}
+	d.xraymgr.SetSHA256(cfg.XraySHA256)
+	d.tt.SetSHA256(cfg.TrustTunnelSHA256)
 	d.cfg.Store(cfg)
 	return d
 }

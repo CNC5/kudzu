@@ -23,7 +23,7 @@ trusttunnel_binary: /usr/local/bin/trusttunnel_client
 
 listen:
   http: "127.0.0.1:8080"
-  socks5: "0.0.0.0:1080"
+  socks5: "127.0.0.1:1080"
 
 subscriptions:
   - name: my-provider
@@ -195,7 +195,7 @@ func installConfig(srcPath, destPath string) error {
 		return fmt.Errorf("creating %s: %w", filepath.Dir(destPath), err)
 	}
 	tmp := destPath + ".kudzu.tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, destPath); err != nil {
@@ -211,7 +211,7 @@ func writeSkeletonConfig(destPath string) error {
 		return fmt.Errorf("creating %s: %w", filepath.Dir(destPath), err)
 	}
 	tmp := destPath + ".kudzu.tmp"
-	if err := os.WriteFile(tmp, []byte(skeletonConfig), 0o644); err != nil {
+	if err := os.WriteFile(tmp, []byte(skeletonConfig), 0o600); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, destPath); err != nil {

@@ -161,8 +161,10 @@ func defaultSubscription(url string) config.SubscriptionConfig {
 type useConfigFile struct {
 	XrayBinary           string                      `yaml:"xray_binary,omitempty"`
 	XrayVersion          string                      `yaml:"xray_version,omitempty"`
+	XraySHA256           string                      `yaml:"xray_sha256,omitempty"`
 	TrustTunnelBinary    string                      `yaml:"trusttunnel_binary,omitempty"`
 	TrustTunnelVersion   string                      `yaml:"trusttunnel_version,omitempty"`
+	TrustTunnelSHA256    string                      `yaml:"trusttunnel_sha256,omitempty"`
 	Listen               config.ListenConfig         `yaml:"listen"`
 	Subscriptions        []config.SubscriptionConfig `yaml:"subscriptions,omitempty"`
 	Links                []string                    `yaml:"links,omitempty"`
@@ -288,7 +290,7 @@ func writeConfigAtomic(outPath, content string) error {
 		return fmt.Errorf("create dir: %w", err)
 	}
 	tmp := outPath + ".kudzu.tmp"
-	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
 		return fmt.Errorf("write config: %w", err)
 	}
 	if err := os.Rename(tmp, outPath); err != nil {
