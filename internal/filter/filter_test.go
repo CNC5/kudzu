@@ -91,10 +91,10 @@ func TestValidate(t *testing.T) {
 	}
 
 	bad := []*Filter{
-		{},                                                  // empty
-		{Field: "bogus", Value: "x"},                        // unknown field
-		{Field: "name", Op: "wat", Value: "x"},              // unknown op
-		{Field: "name", Op: "regex", Value: "("},            // bad regex
+		{},                                       // empty
+		{Field: "bogus", Value: "x"},             // unknown field
+		{Field: "name", Op: "wat", Value: "x"},   // unknown op
+		{Field: "name", Op: "regex", Value: "("}, // bad regex
 		{Field: "name", Value: "x", And: []*Filter{{Field: "host", Value: "y"}}}, // leaf+branch
 		{And: []*Filter{{Field: "name"}}, Or: []*Filter{{Field: "host"}}},        // and+or
 	}
