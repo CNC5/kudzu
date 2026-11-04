@@ -25,10 +25,18 @@ type daemonStatus struct {
 	ListenHTTP     string `json:"listen_http"`
 	ListenSOCKS5   string `json:"listen_socks5"`
 	ListenTUN      string `json:"listen_tun"`
-	XrayRunning    bool   `json:"xray_running"`
-	StartTime      string `json:"start_time"`
-	LastRefresh    string `json:"last_refresh"`
-	Uptime         string `json:"uptime"`
+	Bridge         string `json:"bridge"`
+	BridgeAttached bool   `json:"bridge_attached"`
+	DHCPLeases     []struct {
+		MAC      string `json:"mac"`
+		IP       string `json:"ip"`
+		Expires  string `json:"expires"`
+		Hostname string `json:"hostname"`
+	} `json:"dhcp_leases"`
+	XrayRunning bool   `json:"xray_running"`
+	StartTime   string `json:"start_time"`
+	LastRefresh string `json:"last_refresh"`
+	Uptime      string `json:"uptime"`
 
 	ProbeEnabled    bool   `json:"probe_enabled"`
 	LastProbeTime   string `json:"last_probe_time"`
@@ -105,6 +113,7 @@ func printStatus(s daemonStatus) {
 	fmt.Printf("http:          %s\n", orOff(s.ListenHTTP))
 	fmt.Printf("socks:         %s\n", orOff(s.ListenSOCKS5))
 	fmt.Printf("tun:           %s\n", orOff(s.ListenTUN))
+	fmt.Printf("bridge:        %s\n", bridgeLine(s))
 	fmt.Printf("uptime:        %s\n", s.Uptime)
 	fmt.Printf("probe:         %s\n", probeLine(s))
 	if lr := s.LastRefresh; lr != "" && lr != "0001-01-01T00:00:00Z" {
@@ -112,6 +121,18 @@ func printStatus(s daemonStatus) {
 	} else {
 		fmt.Printf("last refresh:  never\n")
 	}
+}
+
+// bridgeLine renders the bridge listener and its lease count.
+func bridgeLine(s daemonStatus) string {
+	if s.Bridge == "" {
+		return "off"
+	}
+	state := "sealed, tunnel down (no connectivity)"
+	if s.BridgeAttached {
+		state = "sealed into " + orOff(s.ListenTUN)
+	}
+	return fmt.Sprintf("%s %s (%d dhcp leases)", s.Bridge, state, len(s.DHCPLeases))
 }
 
 // probeLine renders the active liveness probe state for the human-readable status.

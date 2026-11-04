@@ -1,12 +1,14 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -37,9 +39,10 @@ type Config struct {
 // sets `enabled: false`) and off when absent. If the whole section is omitted,
 // http and socks are on with their defaults.
 type ListenersConfig struct {
-	HTTP  *ListenerConfig `yaml:"http,omitempty"`
-	SOCKS *ListenerConfig `yaml:"socks,omitempty"`
-	TUN   *TUNConfig      `yaml:"tun,omitempty"`
+	HTTP   *ListenerConfig `yaml:"http,omitempty"`
+	SOCKS  *ListenerConfig `yaml:"socks,omitempty"`
+	TUN    *TUNConfig      `yaml:"tun,omitempty"`
+	Bridge *BridgeConfig   `yaml:"bridge,omitempty"`
 }
 
 // ListenerConfig is a host:port proxy listener (http or socks).
@@ -65,7 +68,87 @@ type TUNConfig struct {
 	Name    string `yaml:"name"`
 	Address string `yaml:"address"`
 	MTU     int    `yaml:"mtu"`
-	Bridge  string `yaml:"bridge"`
+	// Bridge is no longer supported: a TUN device is L3 and the kernel refuses to
+	// enslave it to a bridge. Kept only so Validate can point at listeners.bridge.
+	Bridge string `yaml:"bridge,omitempty"`
+}
+
+// DefaultRouteTable is the policy-routing table (and ip rule priority) used to
+// route a sealed bridge into the tun device when route_table is unset.
+const DefaultRouteTable = 7100
+
+// BridgeConfig makes kudzu an L3 endpoint on a host bridge: it owns the bridge
+// address (the gateway for guests) and optionally serves DHCP on it. The bridge
+// is always sealed into the tun device (see internal/seal), so it requires
+// listeners.tun. It is not a proxy inbound, so it does not count towards the
+// "at least one listener" rule.
+type BridgeConfig struct {
+	Enabled *bool  `yaml:"enabled,omitempty"`
+	Name    string `yaml:"name"`
+	Address string `yaml:"address"`
+	Create  bool   `yaml:"create,omitempty"`
+	// RouteTable is the routing table holding the bridge's default route via the
+	// tun device. The ip rules use RouteTable and RouteTable+1 as priorities.
+	RouteTable int         `yaml:"route_table,omitempty"`
+	DHCP       *DHCPConfig `yaml:"dhcp,omitempty"`
+}
+
+// DHCPConfig configures the DHCP server bound to the bridge.
+type DHCPConfig struct {
+	Range        string            `yaml:"range"`
+	DNS          []string          `yaml:"dns,omitempty"`
+	Lease        time.Duration     `yaml:"lease"`
+	MTU          int               `yaml:"mtu,omitempty"`
+	Reservations map[string]string `yaml:"reservations,omitempty"`
+}
+
+// IsEnabled reports whether the bridge listener is configured and not switched off.
+func (b *BridgeConfig) IsEnabled() bool { return b != nil && (b.Enabled == nil || *b.Enabled) }
+
+// ParseAddress returns the bridge's own IP and its subnet.
+func (b *BridgeConfig) ParseAddress() (net.IP, *net.IPNet, error) {
+	ip, subnet, err := net.ParseCIDR(b.Address)
+	if err != nil {
+		return nil, nil, fmt.Errorf("bridge address %q must be a valid CIDR: %w", b.Address, err)
+	}
+	if ip.To4() == nil {
+		return nil, nil, fmt.Errorf("bridge address %q must be IPv4", b.Address)
+	}
+	return ip.To4(), subnet, nil
+}
+
+// ParseRange returns the first and last address of the DHCP range ("a.b.c.d-w.x.y.z").
+func (d *DHCPConfig) ParseRange() (first, last net.IP, err error) {
+	lo, hi, ok := strings.Cut(d.Range, "-")
+	if !ok {
+		return nil, nil, fmt.Errorf("dhcp range %q must look like 10.0.0.100-10.0.0.200", d.Range)
+	}
+	first, last = net.ParseIP(strings.TrimSpace(lo)).To4(), net.ParseIP(strings.TrimSpace(hi)).To4()
+	if first == nil || last == nil {
+		return nil, nil, fmt.Errorf("dhcp range %q must be two IPv4 addresses", d.Range)
+	}
+	return first, last, nil
+}
+
+// ParseReservations returns the static MAC -> IP reservations, keyed by the
+// normalized (lowercase, colon-separated) MAC.
+func (d *DHCPConfig) ParseReservations() (map[string]net.IP, error) {
+	out := make(map[string]net.IP, len(d.Reservations))
+	for m, s := range d.Reservations {
+		mac, err := net.ParseMAC(m)
+		if err != nil {
+			return nil, fmt.Errorf("reservation MAC %q: %w", m, err)
+		}
+		ip := net.ParseIP(s).To4()
+		if ip == nil {
+			return nil, fmt.Errorf("reservation %s: %q is not an IPv4 address", m, s)
+		}
+		if _, dup := out[mac.String()]; dup {
+			return nil, fmt.Errorf("reservation MAC %s listed twice", mac)
+		}
+		out[mac.String()] = ip
+	}
+	return out, nil
 }
 
 // ProbeConfig configures the active liveness probe. The probe drives synthetic
@@ -131,7 +214,7 @@ func (c *Config) Defaults() {
 		c.DataDir = "."
 	}
 	l := &c.Listeners
-	if l.HTTP == nil && l.SOCKS == nil && l.TUN == nil {
+	if l.HTTP == nil && l.SOCKS == nil && l.TUN == nil && l.Bridge == nil {
 		l.HTTP, l.SOCKS = &ListenerConfig{}, &ListenerConfig{}
 	}
 	if l.HTTP != nil && l.HTTP.Listen == "" {
@@ -149,6 +232,17 @@ func (c *Config) Defaults() {
 		}
 		if t.MTU == 0 {
 			t.MTU = 1500
+		}
+	}
+	if l.Bridge.IsEnabled() && l.Bridge.RouteTable == 0 {
+		l.Bridge.RouteTable = DefaultRouteTable
+	}
+	if d := l.Bridge.dhcp(); d != nil {
+		if d.Lease == 0 {
+			d.Lease = 12 * time.Hour
+		}
+		if len(d.DNS) == 0 {
+			d.DNS = []string{"1.1.1.1"}
 		}
 	}
 	c.Probe.defaults()
@@ -187,7 +281,7 @@ func (c *Config) Validate() error {
 	}
 	l := c.Listeners
 	if !l.HTTP.IsEnabled() && !l.SOCKS.IsEnabled() && !l.TUN.IsEnabled() {
-		return fmt.Errorf("at least one listener (http, socks, tun) must be enabled")
+		return fmt.Errorf("at least one proxy listener (http, socks, tun) must be enabled; the bridge is not a proxy inbound")
 	}
 	for name, ln := range map[string]*ListenerConfig{"http": l.HTTP, "socks": l.SOCKS} {
 		addr := ln.Addr()
@@ -206,6 +300,17 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("tun address %q must be a valid CIDR: %w", l.TUN.Address, err)
 		}
 	}
+	if l.TUN != nil && l.TUN.Bridge != "" {
+		return fmt.Errorf("listeners.tun.bridge is no longer supported (a TUN device cannot be a bridge port); use listeners.bridge")
+	}
+	if l.Bridge.IsEnabled() {
+		if !l.TUN.IsEnabled() {
+			return fmt.Errorf("bridge: listeners.bridge is always sealed into the tun device, so listeners.tun must be enabled")
+		}
+		if err := l.Bridge.validate(); err != nil {
+			return fmt.Errorf("bridge: %w", err)
+		}
+	}
 	for _, sub := range c.Subscriptions {
 		if err := sub.Filter.Validate(); err != nil {
 			return fmt.Errorf("subscription %q filter: %w", sub.Name, err)
@@ -213,6 +318,75 @@ func (c *Config) Validate() error {
 	}
 	if err := c.Probe.validate(); err != nil {
 		return fmt.Errorf("probe: %w", err)
+	}
+	return nil
+}
+
+// dhcp returns the DHCP block of a possibly nil or disabled bridge.
+func (b *BridgeConfig) dhcp() *DHCPConfig {
+	if !b.IsEnabled() {
+		return nil
+	}
+	return b.DHCP
+}
+
+func (b *BridgeConfig) validate() error {
+	if b.Name == "" || len(b.Name) > 15 || strings.ContainsAny(b.Name, "/ \t") {
+		return fmt.Errorf("name %q must be 1-15 characters without spaces or slashes", b.Name)
+	}
+	gw, subnet, err := b.ParseAddress()
+	if err != nil {
+		return err
+	}
+	// The ip rules sit at priorities RouteTable and RouteTable+1, which must stay
+	// below the main table's rule (32766); 253-255 are reserved kernel tables.
+	if t := b.RouteTable; t < 1 || t > 32764 || (t >= 253 && t <= 255) {
+		return fmt.Errorf("route_table %d must be between 1 and 32764 and not 253-255", t)
+	}
+	d := b.DHCP
+	if d == nil {
+		return nil
+	}
+	first, last, err := d.ParseRange()
+	if err != nil {
+		return err
+	}
+	if bytes.Compare(first, last) > 0 {
+		return fmt.Errorf("dhcp range %q starts after it ends", d.Range)
+	}
+	if !subnet.Contains(first) || !subnet.Contains(last) {
+		return fmt.Errorf("dhcp range %q is outside the bridge subnet %s", d.Range, subnet)
+	}
+	if bytes.Compare(gw, first) >= 0 && bytes.Compare(gw, last) <= 0 {
+		return fmt.Errorf("dhcp range %q contains the bridge address %s", d.Range, gw)
+	}
+	if d.Lease < time.Minute {
+		return fmt.Errorf("dhcp lease must be at least 1m")
+	}
+	if d.MTU != 0 && (d.MTU < 576 || d.MTU > 65535) {
+		return fmt.Errorf("dhcp mtu %d must be between 576 and 65535", d.MTU)
+	}
+	for _, s := range d.DNS {
+		if net.ParseIP(s) == nil {
+			return fmt.Errorf("dhcp dns %q is not an IP address", s)
+		}
+	}
+	res, err := d.ParseReservations()
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]string, len(res))
+	for m, ip := range res {
+		if !subnet.Contains(ip) {
+			return fmt.Errorf("reservation %s: %s is outside the bridge subnet %s", m, ip, subnet)
+		}
+		if ip.Equal(gw) {
+			return fmt.Errorf("reservation %s: %s is the bridge address", m, ip)
+		}
+		if other, dup := seen[ip.String()]; dup {
+			return fmt.Errorf("reservations %s and %s both use %s", other, m, ip)
+		}
+		seen[ip.String()] = m
 	}
 	return nil
 }

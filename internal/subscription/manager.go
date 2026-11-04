@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"kudzu/internal/config"
+	"kudzu/internal/fsutil"
 	"kudzu/internal/link"
 	"log/slog"
 	"net/http"
@@ -222,11 +223,7 @@ func (m *Manager) saveCache(links []*link.ProxyLink) error {
 	if err != nil {
 		return err
 	}
-	tmp := m.cacheFile + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, m.cacheFile)
+	return fsutil.WriteFileAtomic(m.cacheFile, data, 0o600)
 }
 
 func splitLines(s string) []string {

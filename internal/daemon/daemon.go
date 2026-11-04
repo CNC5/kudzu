@@ -1,19 +1,19 @@
 package daemon
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
 	"kudzu/internal/config"
+	"kudzu/internal/dhcp"
 	"kudzu/internal/link"
 	"kudzu/internal/netutil"
+	"kudzu/internal/seal"
 	"kudzu/internal/subscription"
 	"kudzu/internal/trusttunnel"
 	"kudzu/internal/xray"
 	"log/slog"
 	"os"
-	"os/exec"
 	"reflect"
 	"slices"
 	"strconv"
@@ -44,6 +44,14 @@ type Daemon struct {
 
 	status atomic.Pointer[Status]     // published by main loop, read by control server
 	probe  atomic.Pointer[probeState] // published by the probe goroutine, read by control server
+
+	bridge     *bridgeService              // seal watcher + DHCP; only touched by the main loop
+	dhcpSrv    atomic.Pointer[dhcp.Server] // mirror of bridge's server for the control server
+	bridgeSeal atomic.Pointer[seal.Seal]   // mirror of bridge's seal for status and applyProxies
+
+	// Seams so tests can drive reconcileBridge without root, `ip` or `nft`.
+	newSeal      func(seal.Spec, string) *seal.Seal
+	ensureBridge func(context.Context, *config.BridgeConfig) (bool, error)
 }
 
 func New(cfg *config.Config, configPath, controlSocket string) *Daemon {
@@ -54,6 +62,8 @@ func New(cfg *config.Config, configPath, controlSocket string) *Daemon {
 		xraymgr:        xray.NewManager(cfg.XrayBinary, cfg.XrayVersion),
 		tt:             trusttunnel.NewManager(cfg.TrustTunnelBinary, cfg.TrustTunnelVersion, cfg.LogLevel),
 		reloadInterval: make(chan time.Duration, 1),
+		newSeal:        seal.New,
+		ensureBridge:   dhcp.EnsureBridge,
 	}
 	d.xraymgr.SetSHA256(cfg.XraySHA256)
 	d.tt.SetSHA256(cfg.TrustTunnelSHA256)
@@ -117,6 +127,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	d.triggerFailover = triggerFailover
 
+	d.reconcileBridge(ctx)
+
 	if err := d.applyProxies(ctx); err != nil {
 		return fmt.Errorf("initial xray apply: %w", err)
 	}
@@ -132,6 +144,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			slog.Info("shutting down kudzu")
+			d.stopBridge()
 			d.xraymgr.Stop()
 			d.tt.Stop()
 			return nil
@@ -215,6 +228,8 @@ func (d *Daemon) applyProxies(ctx context.Context) error {
 		if err := d.configureTUN(ctx, *c.Listeners.TUN); err != nil {
 			slog.Error("failed to configure tun interface", "err", err)
 		}
+		// The device was just recreated, taking the bridge's route with it.
+		d.attachSeal(ctx)
 	}
 
 	d.publishStatus()
@@ -412,6 +427,8 @@ func (d *Daemon) applyReload(ctx context.Context, newCfg *config.Config, trigger
 		triggerRefresh()
 	}
 
+	d.reconcileBridge(ctx)
+
 	// Rebuild the xray config so listen-address and log-level changes take effect
 	// via a blue-green restart.
 	if err := d.applyProxies(ctx); err != nil {
@@ -428,26 +445,21 @@ func hashFile(path string) ([32]byte, error) {
 	return sha256.Sum256(data), nil
 }
 
-// configureTUN assigns the address, brings the xray-created device up and, if
-// configured, enslaves it to a bridge. xray only creates the device, so each
-// step retries until it appears. All steps are idempotent.
+// configureTUN assigns the address and brings the xray-created device up. xray
+// only creates the device, so each step retries until it appears. All steps are
+// idempotent. (A TUN device is L3 and cannot be a bridge port; guests on a bridge
+// reach it by routing, see listeners.bridge.)
 func (d *Daemon) configureTUN(ctx context.Context, t config.TUNConfig) error {
 	steps := [][]string{
 		{"addr", "replace", t.Address, "dev", t.Name},
 		{"link", "set", t.Name, "mtu", strconv.Itoa(t.MTU), "up"},
 	}
-	if t.Bridge != "" {
-		steps = append(steps, []string{"link", "set", t.Name, "master", t.Bridge})
-	}
 	for _, args := range steps {
 		var err error
 		for i := 0; i < 25; i++ {
-			var out []byte
-			out, err = exec.CommandContext(ctx, "ip", args...).CombinedOutput()
-			if err == nil {
+			if err = netutil.IP(ctx, args...); err == nil {
 				break
 			}
-			err = fmt.Errorf("ip %v: %w: %s", args, err, bytes.TrimSpace(out))
 			select {
 			case <-ctx.Done():
 				return ctx.Err()

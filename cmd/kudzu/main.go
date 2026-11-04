@@ -17,6 +17,8 @@ func main() {
 		useCmd(os.Args[2:])
 	case "status":
 		statusCmd(os.Args[2:])
+	case "unseal":
+		unsealCmd(os.Args[2:])
 	case "test":
 		testCmd(os.Args[2:])
 	case "bootstrap":
@@ -36,6 +38,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "commands:")
 	fmt.Fprintln(os.Stderr, "  run                start the proxy manager daemon")
 	fmt.Fprintln(os.Stderr, "  status             query a running daemon over its control socket")
+	fmt.Fprintln(os.Stderr, "  unseal             remove the bridge seal(s) left behind by a stopped daemon")
 	fmt.Fprintln(os.Stderr, "  use <url>          configure from subscription URL or proxy link")
 	fmt.Fprintln(os.Stderr, "  test <link>        test a proxy link through a throwaway core")
 	fmt.Fprintln(os.Stderr, "  bootstrap docker   configure Docker to use kudzu")

@@ -16,18 +16,21 @@ import (
 // control socket to `kudzu status`. It is built on the main loop and published
 // into an atomic pointer, so the control server never touches loop-owned state.
 type Status struct {
-	ActiveProxyIdx int       `json:"active_proxy_idx"`
-	ProxyCount     int       `json:"proxy_count"`
-	ActiveTag      string    `json:"active_tag"`
-	Subscriptions  int       `json:"subscriptions"`
-	Links          int       `json:"links"`
-	ListenHTTP     string    `json:"listen_http"`
-	ListenSOCKS5   string    `json:"listen_socks5"`
-	ListenTUN      string    `json:"listen_tun"`
-	XrayRunning    bool      `json:"xray_running"`
-	StartTime      time.Time `json:"start_time"`
-	LastRefresh    time.Time `json:"last_refresh"`
-	Uptime         string    `json:"uptime"`
+	ActiveProxyIdx int         `json:"active_proxy_idx"`
+	ProxyCount     int         `json:"proxy_count"`
+	ActiveTag      string      `json:"active_tag"`
+	Subscriptions  int         `json:"subscriptions"`
+	Links          int         `json:"links"`
+	ListenHTTP     string      `json:"listen_http"`
+	ListenSOCKS5   string      `json:"listen_socks5"`
+	ListenTUN      string      `json:"listen_tun"`
+	Bridge         string      `json:"bridge"`
+	BridgeAttached bool        `json:"bridge_attached"`
+	DHCPLeases     []DHCPLease `json:"dhcp_leases,omitempty"`
+	XrayRunning    bool        `json:"xray_running"`
+	StartTime      time.Time   `json:"start_time"`
+	LastRefresh    time.Time   `json:"last_refresh"`
+	Uptime         string      `json:"uptime"`
 
 	ProbeEnabled    bool      `json:"probe_enabled"`
 	LastProbeTime   time.Time `json:"last_probe_time"`
@@ -41,9 +44,12 @@ type Status struct {
 func (d *Daemon) publishStatus() {
 	c := d.config()
 	idx := int(d.activeProxyIdx.Load())
-	var tunName string
+	var tunName, bridgeName string
 	if t := c.Listeners.TUN; t.IsEnabled() {
 		tunName = t.Name
+	}
+	if b := c.Listeners.Bridge; b.IsEnabled() {
+		bridgeName = b.Name
 	}
 	s := &Status{
 		ActiveProxyIdx: idx,
@@ -54,6 +60,7 @@ func (d *Daemon) publishStatus() {
 		ListenHTTP:     c.Listeners.HTTP.Addr(),
 		ListenSOCKS5:   c.Listeners.SOCKS.Addr(),
 		ListenTUN:      tunName,
+		Bridge:         bridgeName,
 		XrayRunning:    d.xraymgr.Running(),
 		StartTime:      d.startTime,
 		LastRefresh:    d.lastRefresh,
@@ -109,6 +116,11 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, r *http.Request) {
 	// Copy so the live Uptime computation doesn't mutate the shared snapshot.
 	out := *s
 	out.Uptime = time.Since(s.StartTime).Round(time.Second).String()
+	// Leases change far more often than the snapshot is republished.
+	out.DHCPLeases = d.dhcpLeases()
+	if sl := d.bridgeSeal.Load(); sl != nil {
+		out.BridgeAttached = sl.Attached()
+	}
 	// Overlay the freshest probe result; it updates far more often than the main
 	// loop republishes the snapshot.
 	if p := d.probe.Load(); p != nil {

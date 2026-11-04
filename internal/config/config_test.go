@@ -1,7 +1,9 @@
 package config
 
 import (
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestListenersOptional(t *testing.T) {
@@ -18,6 +20,104 @@ func TestListenersOptional(t *testing.T) {
 	c.Defaults()
 	if err := c.Validate(); err == nil {
 		t.Errorf("no enabled listener should fail validation")
+	}
+}
+
+func bridgeCfg(mut func(*BridgeConfig)) *Config {
+	b := &BridgeConfig{
+		Name:    "br-kz",
+		Address: "10.77.0.1/24",
+		DHCP:    &DHCPConfig{Range: "10.77.0.100-10.77.0.200"},
+	}
+	if mut != nil {
+		mut(b)
+	}
+	c := &Config{Links: []string{"x"}, Listeners: ListenersConfig{TUN: &TUNConfig{}, Bridge: b}}
+	c.Defaults()
+	return c
+}
+
+func TestBridgeValidation(t *testing.T) {
+	if err := bridgeCfg(nil).Validate(); err != nil {
+		t.Fatalf("valid bridge rejected: %v", err)
+	}
+	c := bridgeCfg(nil)
+	if d := c.Listeners.Bridge.DHCP; d.Lease != 12*time.Hour || len(d.DNS) != 1 {
+		t.Errorf("dhcp defaults not applied: %+v", d)
+	}
+
+	bad := map[string]func(*BridgeConfig){
+		"no name":          func(b *BridgeConfig) { b.Name = "" },
+		"bad address":      func(b *BridgeConfig) { b.Address = "10.77.0.1" },
+		"ipv6 address":     func(b *BridgeConfig) { b.Address = "fd00::1/64" },
+		"no range":         func(b *BridgeConfig) { b.DHCP.Range = "" },
+		"reversed range":   func(b *BridgeConfig) { b.DHCP.Range = "10.77.0.200-10.77.0.100" },
+		"range off subnet": func(b *BridgeConfig) { b.DHCP.Range = "10.78.0.100-10.78.0.200" },
+		"range has gw":     func(b *BridgeConfig) { b.DHCP.Range = "10.77.0.1-10.77.0.200" },
+		"short lease":      func(b *BridgeConfig) { b.DHCP.Lease = time.Second },
+		"bad dns":          func(b *BridgeConfig) { b.DHCP.DNS = []string{"nope"} },
+		"bad mac":          func(b *BridgeConfig) { b.DHCP.Reservations = map[string]string{"zz": "10.77.0.50"} },
+		"reservation gw":   func(b *BridgeConfig) { b.DHCP.Reservations = map[string]string{"aa:bb:cc:dd:ee:ff": "10.77.0.1"} },
+		"reservation off":  func(b *BridgeConfig) { b.DHCP.Reservations = map[string]string{"aa:bb:cc:dd:ee:ff": "10.9.0.5"} },
+		"reservation dup ip": func(b *BridgeConfig) {
+			b.DHCP.Reservations = map[string]string{"aa:bb:cc:dd:ee:01": "10.77.0.50", "aa:bb:cc:dd:ee:02": "10.77.0.50"}
+		},
+	}
+	for name, mut := range bad {
+		if err := bridgeCfg(mut).Validate(); err == nil {
+			t.Errorf("%s: expected validation error", name)
+		}
+	}
+}
+
+func TestBridgeRouteTableAndTun(t *testing.T) {
+	c := bridgeCfg(nil)
+	if got := c.Listeners.Bridge.RouteTable; got != DefaultRouteTable {
+		t.Errorf("route_table default = %d, want %d", got, DefaultRouteTable)
+	}
+	for _, tbl := range []int{-1, 253, 254, 255, 32765, 40000} {
+		c := bridgeCfg(func(b *BridgeConfig) { b.RouteTable = tbl })
+		if err := c.Validate(); err == nil {
+			t.Errorf("route_table %d should be rejected", tbl)
+		}
+	}
+	if err := bridgeCfg(func(b *BridgeConfig) { b.RouteTable = 9000 }).Validate(); err != nil {
+		t.Errorf("route_table 9000 should be fine: %v", err)
+	}
+
+	// The bridge is always sealed into the tun device, so tun is mandatory.
+	noTun := bridgeCfg(nil)
+	noTun.Listeners.TUN = nil
+	noTun.Listeners.HTTP = &ListenerConfig{Listen: "127.0.0.1:8080"}
+	if err := noTun.Validate(); err == nil || !strings.Contains(err.Error(), "tun") {
+		t.Errorf("bridge without tun must be rejected with a tun hint, got %v", err)
+	}
+	off := false
+	offTun := bridgeCfg(nil)
+	offTun.Listeners.TUN.Enabled = &off
+	offTun.Listeners.HTTP = &ListenerConfig{Listen: "127.0.0.1:8080"}
+	if err := offTun.Validate(); err == nil {
+		t.Errorf("bridge with tun disabled must be rejected")
+	}
+}
+
+func TestBridgeOnlyRejected(t *testing.T) {
+	c := &Config{Links: []string{"x"}, Listeners: ListenersConfig{Bridge: &BridgeConfig{Name: "br0", Address: "10.0.0.1/24"}}}
+	c.Defaults()
+	if c.Listeners.HTTP != nil || c.Listeners.SOCKS != nil {
+		t.Errorf("bridge-only config must not gain http/socks")
+	}
+	if err := c.Validate(); err == nil {
+		t.Errorf("bridge is not a proxy inbound; bridge-only must fail")
+	}
+}
+
+func TestTUNBridgeRejected(t *testing.T) {
+	c := &Config{Links: []string{"x"}, Listeners: ListenersConfig{TUN: &TUNConfig{Bridge: "br0"}}}
+	c.Defaults()
+	err := c.Validate()
+	if err == nil || !strings.Contains(err.Error(), "listeners.bridge") {
+		t.Errorf("tun.bridge should be rejected with a pointer to listeners.bridge, got %v", err)
 	}
 }
 

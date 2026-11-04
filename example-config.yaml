@@ -16,7 +16,8 @@ trusttunnel_version: v1.1.7
 # User-facing inbounds. Every listener is optional and works the same way: it is
 # on when its block is present (set `enabled: false` to switch it off without
 # deleting it) and off when absent. If this whole section is omitted, http and
-# socks are on with the defaults below. At least one listener must be enabled.
+# socks are on with the defaults below. At least one proxy listener (http, socks
+# or tun) must be enabled; `bridge` is not a proxy inbound and does not count.
 # The http/socks inbounds are unauthenticated: keep them on loopback.
 listeners:
   http:
@@ -25,7 +26,7 @@ listeners:
     listen: "127.0.0.1:1080"
   # Optional TUN inbound (Linux, needs CAP_NET_ADMIN and the `ip` tool). Requires
   # xray >= v26.1.13; earlier releases have no tun inbound. xray creates the
-  # device; kudzu assigns the address, brings it up and can enslave it to a bridge.
+  # device; kudzu assigns the address and brings it up.
   # Routing the host's traffic into it (ip rule/route) is up to you; keep the proxy
   # servers themselves out of that route or their traffic will loop.
   # Failover restarts xray without a blue-green drain here (a tun name can't be
@@ -34,7 +35,35 @@ listeners:
   #   name: tun0               # default tun0
   #   address: 10.0.0.1/24     # CIDR, default 10.0.0.1/24
   #   mtu: 1500                # default 1500
-  #   bridge: ""               # optional bridge to join (ip link set <name> master <bridge>)
+  #
+  # Optional bridge for VMs/containers that should reach the network only through
+  # kudzu. A TUN device is L3 and cannot be a bridge port, so kudzu instead owns the
+  # bridge address (the guests' gateway) and serves DHCP on it. The bridge is always
+  # sealed into the tun device, so it requires `tun` above: kudzu installs an nft
+  # table (guests may only be forwarded to the tun, no spoofing, no IPv6, the host
+  # answers only DHCP) plus ip rules routing the bridge into <route_table>, with a
+  # prohibit rule behind them so guests have NO connectivity (instead of leaking
+  # out the host's uplink) whenever the tunnel is down. The seal is installed before
+  # the bridge gets its address and is deliberately LEFT IN PLACE when kudzu exits;
+  # remove it with `kudzu unseal`. Which destinations guests may reach is decided by
+  # xray's routing: private ranges are sent `direct`, so guests can reach the host's
+  # LAN. Needs CAP_NET_ADMIN, CAP_NET_BIND_SERVICE and the `ip` and `nft` tools. If
+  # Docker is present, DOCKER-USER accepts are added so its FORWARD drop does not
+  # block the bridge. Docker keeps its own IPAM, so keep the dhcp range clear of the
+  # network's --ip-range. Leases persist to <data_dir>/dhcp-leases.json.
+  # bridge:
+  #   name: br-kz                # required
+  #   address: 10.77.0.1/24      # required; kudzu's own address and the guests' gateway
+  #   create: false              # create the bridge if it does not exist
+  #   route_table: 7100          # routing table for the bridge's route via the tun;
+  #                              # ip rule priorities are route_table and route_table+1
+  #   dhcp:                      # omit to only set up the bridge address
+  #     range: 10.77.0.100-10.77.0.250
+  #     dns: [1.1.1.1]           # default 1.1.1.1; should be reachable through the tunnel
+  #     lease: 12h
+  #     mtu: 0                   # 0 = advertise listeners.tun.mtu when tun is on
+  #     reservations:
+  #       "aa:bb:cc:dd:ee:ff": 10.77.0.50
 
 subscriptions:
   - name: provider-a
