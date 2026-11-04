@@ -1,0 +1,133 @@
+package config
+
+import (
+	"fmt"
+	"strings"
+)
+
+// Doc documents one config key. Path is dotted from the config root; list
+// elements add no path segment (subscriptions.url, not subscriptions[].url).
+type Doc struct {
+	Path    string
+	Type    string
+	Default string
+	Desc    string
+}
+
+// Docs is the reference behind `kudzu explain`. Order is the display order.
+// TestDocsCoverConfig keeps it in sync with the Config struct's yaml tags.
+var Docs = []Doc{
+	{"xray_binary", "string", "./xray-bin", "Path to the xray executable. Downloaded here if missing."},
+	{"xray_version", "string", "v26.9.30", "xray-core release to download when xray_binary is missing. The tun listener needs >= v26.1.13."},
+	{"xray_sha256", "string", "", "Pin the SHA-256 of the downloaded xray archive. When unset the release's published digest is used. A mismatch aborts the download."},
+	{"trusttunnel_binary", "string", "./trusttunnel_client", "Path to AdGuard's trusttunnel_client, used for tt:// links. Downloaded on first use."},
+	{"trusttunnel_version", "string", "v1.1.7", "trusttunnel_client release to download."},
+	{"trusttunnel_sha256", "string", "", "Pin the SHA-256 of the trusttunnel_client archive. When unset the GitHub release digest is used."},
+
+	{"listeners", "object", "http + socks", "User-facing inbounds. Each listener is on when its block is present (unless enabled: false) and off when absent. Omit the whole section for http and socks defaults. At least one of http, socks, tun must be on."},
+	{"listeners.http", "object", "", "HTTP proxy inbound. Unauthenticated: keep it on loopback."},
+	{"listeners.http.enabled", "bool", "true", "Set false to switch the listener off without deleting its block."},
+	{"listeners.http.listen", "string", "127.0.0.1:8080", "host:port to bind."},
+	{"listeners.socks", "object", "", "SOCKS5 proxy inbound. Unauthenticated: keep it on loopback."},
+	{"listeners.socks.enabled", "bool", "true", "Set false to switch the listener off without deleting its block."},
+	{"listeners.socks.listen", "string", "127.0.0.1:1080", "host:port to bind."},
+	{"listeners.tun", "object", "", "TUN inbound (Linux; needs CAP_NET_ADMIN, the ip tool and xray >= v26.1.13). xray creates the device, kudzu assigns the address and brings it up. Routing host traffic into it is up to you, and the proxy servers must stay out of that route. Failover restarts xray without a blue-green drain, so traffic briefly stops."},
+	{"listeners.tun.enabled", "bool", "true", "Set false to switch the listener off without deleting its block."},
+	{"listeners.tun.name", "string", "tun0", "Device name."},
+	{"listeners.tun.address", "string", "10.0.0.1/24", "Device address in CIDR form."},
+	{"listeners.tun.mtu", "int", "1500", "Device MTU."},
+	{"listeners.tun.bridge", "string", "", "Removed: a TUN device cannot be a bridge port. Setting it is a validation error; use listeners.bridge."},
+	{"listeners.bridge", "object", "", "Host bridge for VMs/containers that may reach the network only through kudzu. Requires listeners.tun. kudzu owns the bridge address (the guests' gateway), serves DHCP, and seals the bridge into the tun (nft table + ip rules, fail closed while the tunnel is down). The seal outlives kudzu; remove it with `kudzu unseal`. Needs CAP_NET_ADMIN, CAP_NET_BIND_SERVICE, ip and nft. Private ranges are routed direct, so guests can reach the host's LAN. Does not count as a proxy listener."},
+	{"listeners.bridge.enabled", "bool", "true", "Set false to switch the bridge off without deleting its block."},
+	{"listeners.bridge.name", "string", "", "Required. Bridge device name: 1-15 characters, no spaces or slashes."},
+	{"listeners.bridge.address", "string", "", "Required. kudzu's own IPv4 address on the bridge in CIDR form, e.g. 10.77.0.1/24. Guests use it as gateway."},
+	{"listeners.bridge.create", "bool", "false", "Create the bridge if it does not exist (and delete it again on unseal)."},
+	{"listeners.bridge.route_table", "int", "7100", "Routing table holding the bridge's default route via the tun. The ip rule priorities are route_table and route_table+1. Range 1-32764, not 253-255."},
+	{"listeners.bridge.dhcp", "object", "", "DHCPv4 server on the bridge. Omit to only set up the bridge address. Keep the range clear of Docker's --ip-range. Leases persist to <data_dir>/dhcp-leases.json."},
+	{"listeners.bridge.dhcp.range", "string", "", "Required. Pool as first-last, e.g. 10.77.0.100-10.77.0.250. Must lie inside the bridge subnet and exclude the bridge address."},
+	{"listeners.bridge.dhcp.dns", "list of string", "[1.1.1.1]", "DNS servers handed to guests. They must be reachable through the tunnel."},
+	{"listeners.bridge.dhcp.lease", "duration", "12h", "Lease time, at least 1m."},
+	{"listeners.bridge.dhcp.mtu", "int", "0", "Advertised MTU, 576-65535. 0 advertises listeners.tun.mtu."},
+	{"listeners.bridge.dhcp.reservations", "map MAC -> IPv4", "", "Static leases, e.g. \"aa:bb:cc:dd:ee:ff\": 10.77.0.50. Addresses must be in the bridge subnet, unique, and not the bridge address."},
+
+	{"subscriptions", "list of object", "", "Subscription URLs (base64 proxy link lists). Required unless links is set."},
+	{"subscriptions.url", "string", "", "Required. Subscription URL."},
+	{"subscriptions.name", "string", "", "Label used in logs and status."},
+	{"subscriptions.user_agent", "string", "", "User-Agent header sent when fetching."},
+	{"subscriptions.headers", "map string -> string", "", "Extra HTTP headers sent when fetching (some providers check device headers)."},
+	{"subscriptions.filter", "object", "", "Keep only matching links. A node is either a leaf (field/op/value) or a branch (and/or holding a list of nodes); any node can be negated with not: true. `kudzu use <url>` builds one interactively."},
+	{"subscriptions.filter.field", "string", "", "Leaf: what to match. One of name, protocol, host, port, user, network, security, sni, alpn, flow, path."},
+	{"subscriptions.filter.op", "string", "contains", "Leaf: contains, equals, prefix, suffix or regex. All are case-insensitive except regex."},
+	{"subscriptions.filter.value", "string", "", "Leaf: the text or regex to match against."},
+	{"subscriptions.filter.and", "list of filter", "", "Branch: matches when every sub-filter matches. Cannot be mixed with a leaf."},
+	{"subscriptions.filter.or", "list of filter", "", "Branch: matches when any sub-filter matches. Cannot be mixed with a leaf."},
+	{"subscriptions.filter.not", "bool", "false", "Negate this node."},
+	{"links", "list of string", "", "Standalone proxy links, always tried ahead of subscription links. Schemes: vless, vmess, trojan, ss, tt. Check one with `kudzu test '<link>'`."},
+
+	{"refresh_interval", "duration", "24h", "How often subscriptions are re-fetched. They are also re-fetched when every proxy has failed and when the subscription set changes."},
+	{"cache_file", "string", "./kudzu-cache.json", "Where fetched links are cached (0600), so xray can start without network."},
+	{"data_dir", "string", ".", "Directory for state: dhcp-leases.json and seal-state.json."},
+	{"stall_detection_window", "int", "50", "Consecutive 100ms polls with zero bytes in both directions on the active proxy before failing over."},
+	{"log_level", "string", "info", "debug, info, warn or error."},
+	{"control_socket", "string", "/run/kudzu/kudzu.sock", "Unix socket for `kudzu status`. Default is /run/kudzu/kudzu.sock as root, else $XDG_RUNTIME_DIR/kudzu/kudzu.sock."},
+
+	{"probe", "object", "", "Active liveness probe: synthetic browser-like traffic through the active proxy that catches a dead link while you are idle. Timing is a bursty ON/OFF process, and it stays silent while your own traffic flows. The whole block is optional."},
+	{"probe.enabled", "bool", "true", "Set false to disable the probe."},
+	{"probe.think_median", "duration", "45s", "Median of the heavy-tailed gap between bursts."},
+	{"probe.think_max", "duration", "300s", "Ceiling on a single gap. Must be >= think_median."},
+	{"probe.burst_min", "int", "1", "Minimum requests per burst."},
+	{"probe.burst_max", "int", "4", "Maximum requests per burst. Must be >= burst_min."},
+	{"probe.intra_mean", "duration", "1200ms", "Mean spacing between requests inside a burst."},
+	{"probe.idle_grace", "duration", "8s", "Skip a burst if real traffic was seen this recently."},
+	{"probe.timeout", "duration", "10s", "Per-request deadline."},
+	{"probe.failure_threshold", "int", "3", "Consecutive failed requests before failing over."},
+	{"probe.destinations", "list of string", "built-in pool", "Override the probed sites. Each must be an https:// URL."},
+}
+
+// Explain returns the doc for path and its direct children (all descendants when
+// recursive). An empty path returns the top-level keys. Brackets are ignored, so
+// subscriptions[].filter and subscriptions.filter are the same key.
+func Explain(path string, recursive bool) (doc *Doc, children []Doc, err error) {
+	path = strings.Trim(strings.ReplaceAll(path, "[]", ""), ".")
+	if path != "" {
+		for i := range Docs {
+			if Docs[i].Path == path {
+				doc = &Docs[i]
+				break
+			}
+		}
+		if doc == nil {
+			return nil, nil, fmt.Errorf("unknown config key %q%s", path, suggest(path))
+		}
+	}
+	prefix := path + "."
+	if path == "" {
+		prefix = ""
+	}
+	for _, d := range Docs {
+		rest, ok := strings.CutPrefix(d.Path, prefix)
+		if !ok || rest == "" || (path != "" && d.Path == path) {
+			continue
+		}
+		if recursive || !strings.Contains(rest, ".") {
+			children = append(children, d)
+		}
+	}
+	return doc, children, nil
+}
+
+// suggest names the closest documented keys when path is mistyped: those that
+// share its last segment, or its parent's children.
+func suggest(path string) string {
+	last := path[strings.LastIndex(path, ".")+1:]
+	var out []string
+	for _, d := range Docs {
+		if d.Path == last || strings.HasSuffix(d.Path, "."+last) {
+			out = append(out, d.Path)
+		}
+	}
+	if len(out) == 0 {
+		return " (run `kudzu explain` to list the top-level keys)"
+	}
+	return " (did you mean " + strings.Join(out, ", ") + "?)"
+}
