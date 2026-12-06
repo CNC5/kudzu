@@ -1,0 +1,439 @@
+package router
+
+import (
+	"bufio"
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeIngress is a core's socks5 ingress (username/password auth,
+// CONNECT and UDP ASSOCIATE) that records every destination it is asked for
+// and connects to it directly.
+type fakeIngress struct {
+	ln   net.Listener
+	mu   sync.Mutex
+	dsts []string
+}
+
+func newFakeIngress(t *testing.T) *fakeIngress {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeIngress{ln: ln}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go f.serve(c)
+		}
+	}()
+	return f
+}
+
+func (f *fakeIngress) target() *Target {
+	return &Target{Addr: f.ln.Addr().(*net.TCPAddr).AddrPort(), User: "u", Password: "p"}
+}
+
+func (f *fakeIngress) seen() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.dsts...)
+}
+
+func (f *fakeIngress) serve(c net.Conn) {
+	defer c.Close()
+	br := bufio.NewReader(c)
+	var hdr [2]byte
+	io.ReadFull(br, hdr[:])
+	io.ReadFull(br, make([]byte, hdr[1]))
+	c.Write([]byte{5, 2})
+	// RFC 1929: ver, ulen, user, plen, pass.
+	var v [2]byte
+	io.ReadFull(br, v[:])
+	io.ReadFull(br, make([]byte, v[1]))
+	io.ReadFull(br, v[:1])
+	io.ReadFull(br, make([]byte, v[0]))
+	c.Write([]byte{1, 0})
+	var req [3]byte
+	if _, err := io.ReadFull(br, req[:]); err != nil {
+		return
+	}
+	dst, err := readSocksAddr(br)
+	if err != nil {
+		return
+	}
+	f.mu.Lock()
+	f.dsts = append(f.dsts, dst.String())
+	f.mu.Unlock()
+	switch req[1] {
+	case socksConnect:
+		up, err := net.Dial("tcp", dst.String())
+		if err != nil {
+			socksReply(c, socksGeneralFailure, netip.AddrPort{})
+			return
+		}
+		socksReply(c, socksSucceeded, netip.AddrPort{})
+		pipe(&bufConn{Conn: c, r: br}, up)
+	case socksAssociate:
+		pc, _ := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		defer pc.Close()
+		socksReply(c, socksSucceeded, pc.LocalAddr().(*net.UDPAddr).AddrPort())
+		out, _ := net.ListenUDP("udp", nil)
+		defer out.Close()
+		var client netip.AddrPort
+		go func() {
+			buf := make([]byte, 65535)
+			for {
+				n, from, err := out.ReadFromUDPAddrPort(buf)
+				if err != nil {
+					return
+				}
+				src := Addr{Host: from.Addr().Unmap().String(), Port: from.Port()}
+				pc.WriteToUDPAddrPort(append(socksUDPHeader(src), buf[:n]...), client)
+			}
+		}()
+		go func() {
+			buf := make([]byte, 65535)
+			for {
+				n, from, err := pc.ReadFromUDPAddrPort(buf)
+				if err != nil {
+					return
+				}
+				client = from
+				d, p, err := parseSocksUDP(buf[:n])
+				if err != nil {
+					continue
+				}
+				ua, _ := net.ResolveUDPAddr("udp", d.String())
+				out.WriteToUDP(p, ua)
+			}
+		}()
+		io.Copy(io.Discard, c)
+	}
+}
+
+// echoServer echoes TCP and UDP on one loopback port.
+func echoServer(t *testing.T) Addr {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close(); pc.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { io.Copy(c, c); c.Close() }()
+		}
+	}()
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, from, err := pc.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return
+			}
+			pc.WriteToUDPAddrPort(buf[:n], from)
+		}
+	}()
+	return Addr{Host: "127.0.0.1", Port: uint16(port)}
+}
+
+func roundTrip(t *testing.T, c net.Conn, msg string) {
+	t.Helper()
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.Write([]byte(msg)); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(c, got); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != msg {
+		t.Fatalf("echo = %q", got)
+	}
+}
+
+func listen(t *testing.T) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ln
+}
+
+// A public destination goes through the exit; with no exit it fails closed.
+func TestDialRoutesThroughExit(t *testing.T) {
+	r := New(0)
+	defer r.Close()
+	if _, err := r.Dial(context.Background(), User, Addr{Host: "example.com", Port: 80}); err == nil {
+		t.Fatal("dial without a target must fail closed")
+	}
+	f := newFakeIngress(t)
+	if err := r.Flip(Exit, f.target()); err != nil {
+		t.Fatal(err)
+	}
+	echo := echoServer(t)
+	// The fake ingress connects to whatever it is asked, so a domain that
+	// resolves to loopback stands in for a public destination.
+	c, err := r.Dial(context.Background(), User, Addr{Host: "localhost", Port: echo.Port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip(t, c, "hello")
+	c.Close()
+	if got := f.seen(); len(got) != 1 || got[0] != net.JoinHostPort("localhost", itoa(echo.Port)) {
+		t.Fatalf("ingress saw %v (domain must pass through unresolved)", got)
+	}
+	cn := r.Counters()
+	if cn.UserUp != 5 || cn.UserDown != 5 || cn.Targets[Exit].Up != 5 || cn.Targets[Exit].Down != 5 {
+		t.Fatalf("counters = %+v", cn)
+	}
+}
+
+func TestPrivateGoesDirect(t *testing.T) {
+	r := New(0)
+	defer r.Close()
+	f := newFakeIngress(t)
+	r.Flip(Exit, f.target())
+	echo := echoServer(t)
+	c, err := r.Dial(context.Background(), Probe, echo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip(t, c, "x")
+	c.Close()
+	if len(f.seen()) != 0 {
+		t.Fatalf("private destination went through the exit: %v", f.seen())
+	}
+	if cn := r.Counters(); cn.ProbeUp != 1 || cn.UserUp != 0 {
+		t.Fatalf("counters = %+v", cn)
+	}
+}
+
+// Flip sends new flows to the new target and closes the old ones after the
+// drain.
+func TestFlipDrains(t *testing.T) {
+	r := New(100 * time.Millisecond)
+	defer r.Close()
+	a, b := newFakeIngress(t), newFakeIngress(t)
+	r.Flip(Exit, a.target())
+	echo := echoServer(t)
+	dst := Addr{Host: "localhost", Port: echo.Port}
+	old, err := r.Dial(context.Background(), User, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Flip(Exit, b.target())
+	roundTrip(t, old, "still") // within the drain
+	c, err := r.Dial(context.Background(), User, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if len(a.seen()) != 1 || len(b.seen()) != 1 {
+		t.Fatalf("a=%v b=%v", a.seen(), b.seen())
+	}
+	time.Sleep(300 * time.Millisecond)
+	old.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := old.Read(make([]byte, 1)); err == nil {
+		t.Fatal("old flow survived the drain")
+	}
+	roundTrip(t, c, "new")
+}
+
+func TestSOCKSConnectAndUDP(t *testing.T) {
+	r := New(0)
+	defer r.Close()
+	f := newFakeIngress(t)
+	r.Flip(Exit, f.target())
+	ln := listen(t)
+	if err := r.ServeSOCKS(ln); err != nil {
+		t.Fatal(err)
+	}
+	echo := echoServer(t)
+
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.Write([]byte{5, 1, 0})
+	expect(t, c, []byte{5, 0})
+	c.Write(appendSocksAddr([]byte{5, socksConnect, 0}, Addr{Host: "localhost", Port: echo.Port}))
+	rep := make([]byte, 10)
+	io.ReadFull(c, rep)
+	if rep[1] != socksSucceeded {
+		t.Fatalf("connect reply %v", rep)
+	}
+	roundTrip(t, c, "via socks")
+
+	// UDP ASSOCIATE to a public-looking (domain) destination.
+	u, _ := net.Dial("tcp", ln.Addr().String())
+	defer u.Close()
+	u.Write([]byte{5, 1, 0})
+	expect(t, u, []byte{5, 0})
+	u.Write(appendSocksAddr([]byte{5, socksAssociate, 0}, Addr{Host: "0.0.0.0"}))
+	io.ReadFull(u, rep[:3])
+	bound, err := readSocksAddr(u)
+	if err != nil || rep[1] != socksSucceeded {
+		t.Fatalf("associate: %v %v", rep[:3], err)
+	}
+	pc, _ := net.Dial("udp", bound.String())
+	defer pc.Close()
+	pc.Write(append(socksUDPHeader(Addr{Host: "localhost", Port: echo.Port}), "dgram"...))
+	pc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 1500)
+	n, err := pc.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, payload, err := parseSocksUDP(buf[:n])
+	if err != nil || string(payload) != "dgram" {
+		t.Fatalf("udp reply %q %v", payload, err)
+	}
+}
+
+func TestHTTPProxy(t *testing.T) {
+	r := New(0)
+	defer r.Close()
+	f := newFakeIngress(t)
+	r.Flip(Exit, f.target())
+	ln := listen(t)
+	r.ServeHTTP(ln)
+
+	web := listen(t)
+	defer web.Close()
+	go http.Serve(web, http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		if q.Header.Get("Proxy-Authorization") != "" || q.RequestURI != "/path" {
+			w.WriteHeader(400)
+			return
+		}
+		io.WriteString(w, "ok")
+	}))
+	port := web.Addr().(*net.TCPAddr).Port
+
+	c, _ := net.Dial("tcp", ln.Addr().String())
+	defer c.Close()
+	io.WriteString(c, "GET http://localhost:"+itoa(uint16(port))+"/path HTTP/1.1\r\nHost: localhost\r\nProxy-Authorization: x\r\n\r\n")
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 || string(body) != "ok" {
+		t.Fatalf("%d %q", resp.StatusCode, body)
+	}
+
+	echo := echoServer(t)
+	t2, _ := net.Dial("tcp", ln.Addr().String())
+	defer t2.Close()
+	io.WriteString(t2, "CONNECT localhost:"+itoa(echo.Port)+" HTTP/1.1\r\nHost: x\r\n\r\n")
+	br := bufio.NewReader(t2)
+	line, _ := br.ReadString('\n')
+	br.ReadString('\n')
+	if !strings.Contains(line, "200") {
+		t.Fatalf("connect: %q", line)
+	}
+	roundTrip(t, &bufConn{Conn: t2, r: br}, "tunnel")
+}
+
+// A relay carries a chained hop's connection to its server through the
+// previous hop's target, TCP and UDP.
+func TestRelay(t *testing.T) {
+	r := New(0)
+	defer r.Close()
+	f := newFakeIngress(t)
+	r.Flip("hop-0", f.target())
+	echo := echoServer(t)
+	server := Addr{Host: "localhost", Port: echo.Port}
+	port, err := r.Relay("hop-1", "hop-0", server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := net.Dial("tcp", net.JoinHostPort("127.0.0.1", itoa(port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	roundTrip(t, c, "relayed")
+
+	u, _ := net.Dial("udp", net.JoinHostPort("127.0.0.1", itoa(port)))
+	defer u.Close()
+	roundTrip(t, u, "relayed-udp")
+	for _, d := range f.seen() {
+		if !strings.HasPrefix(d, "localhost:") && !strings.HasPrefix(d, "0.0.0.0:") {
+			t.Fatalf("relay asked the hop for %s", d)
+		}
+	}
+	if r.Counters().Targets["hop-0"].Up == 0 {
+		t.Fatal("relay traffic not counted on its upstream target")
+	}
+	r.CloseRelay("hop-1")
+	if _, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", itoa(port)), time.Second); err == nil {
+		t.Fatal("relay still listening")
+	}
+}
+
+func expect(t *testing.T, c net.Conn, want []byte) {
+	t.Helper()
+	got := make([]byte, len(want))
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(c, got); err != nil || string(got) != string(want) {
+		t.Fatalf("got %v, %v; want %v", got, err, want)
+	}
+	c.SetReadDeadline(time.Time{})
+}
+
+func itoa(p uint16) string { return strconv.Itoa(int(p)) }
+
+// A closed UDP session leaves nothing tracked on its target.
+func TestSessionUntracks(t *testing.T) {
+	r := New(0)
+	defer r.Close()
+	f := newFakeIngress(t)
+	r.Flip(Exit, f.target())
+	echo := echoServer(t)
+	got := make(chan string, 1)
+	s := r.ListenPacket(context.Background(), User, func(_ Addr, p []byte) { got <- string(p) })
+	if err := s.Send(Addr{Host: "localhost", Port: echo.Port}, []byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case p := <-got:
+		if p != "ping" {
+			t.Fatalf("reply %q", p)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no reply")
+	}
+	s.Close()
+	r.mu.Lock()
+	n := len(r.targets[Exit].flows)
+	r.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d flows still tracked", n)
+	}
+}
