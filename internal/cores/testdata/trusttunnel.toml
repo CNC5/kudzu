@@ -1,0 +1,24 @@
+loglevel = "warn"
+vpn_mode = "general"
+# Without the killswitch the client completes SOCKS requests directly
+# (bypassing the tunnel) while it reconnects.
+killswitch_enabled = true
+
+[endpoint]
+hostname = "vpn.example.com"
+addresses = ["1.2.3.4:443"]
+custom_sni = "front.example.com"
+has_ipv6 = true
+username = "alice"
+password = "p\"w"
+client_random = "ab/ff"
+skip_verification = false
+certificate = "-----BEGIN CERTIFICATE-----\nZml4dHVyZS1jZXJ0aWZpY2F0ZQ==\n-----END CERTIFICATE-----\n"
+dns_upstreams = ["tls://1.1.1.1"]
+upstream_protocol = "http3"
+anti_dpi = true
+
+[listener.socks]
+address = "127.0.0.1:40001"
+username = "kudzu"
+password = "pw"

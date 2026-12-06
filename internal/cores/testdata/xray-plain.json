@@ -1,0 +1,18 @@
+{
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "p.example.com",
+            "port": 8080,
+            "users": [
+              {
+                "encryption": "none",
+                "id": "11111111-2222-3333-4444-555555555555"
+              }
+            ]
+          }
+        ]
+      },
+      "tag": "proxy-0"
+    }

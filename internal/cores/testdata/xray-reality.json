@@ -1,0 +1,29 @@
+{
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "r.example.com",
+            "port": 443,
+            "users": [
+              {
+                "encryption": "none",
+                "flow": "xtls-rprx-vision",
+                "id": "11111111-2222-3333-4444-555555555555"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "realitySettings": {
+          "fingerprint": "chrome",
+          "publicKey": "PUBKEY",
+          "serverName": "www.apple.com",
+          "shortId": "ab12"
+        },
+        "security": "reality"
+      },
+      "tag": "proxy-0"
+    }

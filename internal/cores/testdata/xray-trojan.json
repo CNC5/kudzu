@@ -1,0 +1,23 @@
+{
+      "protocol": "trojan",
+      "settings": {
+        "servers": [
+          {
+            "address": "t.example.com",
+            "password": "secret",
+            "port": 443
+          }
+        ]
+      },
+      "streamSettings": {
+        "grpcSettings": {
+          "serviceName": "svc"
+        },
+        "network": "grpc",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "t.example.com"
+        }
+      },
+      "tag": "proxy-0"
+    }

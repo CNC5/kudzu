@@ -1,0 +1,35 @@
+{
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "w.example.com",
+            "port": 443,
+            "users": [
+              {
+                "encryption": "none",
+                "id": "11111111-2222-3333-4444-555555555555"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "ws",
+        "security": "tls",
+        "tlsSettings": {
+          "alpn": [
+            "h2",
+            "http/1.1"
+          ],
+          "serverName": "cdn.example.com"
+        },
+        "wsSettings": {
+          "headers": {
+            "Host": "front.example.com"
+          },
+          "path": "/ws"
+        }
+      },
+      "tag": "proxy-0"
+    }

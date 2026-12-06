@@ -16,6 +16,7 @@ import (
 
 	"kudzu/internal/config"
 	"kudzu/internal/cores/schema"
+	"kudzu/internal/link"
 )
 
 //go:embed defaults/*.yaml
@@ -257,6 +258,17 @@ type Placed struct {
 
 	schema, secSchema     *schema.Schema
 	settings, secSettings map[string]any
+}
+
+// Place resolves ob on its core: the settings normalized and validated
+// against the core's schema for the type, the security likewise against the
+// security type. A link no core can take is an error, so callers skip it.
+func (c *Catalog) Place(ob *link.Outbound) (*Placed, error) {
+	e, err := c.Outbound(ob.Type)
+	if err != nil {
+		return nil, err
+	}
+	return e.place(ob.Type, ob.Settings, ob.Security, ob.SecuritySettings)
 }
 
 func (e *Entry) place(typ string, settings map[string]any, sec string, secSettings map[string]any) (*Placed, error) {
