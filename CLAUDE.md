@@ -35,6 +35,7 @@ cp example-config.yaml config.yaml
 | `internal/xray/stats.go` | gRPC `StatsService` polling (100ms) via raw protowire (no xray-core import) |
 | `internal/xray/standalone.go` | One-off xray process (no blue-green/stats) used by `kudzu test` |
 | `internal/trusttunnel` | Supervises the official `trusttunnel_client` (SOCKS5 listener mode) backing `tt://` outbounds; TOML config rendering |
+| `internal/coreunit` | Runs one chain hop: renders a `cores.Unit` (the hop's outbound, a SOCKS5 ingress on a free loopback port with a password HMAC-derived from a per-boot key, one route from the ingress to the outbound) into a private 0700 dir under the runtime dir, execs the core, waits for the ingress; `Target()` feeds `router.Flip`. One process lifetime; restarts/blue-green belong to the daemon |
 | `internal/dhcp` | DHCPv4 server bound to a host bridge (`listeners.bridge`): lease pool, JSON lease store, bridge setup via `ip` |
 | `internal/seal` | Seals a bridge into the tun device: per-bridge nft table, `ip rule` + routing table via the tun, prohibit fallback, DOCKER-USER accepts, state file, `kudzu unseal` teardown |
 | `internal/fsutil` | Atomic 0600 file writes shared by the subscription cache and the lease store |
