@@ -8,11 +8,12 @@ import (
 	"time"
 )
 
-// yamlPaths walks t and returns every yaml key path, following pointers, slices
-// and nested structs. Types already on the walk stack (filter.Filter's and/or)
+// yamlPaths walks t and returns every yaml key path, following pointers, slices,
+// map values and nested structs (a map key, like a list index, adds no path
+// segment). Types already on the walk stack (filter.Filter's and/or)
 // are not re-entered.
 func yamlPaths(t reflect.Type, prefix string, stack map[reflect.Type]bool, out *[]string) {
-	for t.Kind() == reflect.Ptr || t.Kind() == reflect.Slice {
+	for t.Kind() == reflect.Ptr || t.Kind() == reflect.Slice || t.Kind() == reflect.Map {
 		t = t.Elem()
 	}
 	if t.Kind() != reflect.Struct || t == reflect.TypeOf(time.Time{}) || stack[t] {

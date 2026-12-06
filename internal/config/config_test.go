@@ -149,3 +149,58 @@ func TestLegacyBinaryKeysRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestImplicitDefaultPool(t *testing.T) {
+	c := &Config{Subscriptions: []SubscriptionConfig{{URL: "u", Name: "a"}}, Links: []string{"vless://x@h:1"}}
+	c.Defaults()
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	pools, chain := c.ResolvedPools()
+	if len(chain) != 1 || chain[0] != DefaultPool {
+		t.Fatalf("chain = %v", chain)
+	}
+	p := pools[DefaultPool]
+	if len(p.Subscriptions) != 1 || p.Subscriptions[0] != "a" || len(p.Links) != 1 {
+		t.Fatalf("default pool = %+v", p)
+	}
+}
+
+func TestPoolsValidate(t *testing.T) {
+	base := func() *Config {
+		c := &Config{
+			Subscriptions: []SubscriptionConfig{{URL: "u1", Name: "a"}, {URL: "u2", Name: "b"}},
+			Pools:         map[string]PoolConfig{"entry": {Subscriptions: []string{"a"}}, "exit": {Subscriptions: []string{"b"}, Links: []string{"vless://x@h:1"}}},
+			Chain:         []string{"entry", "exit"},
+		}
+		c.Defaults()
+		return c
+	}
+	if err := base().Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for name, edit := range map[string]func(*Config){
+		"no chain":            func(c *Config) { c.Chain = nil },
+		"unknown pool":        func(c *Config) { c.Chain = []string{"entry", "nope"} },
+		"unknown sub":         func(c *Config) { c.Pools["entry"] = PoolConfig{Subscriptions: []string{"zzz"}} },
+		"unpooled sub":        func(c *Config) { c.Pools["entry"] = PoolConfig{Links: []string{"vless://x@h:1"}} },
+		"empty pool":          func(c *Config) { c.Pools["entry"] = PoolConfig{} },
+		"unnamed sub":         func(c *Config) { c.Subscriptions[0].Name = "" },
+		"duplicate sub names": func(c *Config) { c.Subscriptions[1].Name = "a" },
+		"top-level links":     func(c *Config) { c.Links = []string{"vless://x@h:1"} },
+		"too long": func(c *Config) {
+			c.Chain = []string{"entry", "exit", "entry", "exit", "entry", "exit", "entry", "exit", "entry"}
+		},
+	} {
+		c := base()
+		edit(c)
+		if err := c.Validate(); err == nil {
+			t.Errorf("%s: validated", name)
+		}
+	}
+	c := &Config{Links: []string{"x"}, Chain: []string{"entry"}}
+	c.Defaults()
+	if err := c.Validate(); err == nil {
+		t.Error("chain without pools validated")
+	}
+}

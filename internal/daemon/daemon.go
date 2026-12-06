@@ -2,42 +2,65 @@ package daemon
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
-	"kudzu/internal/config"
-	"kudzu/internal/cores"
-	"kudzu/internal/dhcp"
-	"kudzu/internal/link"
-	"kudzu/internal/netutil"
-	"kudzu/internal/seal"
-	"kudzu/internal/subscription"
-	"kudzu/internal/trusttunnel"
-	"kudzu/internal/xray"
+	"io"
 	"log/slog"
+	"net"
 	"os"
+	"path/filepath"
 	"reflect"
-	"slices"
 	"strconv"
 	"sync/atomic"
 	"time"
+
+	"kudzu/internal/config"
+	"kudzu/internal/cores"
+	"kudzu/internal/dhcp"
+	"kudzu/internal/netutil"
+	"kudzu/internal/router"
+	"kudzu/internal/seal"
+	"kudzu/internal/subscription"
 )
 
 type Daemon struct {
-	cfg             atomic.Pointer[config.Config] // swapped atomically on hot-reload
-	configPath      string
-	controlSocket   string
-	sub             *subscription.Manager
-	cores           *cores.Catalog
-	xraymgr         *xray.Manager
-	tt              *trusttunnel.Manager // trusttunnel_client processes backing tt:// outbounds
-	apiPort         int
-	probePort       int                // loopback port the liveness probe dials
-	activeProxyIdx  atomic.Int32       // read by connectionMonitor/probe goroutines, written by main loop
-	proxyCount      atomic.Int32       // written by main loop, read by the probe goroutine
-	reloadInterval  chan time.Duration // signals refreshLoop to reset its ticker
-	triggerFailover func()             // set once in Run before the first applyProxies
-	startTime       time.Time          // set once at Run; read by main loop
-	lastRefresh     time.Time          // only accessed by main loop
+	cfg           atomic.Pointer[config.Config] // swapped atomically on hot-reload
+	configPath    string
+	controlSocket string
+	cores         *cores.Catalog
+
+	// rt fronts the cores: listeners, relays and hop targets. It outlives
+	// every failover.
+	rt *router.Router
+	// lns are the running user listeners and the config they came from.
+	lns listenerSet
+
+	// Main-loop state: the pools, the chain of pool names and the hops
+	// running it.
+	store    *subscription.Store
+	pools    map[string]*pool
+	poolSubs map[string][]config.SubscriptionConfig
+	chain    []string
+	hops     []*hop
+	retired  map[hopUnit]bool
+
+	unitKey    []byte // per-boot secret the unit ingress credentials derive from
+	runtimeDir string // units' private config dirs
+
+	refreshCh chan string // pool names to refresh
+	deathCh   chan hopDeath
+	restartCh chan int
+
+	// exitGen changes whenever the path out (any hop) changes, so the
+	// monitor and probe restart their counts. Written by the main loop.
+	exitGen atomic.Int64
+	// chainUp is whether every hop has a running unit.
+	chainUp atomic.Bool
+
+	reloadInterval chan time.Duration // signals refreshLoop to reset its ticker
+	startTime      time.Time          // set once at Run; read by main loop
+	lastRefresh    time.Time          // only accessed by main loop
 
 	// lastInboundActivity holds the unix-nanos of the most recent real user
 	// traffic, written by connectionMonitor and read by the probe so it can stay
@@ -49,29 +72,53 @@ type Daemon struct {
 
 	bridge     *bridgeService              // seal watcher + DHCP; only touched by the main loop
 	dhcpSrv    atomic.Pointer[dhcp.Server] // mirror of bridge's server for the control server
-	bridgeSeal atomic.Pointer[seal.Seal]   // mirror of bridge's seal for status and applyProxies
+	bridgeSeal atomic.Pointer[seal.Seal]   // mirror of bridge's seal for status
 
-	// Seams so tests can drive reconcileBridge without root, `ip` or `nft`.
+	// Seams so tests can drive the daemon without root, `ip`, `nft` or cores.
 	newSeal      func(seal.Spec, string) *seal.Seal
 	ensureBridge func(context.Context, *config.BridgeConfig) (bool, error)
+	startUnit    func(context.Context, string, *cores.Placed) (hopUnit, error)
+	probeHop     func(context.Context, int) error
+}
+
+// listenerSet is the running user listeners.
+type listenerSet struct {
+	cfg              config.ListenersConfig
+	http, socks, tun io.Closer
 }
 
 func New(cfg *config.Config, configPath, controlSocket string, cat *cores.Catalog) *Daemon {
 	d := &Daemon{
 		configPath:     configPath,
 		controlSocket:  controlSocket,
-		sub:            subscription.New(cfg.Subscriptions, cfg.CacheFile, cfg.Links),
 		cores:          cat,
-		xraymgr:        xray.NewManager(),
+		rt:             router.New(drain),
+		store:          subscription.OpenStore(cfg.CacheFile),
+		pools:          map[string]*pool{},
+		retired:        map[hopUnit]bool{},
+		refreshCh:      make(chan string, config.MaxHops),
+		deathCh:        make(chan hopDeath, config.MaxHops),
+		restartCh:      make(chan int, config.MaxHops),
 		reloadInterval: make(chan time.Duration, 1),
 		newSeal:        seal.New,
 		ensureBridge:   dhcp.EnsureBridge,
 	}
-	d.tt = trusttunnel.NewManager(func() (string, error) {
-		return d.cores.Binary(d.config().DataDir, "trusttunnel")
-	}, cfg.LogLevel)
+	d.startUnit = d.startCoreUnit
+	d.probeHop = d.probeHopHTTP
+	d.unitKey = make([]byte, 32)
+	rand.Read(d.unitKey)
+	d.runtimeDir = unitRuntimeDir(controlSocket)
 	d.cfg.Store(cfg)
 	return d
+}
+
+// unitRuntimeDir puts unit config dirs beside the control socket (a 0755
+// runtime dir; each unit's own dir is 0700), or in the temp dir without one.
+func unitRuntimeDir(controlSocket string) string {
+	if controlSocket != "" {
+		return filepath.Join(filepath.Dir(controlSocket), "units")
+	}
+	return filepath.Join(os.TempDir(), "kudzu-"+strconv.Itoa(os.Getuid()), "units")
 }
 
 // config returns the currently active configuration. Safe to call from any
@@ -81,66 +128,42 @@ func (d *Daemon) config() *config.Config { return d.cfg.Load() }
 func (d *Daemon) Run(ctx context.Context) error {
 	slog.Info("starting kudzu")
 	d.startTime = time.Now()
-
 	slog.Info("cores", "catalog", d.cores.Describe())
-	xrayBin, err := d.cores.Binary(d.config().DataDir, "xray")
-	if err != nil {
-		return fmt.Errorf("xray binary: %w", err)
-	}
-	d.xraymgr.SetBinary(xrayBin)
+	os.RemoveAll(d.runtimeDir) // units of an earlier, uncleanly stopped run
+	defer os.RemoveAll(d.runtimeDir)
 
-	// Initial subscription fetch with 30s timeout; fall back to cache if network is unavailable
+	d.buildPools(d.config())
+	// Initial fetch with a 30s timeout; pools keep their cached links if the
+	// network is unavailable.
 	fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	links, err := d.sub.Refresh(fetchCtx)
-	cancel()
-	if err != nil {
-		slog.Warn("initial subscription fetch failed, using cache", "err", err)
-		links = d.sub.Current()
-	}
-	if len(links) == 0 {
-		slog.Warn("no proxy links available at startup; waiting for subscription refresh")
-	}
-
-	port, err := netutil.FreePort()
-	if err != nil {
-		return fmt.Errorf("allocate api port: %w", err)
-	}
-	d.apiPort = port
-
-	if d.config().Probe.IsEnabled() {
-		probePort, err := netutil.FreePort()
-		if err != nil {
-			return fmt.Errorf("allocate probe port: %w", err)
+	for name, p := range d.pools {
+		if _, err := p.sub.Refresh(fetchCtx); err != nil {
+			slog.Warn("initial subscription fetch failed, using cache", "pool", name, "err", err)
 		}
-		d.probePort = probePort
+		d.repool(name)
+		slog.Info("pool ready", "pool", name, "links", len(p.cands))
 	}
+	cancel()
+	d.lastRefresh = time.Now()
 
-	refreshCh := make(chan struct{}, 1)
+	if err := d.reconcileListeners(ctx); err != nil {
+		return err
+	}
+	d.reconcileBridge(ctx)
+	d.applyChain(ctx, 0)
+
 	failoverCh := make(chan struct{}, 1)
 	reloadCh := make(chan *config.Config, 1)
-
-	triggerRefresh := func() {
-		select {
-		case refreshCh <- struct{}{}:
-		default:
-		}
-	}
+	localizeCh := make(chan localized, 1)
 	triggerFailover := func() {
 		select {
 		case failoverCh <- struct{}{}:
 		default:
 		}
 	}
-	d.triggerFailover = triggerFailover
+	localizing := false
 
-	d.reconcileBridge(ctx)
-
-	if err := d.applyProxies(ctx); err != nil {
-		return fmt.Errorf("initial xray apply: %w", err)
-	}
-	_ = links // consumed via sub.Current() inside applyProxies
-
-	go d.refreshLoop(ctx, triggerRefresh)
+	go d.refreshLoop(ctx)
 	go d.connectionMonitor(ctx, triggerFailover)
 	go d.livenessProbe(ctx, triggerFailover)
 	go d.watchConfig(ctx, reloadCh)
@@ -151,98 +174,154 @@ func (d *Daemon) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			slog.Info("shutting down kudzu")
 			d.stopBridge()
-			d.xraymgr.Stop()
-			d.tt.Stop()
+			d.rt.Close()
+			for _, h := range d.hops {
+				if h.unit != nil {
+					h.unit.Stop()
+				}
+			}
+			// Units replaced moments ago are still draining; their
+			// stop is a goroutine that would not outlive this return.
+			for u := range d.retired {
+				u.Stop()
+			}
 			return nil
 
 		case newCfg := <-reloadCh:
-			d.applyReload(ctx, newCfg, triggerRefresh)
+			d.applyReload(ctx, newCfg)
 
-		case <-refreshCh:
-			slog.Info("subscription refresh triggered")
-			refreshCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-			newLinks, err := d.sub.Refresh(refreshCtx)
-			cancel()
-			if err != nil {
-				slog.Warn("subscription refresh failed, keeping current proxies", "err", err)
-				newLinks = d.sub.Current()
-			}
-			if len(newLinks) == 0 {
-				slog.Warn("no proxy links after refresh, keeping current config")
+		case name := <-d.refreshCh:
+			if name == "" {
+				for n := range d.pools {
+					d.refreshPool(ctx, n)
+				}
 				continue
 			}
-			d.lastRefresh = time.Now()
-			d.activeProxyIdx.Store(0)
-			if err := d.applyProxies(ctx); err != nil {
-				slog.Error("failed to apply refreshed proxy config", "err", err)
+			slog.Info("subscription refresh triggered", "pool", name)
+			d.refreshPool(ctx, name)
+
+		case ev := <-d.deathCh:
+			d.onDeath(ctx, ev)
+
+		case i := <-d.restartCh:
+			if i < len(d.hops) {
+				d.replaceHop(ctx, i, true)
+				d.publishStatus()
 			}
 
 		case <-failoverCh:
-			next := int(d.activeProxyIdx.Load()) + 1
-			if pc := int(d.proxyCount.Load()); pc == 0 || next >= pc {
-				slog.Warn("all proxies exhausted, triggering subscription refresh")
-				d.activeProxyIdx.Store(0)
-				triggerRefresh()
-			} else {
-				slog.Warn("proxy failure detected, failing over", "proxy_idx", next)
-				d.activeProxyIdx.Store(int32(next))
-				if err := d.applyProxies(ctx); err != nil {
-					slog.Error("failover apply failed", "err", err)
+			if localizing || len(d.hops) == 0 {
+				continue
+			}
+			n, gen := len(d.hops), d.exitGen.Load()
+			if n == 1 {
+				d.failHop(ctx, 0)
+				continue
+			}
+			localizing = true
+			go func() {
+				k := d.localize(ctx, n)
+				select {
+				case localizeCh <- localized{hop: k, gen: gen}:
+				case <-ctx.Done():
 				}
+			}()
+
+		case l := <-localizeCh:
+			localizing = false
+			if l.gen != d.exitGen.Load() {
+				// The chain changed while probing; the verdict is stale.
+				continue
+			}
+			slog.Warn("failing over hop", "hop", l.hop, "pool", d.hops[l.hop].pool)
+			d.failHop(ctx, l.hop)
+		}
+	}
+}
+
+// localized is a localize verdict for the chain as it was at gen.
+type localized struct {
+	hop int
+	gen int64
+}
+
+// reconcileListeners starts, restarts or stops the user listeners to match
+// the config. Open flows are untouched: they belong to the router.
+func (d *Daemon) reconcileListeners(ctx context.Context) error {
+	want := d.config().Listeners
+	cur := &d.lns
+	first := cur.http == nil && cur.socks == nil && cur.tun == nil
+
+	for _, l := range []struct {
+		name     string
+		old, now *config.ListenerConfig
+		slot     *io.Closer
+		serve    func(net.Listener) error
+	}{
+		{"http", cur.cfg.HTTP, want.HTTP, &cur.http, d.rt.ServeHTTP},
+		{"socks", cur.cfg.SOCKS, want.SOCKS, &cur.socks, d.rt.ServeSOCKS},
+	} {
+		if !first && l.old.Addr() == l.now.Addr() {
+			continue
+		}
+		if *l.slot != nil {
+			(*l.slot).Close()
+			*l.slot = nil
+		}
+		addr := l.now.Addr()
+		if addr == "" {
+			continue
+		}
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			if first {
+				return fmt.Errorf("%s listener %s: %w", l.name, addr, err)
+			}
+			slog.Error("listener failed to start", "listener", l.name, "addr", addr, "err", err)
+			continue
+		}
+		if err := l.serve(ln); err != nil {
+			return err
+		}
+		*l.slot = ln
+		slog.Info("listening", "listener", l.name, "addr", ln.Addr().String())
+	}
+
+	if first || !reflect.DeepEqual(tunKey(cur.cfg.TUN), tunKey(want.TUN)) {
+		if cur.tun != nil {
+			cur.tun.Close()
+			cur.tun = nil
+		}
+		if t := want.TUN; t.IsEnabled() {
+			c, err := d.rt.ServeTUN(t.Name, uint32(t.MTU))
+			if err != nil {
+				if first {
+					return fmt.Errorf("tun listener %s: %w", t.Name, err)
+				}
+				slog.Error("tun listener failed to start", "name", t.Name, "err", err)
+			} else {
+				cur.tun = c
+				if err := d.configureTUN(ctx, *t); err != nil {
+					slog.Error("failed to configure tun interface", "err", err)
+				}
+				// The device was just created, taking any bridge route with it.
+				d.attachSeal(ctx)
+				slog.Info("listening", "listener", "tun", "name", t.Name, "address", t.Address)
 			}
 		}
 	}
-}
-
-func (d *Daemon) applyProxies(ctx context.Context) error {
-	links := d.sub.Current()
-	idx := int(d.activeProxyIdx.Load())
-	slog.Info("building xray config", "proxy_links", len(links), "active_idx", idx)
-
-	c := d.config()
-	cfg, valid, err := xray.Build(links, c.Listeners, d.apiPort, d.probePort, c.LogLevel, idx, d.tt.Port)
-	if err != nil {
-		return err
-	}
-	proxyCount := len(valid)
-	d.proxyCount.Store(int32(proxyCount))
-	// Clamp idx in case it went out of range (e.g. after subscription shrinks)
-	if proxyCount > 0 && idx >= proxyCount {
-		d.activeProxyIdx.Store(0)
-	}
-
-	// Bring up the trusttunnel client for the active link (if it is tt://) before
-	// xray starts routing to it; any previous client outlives the xray drain.
-	const drain = 5 * time.Second
-	var active *link.ProxyLink
-	if proxyCount > 0 {
-		active = valid[idx%proxyCount]
-	}
-	if err := d.tt.Activate(ctx, active, drain); err != nil {
-		slog.Error("trusttunnel client failed for active proxy, failing over", "err", err)
-		if d.triggerFailover != nil {
-			d.triggerFailover()
-		}
-	}
-
-	err = d.xraymgr.Apply(cfg, d.apiPort, drain)
-	if err != nil {
-		return err
-	}
-
-	if c.Listeners.TUN.IsEnabled() {
-		if err := d.configureTUN(ctx, *c.Listeners.TUN); err != nil {
-			slog.Error("failed to configure tun interface", "err", err)
-		}
-		// The device was just recreated, taking the bridge's route with it.
-		d.attachSeal(ctx)
-	}
-
-	d.publishStatus()
+	cur.cfg = want
 	return nil
 }
 
-func (d *Daemon) refreshLoop(ctx context.Context, triggerRefresh func()) {
+func tunKey(t *config.TUNConfig) *config.TUNConfig {
+	if !t.IsEnabled() {
+		return nil
+	}
+	return &config.TUNConfig{Name: t.Name, Address: t.Address, MTU: t.MTU}
+}
+
+func (d *Daemon) refreshLoop(ctx context.Context) {
 	ticker := time.NewTicker(d.config().RefreshInterval)
 	defer ticker.Stop()
 	for {
@@ -254,35 +333,50 @@ func (d *Daemon) refreshLoop(ctx context.Context, triggerRefresh func()) {
 			slog.Info("refresh interval updated", "interval", iv)
 		case <-ticker.C:
 			slog.Info("periodic subscription refresh")
-			triggerRefresh()
+			// "" refreshes every pool.
+			select {
+			case d.refreshCh <- "":
+			case <-ctx.Done():
+				return
+			}
 		}
 	}
 }
 
-// connectionMonitor watches xray's per-outbound traffic stats passively and triggers
-// failover when the active proxy shows signs of a TCP block:
+// connectionMonitor watches the router's byte counters passively and triggers
+// failover when the exit shows signs of a TCP block:
 //
-//   - Stall: inbound is active but the active proxy carries zero bytes in both
+//   - Stall: user traffic is active but the exit carries zero bytes in both
 //     directions for stall_detection_window consecutive polls (~100ms each).
 //
-//   - RST/freeze: the active proxy has outbound uplink bytes going out but
-//     zero downlink (no response) for rstThreshold consecutive polls. This
-//     distinguishes the GFW RST/null-route pattern from a simple idle period.
+//   - RST/freeze: the exit has uplink bytes going out but zero downlink (no
+//     response) for rstThreshold consecutive polls. This distinguishes the
+//     GFW RST/null-route pattern from a simple idle period.
+//
+//   - Dead flows: deadFlowLimit user connections in a row closed by the chain
+//     without a byte back (how a core reports a server it cannot reach).
+//
+// Probe traffic is counted separately and never counts as user activity.
 func (d *Daemon) connectionMonitor(ctx context.Context, triggerFailover func()) {
 	const (
+		poll         = 100 * time.Millisecond
 		inboundDecay = 10 // polls without inbound before treating link as idle
 		rstThreshold = 30 // ~3s: uplink flowing but downlink dead → RST/block
+		// deadFlowLimit consecutive user flows that the chain closed without
+		// a byte back (and no flow that got one) mean the far end is gone.
+		deadFlowLimit = 5
 	)
-
-	samples := d.xraymgr.StatsSamples()
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
 
 	var (
-		prevActiveTag   string
+		prev            = d.rt.Counters()
+		prevGen         = d.exitGen.Load()
 		stallCount      int
 		rstCount        int
+		deadFlows       int64
 		inboundIdlePoll int
 	)
-
 	reset := func() {
 		stallCount = 0
 		rstCount = 0
@@ -292,69 +386,76 @@ func (d *Daemon) connectionMonitor(ctx context.Context, triggerFailover func()) 
 		select {
 		case <-ctx.Done():
 			return
-		case batch, ok := <-samples:
-			if !ok {
-				return
-			}
+		case <-ticker.C:
+		}
+		cur := d.rt.Counters()
+		userBytes := (cur.UserUp - prev.UserUp) + (cur.UserDown - prev.UserDown)
+		exitUp := cur.Targets[router.Exit].Up - prev.Targets[router.Exit].Up
+		exitDown := cur.Targets[router.Exit].Down - prev.Targets[router.Exit].Down
+		// The probe's own exit bytes are not the user's.
+		probeBytes := (cur.ProbeUp - prev.ProbeUp) + (cur.ProbeDown - prev.ProbeDown)
+		ok, dead := cur.ExitOK-prev.ExitOK, cur.ExitDead-prev.ExitDead
+		prev = cur
 
-			activeTag := fmt.Sprintf("proxy-%d", d.activeProxyIdx.Load())
-			if activeTag != prevActiveTag {
-				reset()
-				prevActiveTag = activeTag
-			}
+		if g := d.exitGen.Load(); g != prevGen {
+			prevGen = g
+			reset()
+			deadFlows = 0
+		}
+		if !d.chainUp.Load() {
+			reset()
+			deadFlows = 0
+			continue
+		}
 
-			var inboundBytes, proxyUplink, proxyDownlink int64
-			for _, entry := range batch {
-				switch {
-				case entry.Tag == "http-in" || entry.Tag == "socks-in" || entry.Tag == xray.TunInboundTag:
-					inboundBytes += entry.DeltaBytes
-				case entry.Tag == activeTag && entry.Direction == "outbound_uplink":
-					proxyUplink += entry.DeltaBytes
-				case entry.Tag == activeTag && entry.Direction == "outbound_downlink":
-					proxyDownlink += entry.DeltaBytes
-				}
-			}
+		if ok > 0 {
+			deadFlows = 0
+		}
+		deadFlows += dead
+		if deadFlows >= deadFlowLimit {
+			slog.Warn("chain closes user connections without replying, triggering failover", "flows", deadFlows)
+			deadFlows = 0
+			reset()
+			triggerFailover()
+			continue
+		}
 
-			if inboundBytes > 0 {
-				inboundIdlePoll = 0
-				// Record real user activity so the liveness probe stays silent
-				// while genuine traffic is flowing.
-				d.lastInboundActivity.Store(time.Now().UnixNano())
-			} else {
-				inboundIdlePoll++
-			}
-			if inboundIdlePoll >= inboundDecay {
-				// No user traffic; clear counters so we don't false-trip on resumption.
-				reset()
-				continue
-			}
+		if userBytes > 0 {
+			inboundIdlePoll = 0
+			// Record real user activity so the liveness probe stays silent
+			// while genuine traffic is flowing.
+			d.lastInboundActivity.Store(time.Now().UnixNano())
+		} else {
+			inboundIdlePoll++
+		}
+		if inboundIdlePoll >= inboundDecay {
+			// No user traffic; clear counters so we don't false-trip on resumption.
+			reset()
+			continue
+		}
+		if probeBytes > 0 && userBytes == 0 {
+			continue
+		}
 
-			// Classify the proxy's behaviour this poll.
-			if proxyDownlink > 0 {
-				// Response received: proxy is healthy.
-				reset()
-			} else if proxyUplink > 0 {
-				// Sending to proxy but getting nothing back — RST/block candidate.
-				rstCount++
-				stallCount = 0
-			} else {
-				// Both directions silent while user is active — stall/freeze candidate.
-				stallCount++
-				rstCount = 0
-			}
+		// Classify the exit's behaviour this poll.
+		if exitDown > 0 {
+			reset()
+		} else if exitUp > 0 {
+			rstCount++
+			stallCount = 0
+		} else {
+			stallCount++
+			rstCount = 0
+		}
 
-			stallThreshold := d.config().StallDetectionWindow
-			if stallCount >= stallThreshold {
-				slog.Warn("stall detected on active proxy, triggering failover",
-					"tag", activeTag, "polls", stallCount)
-				reset()
-				triggerFailover()
-			} else if rstCount >= rstThreshold {
-				slog.Warn("RST/block detected on active proxy, triggering failover",
-					"tag", activeTag, "polls", rstCount)
-				reset()
-				triggerFailover()
-			}
+		if stallCount >= d.config().StallDetectionWindow {
+			slog.Warn("stall detected on the chain, triggering failover", "polls", stallCount)
+			reset()
+			triggerFailover()
+		} else if rstCount >= rstThreshold {
+			slog.Warn("RST/block detected on the chain, triggering failover", "polls", rstCount)
+			reset()
+			triggerFailover()
 		}
 	}
 }
@@ -405,41 +506,66 @@ func (d *Daemon) watchConfig(ctx context.Context, reloadCh chan<- *config.Config
 	}
 }
 
-// applyReload swaps in a freshly loaded config and applies the pieces that can
-// change at runtime: log level, refresh interval, subscription set, and the
-// xray outbound/listen configuration. Runs on the main loop goroutine.
-func (d *Daemon) applyReload(ctx context.Context, newCfg *config.Config, triggerRefresh func()) {
+// applyReload swaps in a freshly loaded config and applies what changed:
+// log level, refresh interval, listeners, the bridge, the core catalog, and
+// the pools and chain (from the first hop that differs). Runs on the main
+// loop goroutine.
+func (d *Daemon) applyReload(ctx context.Context, newCfg *config.Config) {
 	old := d.config()
+	if !reflect.DeepEqual(old.Cores, newCfg.Cores) {
+		cat, err := cores.Load(newCfg.Cores)
+		if err != nil {
+			slog.Error("reloaded cores are invalid; keeping the current config", "err", err)
+			return
+		}
+		d.cores = cat
+		slog.Info("cores reloaded", "catalog", cat.Describe())
+	}
 	d.cfg.Store(newCfg)
 	slog.Info("configuration reloaded", "path", d.configPath)
 
 	if newCfg.LogLevel != old.LogLevel {
 		slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: config.ParseLevel(newCfg.LogLevel)})))
 	}
-
 	if newCfg.RefreshInterval != old.RefreshInterval {
 		select {
 		case d.reloadInterval <- newCfg.RefreshInterval:
 		default:
 		}
 	}
-
-	// If the subscription set changed, rebuild the manager and refetch. Only the
-	// main loop touches d.sub, so this reassignment is race-free.
-	if !reflect.DeepEqual(old.Subscriptions, newCfg.Subscriptions) ||
-		!slices.Equal(old.Links, newCfg.Links) ||
-		old.CacheFile != newCfg.CacheFile {
-		d.sub = subscription.New(newCfg.Subscriptions, newCfg.CacheFile, newCfg.Links)
-		triggerRefresh()
+	if newCfg.CacheFile != old.CacheFile {
+		d.store = subscription.OpenStore(newCfg.CacheFile)
+		d.pools = map[string]*pool{}
 	}
 
+	if err := d.reconcileListeners(ctx); err != nil {
+		slog.Error("listeners", "err", err)
+	}
 	d.reconcileBridge(ctx)
 
-	// Rebuild the xray config so listen-address and log-level changes take effect
-	// via a blue-green restart.
-	if err := d.applyProxies(ctx); err != nil {
-		slog.Error("failed to apply reloaded config", "err", err)
+	coresChanged := !reflect.DeepEqual(old.Cores, newCfg.Cores)
+	oldChain := d.chain
+	changed := d.buildPools(newCfg)
+	if coresChanged {
+		// Every link re-places on the new catalog.
+		for name := range d.pools {
+			d.repool(name)
+		}
 	}
+	from := len(d.chain)
+	for i := range d.chain {
+		if coresChanged || i >= len(oldChain) || oldChain[i] != d.chain[i] || changed[d.chain[i]] {
+			from = i
+			break
+		}
+	}
+	if from < len(d.chain) || len(oldChain) != len(d.chain) {
+		d.applyChain(ctx, from)
+	}
+	for name := range changed {
+		d.requestRefresh(name)
+	}
+	d.publishStatus()
 }
 
 // hashFile returns a content hash of the file at path.
@@ -451,10 +577,10 @@ func hashFile(path string) ([32]byte, error) {
 	return sha256.Sum256(data), nil
 }
 
-// configureTUN assigns the address and brings the xray-created device up. xray
-// only creates the device, so each step retries until it appears. All steps are
-// idempotent. (A TUN device is L3 and cannot be a bridge port; guests on a bridge
-// reach it by routing, see listeners.bridge.)
+// configureTUN assigns the address and brings the device up. Each step
+// retries briefly until the device appears. All steps are idempotent. (A TUN
+// device is L3 and cannot be a bridge port; guests on a bridge reach it by
+// routing, see listeners.bridge.)
 func (d *Daemon) configureTUN(ctx context.Context, t config.TUNConfig) error {
 	steps := [][]string{
 		{"addr", "replace", t.Address, "dev", t.Name},

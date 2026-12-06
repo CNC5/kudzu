@@ -2,16 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"flag"
 	"fmt"
 	"io"
-	"kudzu/internal/config"
-	"kudzu/internal/cores"
-	"kudzu/internal/link"
-	"kudzu/internal/netutil"
-	"kudzu/internal/trusttunnel"
-	"kudzu/internal/xray"
 	"log/slog"
 	"net"
 	"net/http"
@@ -19,26 +14,41 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
+
+	"kudzu/internal/config"
+	"kudzu/internal/cores"
+	"kudzu/internal/coreunit"
+	"kudzu/internal/link"
+	"kudzu/internal/router"
 )
 
 const defaultTestURL = "https://www.gstatic.com/generate_204"
 
+// viaFlags collects repeated --via links.
+type viaFlags []string
+
+func (v *viaFlags) String() string     { return strings.Join(*v, ",") }
+func (v *viaFlags) Set(s string) error { *v = append(*v, s); return nil }
+
 func testCmd(args []string) {
 	fs := flag.NewFlagSet("test", flag.ExitOnError)
-	configPath := fs.String("config", "", "config file for binary paths (default: discovered config, else built-in defaults)")
+	configPath := fs.String("config", "", "config file for cores and data_dir (default: discovered config, else built-in defaults)")
 	testURL := fs.String("url", defaultTestURL, "endpoint to request through the proxy")
-	timeout := fs.Duration("timeout", 15*time.Second, "time limit for the tunnel to come up and for the request")
+	timeout := fs.Duration("timeout", 15*time.Second, "time limit for each core to come up and for the request")
 	verbose := fs.Bool("v", false, "stream core logs to stderr")
+	var via viaFlags
+	fs.Var(&via, "via", "a hop to reach the link through, entry first (repeatable)")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: kudzu test [--url <url>] [--timeout 15s] [--config <path>] [-v] <proxy-link>")
+		fmt.Fprintln(os.Stderr, "usage: kudzu test [--via <link>]... [--url <url>] [--timeout 15s] [--config <path>] [-v] <proxy-link>")
 		fmt.Fprintln(os.Stderr, "")
-		fmt.Fprintln(os.Stderr, "Spawns a throwaway core on random loopback ports (separate from any running")
-		fmt.Fprintln(os.Stderr, "daemon) and requests --url through the link. Exits 0 if any HTTP response arrives.")
+		fmt.Fprintln(os.Stderr, "Spawns throwaway cores on random loopback ports (separate from any running")
+		fmt.Fprintln(os.Stderr, "daemon), chained through each --via link in order, and requests --url through")
+		fmt.Fprintln(os.Stderr, "the last link. Exits 0 if any HTTP response arrives.")
 		fmt.Fprintln(os.Stderr, "")
 		fs.PrintDefaults()
 	}
@@ -47,20 +57,31 @@ func testCmd(args []string) {
 		fs.Usage()
 		os.Exit(2)
 	}
-	os.Exit(runTest(fs.Arg(0), *configPath, *testURL, *timeout, *verbose))
+	if len(via)+1 > config.MaxHops {
+		fmt.Fprintf(os.Stderr, "FAIL at most %d hops\n", config.MaxHops)
+		os.Exit(2)
+	}
+	os.Exit(runTest(append(via, fs.Arg(0)), *configPath, *testURL, *timeout, *verbose))
 }
 
 // runTest returns the process exit code; it is split from testCmd so deferred
 // cleanup of the spawned cores runs before os.Exit.
-func runTest(rawLink, configPath, testURL string, timeout time.Duration, verbose bool) int {
+func runTest(rawLinks []string, configPath, testURL string, timeout time.Duration, verbose bool) int {
 	fail := func(format string, a ...any) int {
 		fmt.Fprintf(os.Stderr, "FAIL "+format+"\n", a...)
+		if !verbose {
+			fmt.Fprintln(os.Stderr, "     (run with -v for core logs)")
+		}
 		return 1
 	}
 
-	l, err := link.ParseLink(rawLink)
-	if err != nil {
-		return fail("parse link: %v", err)
+	var chain []*link.ProxyLink
+	for _, raw := range rawLinks {
+		l, err := link.ParseLink(raw)
+		if err != nil {
+			return fail("parse link: %v", err)
+		}
+		chain = append(chain, l)
 	}
 	if u, err := url.Parse(testURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return fail("--url must be an http(s) URL: %q", testURL)
@@ -83,84 +104,62 @@ func runTest(rawLink, configPath, testURL string, timeout time.Duration, verbose
 	if err != nil {
 		return fail("cores: %v", err)
 	}
-	xrayBin, err := cat.Binary(cfg.DataDir, "xray")
-	if err != nil {
-		return fail("xray binary: %v", err)
-	}
-
-	fmt.Printf("link    %s\n", describeLink(l))
-	fmt.Printf("url     %s\n", testURL)
-
-	// Helper-backed links (tt://) get their own client on a private port.
-	var localPort xray.LocalPortFunc
-	if l.Protocol == "tt" {
-		ttBin, err := cat.Binary(cfg.DataDir, "trusttunnel")
-		if err != nil {
-			return fail("trusttunnel binary: %v", err)
-		}
-		ttPort, err := netutil.FreePort()
-		if err != nil {
-			return fail("allocate port: %v", err)
-		}
-		ttCfg, err := trusttunnel.RenderConfig(l, net.JoinHostPort("127.0.0.1", strconv.Itoa(ttPort)), cfg.LogLevel)
-		if err != nil {
-			return fail("%v", err)
-		}
-		var logw io.Writer
-		if verbose {
-			logw = os.Stderr
-		} else {
-			logw = io.Discard
-		}
-		tt, err := trusttunnel.Start(ttBin, ttCfg, logw)
-		if err != nil {
-			return fail("%v", err)
-		}
-		defer tt.Stop()
-
-		start := time.Now()
-		select {
-		case <-tt.Ready():
-			fmt.Printf("tunnel  trusttunnel connected in %s\n", ms(time.Since(start)))
-		case <-tt.Done():
-			return fail("trusttunnel_client exited (%v)%s", tt.ExitErr(), formatTail(tt.Tail()))
-		case <-time.After(timeout):
-			return fail("trusttunnel_client did not connect within %s%s", timeout, formatTail(tt.Tail()))
-		case <-ctx.Done():
-			return fail("interrupted")
-		}
-		localPort = func(*link.ProxyLink) (int, bool) { return ttPort, true }
-	}
-
-	httpPort, err := netutil.FreePort()
-	if err != nil {
-		return fail("allocate port: %v", err)
-	}
-	xcfg, err := xray.BuildTest(l, httpPort, localPort, cfg.LogLevel)
-	if err != nil {
-		return fail("build xray config: %v", err)
-	}
-	xlog := &tailWriter{max: 4096}
-	var xlogw io.Writer = xlog
-	if verbose {
-		xlogw = os.Stderr
-	}
-	xs, err := xray.StartStandalone(xrayBin, xcfg, xlogw)
+	dataDir, _ := filepath.Abs(cfg.DataDir)
+	runtimeDir, err := os.MkdirTemp("", "kudzu-test-")
 	if err != nil {
 		return fail("%v", err)
 	}
-	defer xs.Stop()
+	defer os.RemoveAll(runtimeDir)
+	key := make([]byte, 32)
+	rand.Read(key)
 
-	if err := netutil.WaitPort(httpPort, 5*time.Second); err != nil {
-		select {
-		case <-xs.Done():
-			return fail("xray exited at startup%s", formatTail(xlog.lines()))
-		default:
+	r := router.New(0)
+	defer r.Close()
+	for i, l := range chain {
+		fmt.Printf("hop %d   %s\n", i, describeLink(l))
+		ob, err := l.Outbound()
+		if err != nil {
+			return fail("hop %d: %v", i, err)
 		}
-		return fail("xray inbound not ready: %v%s", err, formatTail(xlog.lines()))
+		placed, err := cat.Place(ob)
+		if err != nil {
+			return fail("hop %d: %v", i, err)
+		}
+		if i > 0 {
+			host, port := placed.Server()
+			rp, err := r.Relay(fmt.Sprintf("relay-%d", i), fmt.Sprintf("hop-%d", i-1), router.Addr{Host: host, Port: port})
+			if err != nil {
+				return fail("hop %d relay: %v", i, err)
+			}
+			placed = placed.Relayed(rp)
+		}
+		core := placed.Entry.Name
+		bin, err := cat.Binary(cfg.DataDir, core)
+		if err != nil {
+			return fail("%s binary: %v", core, err)
+		}
+		start := time.Now()
+		uctx, cancel := context.WithTimeout(ctx, timeout)
+		u, err := coreunit.Start(uctx, coreunit.Spec{
+			Name: fmt.Sprintf("hop-%d", i), Placed: placed, Binary: bin, Key: key,
+			RuntimeDir: runtimeDir, AssetDir: filepath.Join(dataDir, "cores", core, "assets"),
+		})
+		cancel()
+		if err != nil {
+			return fail("hop %d: %v", i, err)
+		}
+		defer u.Stop()
+		fmt.Printf("        %s ready in %s\n", core, ms(time.Since(start)))
+		if err := r.Flip(fmt.Sprintf("hop-%d", i), u.Target()); err != nil {
+			return fail("hop %d: %v", i, err)
+		}
+		if i == len(chain)-1 {
+			r.Flip(router.Exit, u.Target())
+		}
 	}
+	fmt.Printf("url     %s\n", testURL)
 
-	res, err := requestThrough(ctx, httpPort, testURL, timeout)
+	res, err := requestThrough(ctx, r, testURL, timeout)
 	if err != nil {
 		return fail("request: %v", err)
 	}
@@ -174,7 +173,7 @@ func runTest(rawLink, configPath, testURL string, timeout time.Duration, verbose
 	return 0
 }
 
-// loadTestConfig loads the config only for binary paths and versions; it is not
+// loadTestConfig loads the config only for cores and data_dir; it is not
 // validated (a test doesn't need subscriptions) and nothing is written back.
 func loadTestConfig(path string) (*config.Config, error) {
 	if path == "" {
@@ -205,14 +204,21 @@ type testResult struct {
 	tls, ttfb, total time.Duration
 }
 
-// requestThrough GETs target via the throwaway core's HTTP inbound. Any HTTP
-// response counts as success, matching the daemon's liveness probe.
-func requestThrough(ctx context.Context, httpPort int, target string, timeout time.Duration) (*testResult, error) {
-	proxyURL := &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(httpPort))}
+// requestThrough GETs target through the chain's exit, whatever the
+// destination (a private one too). Any HTTP response counts as success,
+// matching the daemon's liveness probe.
+func requestThrough(ctx context.Context, r *router.Router, target string, timeout time.Duration) (*testResult, error) {
 	client := &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
-			Proxy:             http.ProxyURL(proxyURL),
+			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+				host, port, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				p, _ := strconv.Atoi(port)
+				return r.DialVia(ctx, router.Exit, router.Addr{Host: host, Port: uint16(p)})
+			},
 			DisableKeepAlives: true,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -251,38 +257,4 @@ func requestThrough(ctx context.Context, httpPort int, target string, timeout ti
 
 func ms(d time.Duration) string {
 	return d.Round(time.Millisecond).String()
-}
-
-func formatTail(lines []string) string {
-	if len(lines) == 0 {
-		return ""
-	}
-	return "\n  " + strings.Join(lines, "\n  ")
-}
-
-// tailWriter keeps the last max bytes written, for showing core output on failure.
-type tailWriter struct {
-	mu  sync.Mutex
-	max int
-	buf []byte
-}
-
-func (w *tailWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.buf = append(w.buf, p...)
-	if len(w.buf) > w.max {
-		w.buf = w.buf[len(w.buf)-w.max:]
-	}
-	return len(p), nil
-}
-
-func (w *tailWriter) lines() []string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	s := strings.TrimSpace(string(w.buf))
-	if s == "" {
-		return nil
-	}
-	return strings.Split(s, "\n")
 }

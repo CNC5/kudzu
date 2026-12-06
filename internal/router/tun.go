@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/netip"
 	"time"
 
@@ -19,23 +20,27 @@ const tunUDPIdle = time.Minute
 // ServeTUN creates the TUN device name (mtu 0 keeps the default) and routes
 // every TCP connection and UDP flow the host sends into it, in a userspace
 // network stack (tun2socks' gVisor netstack). Addressing the device and
-// bringing it up stay with the caller. The device lives until the router
-// closes, across every failover.
-func (r *Router) ServeTUN(name string, mtu uint32) error {
+// bringing it up stay with the caller. The device lives until the returned
+// closer (or the router) closes it, across every failover.
+func (r *Router) ServeTUN(name string, mtu uint32) (io.Closer, error) {
 	dev, err := tun.Open(name, mtu)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	s, err := core.CreateStack(&core.Config{LinkEndpoint: dev, TransportHandler: tunHandler{r}})
 	if err != nil {
 		dev.Close()
-		return fmt.Errorf("tun stack: %w", err)
+		return nil, fmt.Errorf("tun stack: %w", err)
 	}
-	return r.addCloser(onClose(func() error {
+	c := onClose(func() error {
 		s.Close()
 		s.Wait()
 		return nil
-	}))
+	})
+	if err := r.addCloser(c); err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 type tunHandler struct{ r *Router }

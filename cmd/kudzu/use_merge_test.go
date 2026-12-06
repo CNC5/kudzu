@@ -150,3 +150,21 @@ probe:
 		t.Errorf("empty probe should be omitted:\n%s", out)
 	}
 }
+
+// A merge keeps pools and chain exactly as written.
+func TestMergeKeepsPoolsAndChain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	orig := "pools:\n  exit:\n    links: [\"vless://a@h:1\"]\nchain: [exit]\n"
+	os.WriteFile(path, []byte(orig), 0o600)
+	cfg := loadForMerge(path)
+	if cfg.Pools.IsZero() || cfg.Chain.IsZero() {
+		t.Fatal("pools/chain not loaded")
+	}
+	out, err := marshalUseConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "pools:") || !strings.Contains(out, "chain:") || !strings.Contains(out, "vless://a@h:1") {
+		t.Fatalf("pools/chain lost:\n%s", out)
+	}
+}

@@ -3,7 +3,6 @@ package daemon
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -16,9 +15,7 @@ import (
 // control socket to `kudzu status`. It is built on the main loop and published
 // into an atomic pointer, so the control server never touches loop-owned state.
 type Status struct {
-	ActiveProxyIdx int         `json:"active_proxy_idx"`
-	ProxyCount     int         `json:"proxy_count"`
-	ActiveTag      string      `json:"active_tag"`
+	Hops           []HopStatus `json:"hops"`
 	Subscriptions  int         `json:"subscriptions"`
 	Links          int         `json:"links"`
 	ListenHTTP     string      `json:"listen_http"`
@@ -27,7 +24,6 @@ type Status struct {
 	Bridge         string      `json:"bridge"`
 	BridgeAttached bool        `json:"bridge_attached"`
 	DHCPLeases     []DHCPLease `json:"dhcp_leases,omitempty"`
-	XrayRunning    bool        `json:"xray_running"`
 	StartTime      time.Time   `json:"start_time"`
 	LastRefresh    time.Time   `json:"last_refresh"`
 	Uptime         string      `json:"uptime"`
@@ -39,11 +35,25 @@ type Status struct {
 	ProbeFailStreak int       `json:"probe_fail_streak"`
 }
 
+// HopStatus is one chain hop: its pool, the link it runs (Index of Size) and
+// the bytes through its core's ingress (for the exit hop, all traffic out).
+type HopStatus struct {
+	Pool  string `json:"pool"`
+	Index int    `json:"index"`
+	Size  int    `json:"size"`
+	Link  string `json:"link,omitempty"`
+	Core  string `json:"core,omitempty"`
+	Up    bool   `json:"up"`
+	Bytes struct {
+		Up   int64 `json:"up"`
+		Down int64 `json:"down"`
+	} `json:"bytes"`
+}
+
 // publishStatus snapshots the current daemon state into d.status. Must be called
 // from the main loop goroutine (the sole writer of proxyCount/lastRefresh/etc.).
 func (d *Daemon) publishStatus() {
 	c := d.config()
-	idx := int(d.activeProxyIdx.Load())
 	var tunName, bridgeName string
 	if t := c.Listeners.TUN; t.IsEnabled() {
 		tunName = t.Name
@@ -51,20 +61,35 @@ func (d *Daemon) publishStatus() {
 	if b := c.Listeners.Bridge; b.IsEnabled() {
 		bridgeName = b.Name
 	}
+	up := len(d.hops) > 0
+	hops := make([]HopStatus, len(d.hops))
+	for i, h := range d.hops {
+		hs := HopStatus{Pool: h.pool, Index: h.idx}
+		if p := d.pools[h.pool]; p != nil {
+			hs.Size = len(p.cands)
+		}
+		if h.cand != nil {
+			hs.Link = h.cand.link.Name
+		}
+		if h.unit != nil {
+			hs.Core, hs.Up = h.unit.Core(), true
+		} else {
+			up = false
+		}
+		hops[i] = hs
+	}
+	d.chainUp.Store(up)
 	s := &Status{
-		ActiveProxyIdx: idx,
-		ProxyCount:     int(d.proxyCount.Load()),
-		ActiveTag:      fmt.Sprintf("proxy-%d", idx),
-		Subscriptions:  len(c.Subscriptions),
-		Links:          len(c.Links),
-		ListenHTTP:     c.Listeners.HTTP.Addr(),
-		ListenSOCKS5:   c.Listeners.SOCKS.Addr(),
-		ListenTUN:      tunName,
-		Bridge:         bridgeName,
-		XrayRunning:    d.xraymgr.Running(),
-		StartTime:      d.startTime,
-		LastRefresh:    d.lastRefresh,
-		ProbeEnabled:   c.Probe.IsEnabled(),
+		Hops:          hops,
+		Subscriptions: len(c.Subscriptions),
+		Links:         len(c.Links),
+		ListenHTTP:    c.Listeners.HTTP.Addr(),
+		ListenSOCKS5:  c.Listeners.SOCKS.Addr(),
+		ListenTUN:     tunName,
+		Bridge:        bridgeName,
+		StartTime:     d.startTime,
+		LastRefresh:   d.lastRefresh,
+		ProbeEnabled:  c.Probe.IsEnabled(),
 	}
 	d.status.Store(s)
 }
@@ -115,6 +140,15 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	// Copy so the live Uptime computation doesn't mutate the shared snapshot.
 	out := *s
+	out.Hops = append([]HopStatus(nil), s.Hops...)
+	// Byte counts move constantly; read them live.
+	if len(out.Hops) > 0 {
+		cn := d.rt.Counters()
+		for i := range out.Hops {
+			t := cn.Targets[hopTarget(i)]
+			out.Hops[i].Bytes.Up, out.Hops[i].Bytes.Down = t.Up, t.Down
+		}
+	}
 	out.Uptime = time.Since(s.StartTime).Round(time.Second).String()
 	// Leases change far more often than the snapshot is republished.
 	out.DHCPLeases = d.dhcpLeases()

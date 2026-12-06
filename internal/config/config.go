@@ -16,17 +16,19 @@ import (
 )
 
 type Config struct {
-	Cores                CoresConfig          `yaml:"cores,omitempty"`
-	Listeners            ListenersConfig      `yaml:"listeners"`
-	Subscriptions        []SubscriptionConfig `yaml:"subscriptions"`
-	Links                []string             `yaml:"links,omitempty"`
-	RefreshInterval      time.Duration        `yaml:"refresh_interval"`
-	CacheFile            string               `yaml:"cache_file"`
-	StallDetectionWindow int                  `yaml:"stall_detection_window"`
-	LogLevel             string               `yaml:"log_level"`
-	DataDir              string               `yaml:"data_dir"`
-	ControlSocket        string               `yaml:"control_socket,omitempty"`
-	Probe                ProbeConfig          `yaml:"probe"`
+	Cores                CoresConfig           `yaml:"cores,omitempty"`
+	Listeners            ListenersConfig       `yaml:"listeners"`
+	Subscriptions        []SubscriptionConfig  `yaml:"subscriptions"`
+	Links                []string              `yaml:"links,omitempty"`
+	Pools                map[string]PoolConfig `yaml:"pools,omitempty"`
+	Chain                []string              `yaml:"chain,omitempty"`
+	RefreshInterval      time.Duration         `yaml:"refresh_interval"`
+	CacheFile            string                `yaml:"cache_file"`
+	StallDetectionWindow int                   `yaml:"stall_detection_window"`
+	LogLevel             string                `yaml:"log_level"`
+	DataDir              string                `yaml:"data_dir"`
+	ControlSocket        string                `yaml:"control_socket,omitempty"`
+	Probe                ProbeConfig           `yaml:"probe"`
 }
 
 // CoresConfig selects the proxy cores. The defaults (xray, trusttunnel) are
@@ -158,7 +160,7 @@ func (d *DHCPConfig) ParseReservations() (map[string]net.IP, error) {
 }
 
 // ProbeConfig configures the active liveness probe. The probe drives synthetic
-// traffic through the active proxy shaped like real web browsing: bursts of a few
+// traffic through the chain shaped like real web browsing: bursts of a few
 // requests (fast intra-page frequency) separated by long, heavy-tailed think-time
 // gaps (slow inter-page frequency). It stays silent while real user traffic flows
 // and triggers failover after FailureThreshold consecutive failed requests.
@@ -181,6 +183,105 @@ func (p ProbeConfig) IsEnabled() bool { return p.Enabled == nil || *p.Enabled }
 
 // IsEnabled reports whether the tun listener is configured and not switched off.
 func (t *TUNConfig) IsEnabled() bool { return t != nil && (t.Enabled == nil || *t.Enabled) }
+
+// PoolConfig is one named failover group of links: a chain hop draws its
+// proxy from a pool and fails over within it.
+type PoolConfig struct {
+	// Subscriptions name entries of the top-level subscriptions list.
+	Subscriptions []string `yaml:"subscriptions,omitempty"`
+	Links         []string `yaml:"links,omitempty"`
+	// Filter applies to the pool's subscription links after each
+	// subscription's own filter; its standalone links are kept as given.
+	Filter *filter.Filter `yaml:"filter,omitempty"`
+}
+
+// DefaultPool is the implicit pool holding every subscription and link when
+// no pools are configured.
+const DefaultPool = "default"
+
+// MaxHops bounds a chain.
+const MaxHops = 8
+
+// ResolvedPools returns the pools and the chain the daemon runs: the
+// configured ones, or (with no pools) a single DefaultPool holding every
+// subscription and link, alone in the chain.
+func (c *Config) ResolvedPools() (map[string]PoolConfig, []string) {
+	if len(c.Pools) > 0 {
+		return c.Pools, c.Chain
+	}
+	p := PoolConfig{Links: c.Links}
+	for _, s := range c.Subscriptions {
+		p.Subscriptions = append(p.Subscriptions, s.Name)
+	}
+	return map[string]PoolConfig{DefaultPool: p}, []string{DefaultPool}
+}
+
+// PoolSubscriptions returns the subscription configs pool p names.
+func (c *Config) PoolSubscriptions(p PoolConfig) []SubscriptionConfig {
+	var out []SubscriptionConfig
+	for _, name := range p.Subscriptions {
+		for _, s := range c.Subscriptions {
+			if s.Name == name {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func (c *Config) validatePools() error {
+	if len(c.Pools) == 0 {
+		if len(c.Chain) > 0 && !(len(c.Chain) == 1 && c.Chain[0] == DefaultPool) {
+			return fmt.Errorf("chain names pools, but no pools are configured")
+		}
+		return nil
+	}
+	if len(c.Links) > 0 {
+		return fmt.Errorf("links: with pools configured, standalone links go in a pool's links")
+	}
+	if len(c.Chain) == 0 {
+		return fmt.Errorf("chain: required when pools are configured (hop order, entry first)")
+	}
+	if len(c.Chain) > MaxHops {
+		return fmt.Errorf("chain: %d hops, at most %d", len(c.Chain), MaxHops)
+	}
+	subs := map[string]bool{}
+	for i, s := range c.Subscriptions {
+		if s.Name == "" {
+			return fmt.Errorf("subscriptions[%d]: name is required when pools are configured", i)
+		}
+		if subs[s.Name] {
+			return fmt.Errorf("subscriptions: name %q used twice", s.Name)
+		}
+		subs[s.Name] = true
+	}
+	used := map[string]bool{}
+	for name, p := range c.Pools {
+		if len(p.Subscriptions) == 0 && len(p.Links) == 0 {
+			return fmt.Errorf("pools.%s: needs subscriptions or links", name)
+		}
+		for _, s := range p.Subscriptions {
+			if !subs[s] {
+				return fmt.Errorf("pools.%s: no subscription named %q", name, s)
+			}
+			used[s] = true
+		}
+		if err := p.Filter.Validate(); err != nil {
+			return fmt.Errorf("pools.%s filter: %w", name, err)
+		}
+	}
+	for s := range subs {
+		if !used[s] {
+			return fmt.Errorf("subscriptions: %q is in no pool", s)
+		}
+	}
+	for i, name := range c.Chain {
+		if _, ok := c.Pools[name]; !ok {
+			return fmt.Errorf("chain[%d]: no pool named %q", i, name)
+		}
+	}
+	return nil
+}
 
 type SubscriptionConfig struct {
 	URL       string            `yaml:"url"`
@@ -269,7 +370,11 @@ func (p *ProbeConfig) defaults() {
 }
 
 func (c *Config) Validate() error {
-	if len(c.Subscriptions) == 0 && len(c.Links) == 0 {
+	poolLinks := 0
+	for _, p := range c.Pools {
+		poolLinks += len(p.Links)
+	}
+	if len(c.Subscriptions) == 0 && len(c.Links) == 0 && poolLinks == 0 {
 		return fmt.Errorf("at least one subscription or link is required")
 	}
 	l := c.Listeners
@@ -308,6 +413,9 @@ func (c *Config) Validate() error {
 		if err := sub.Filter.Validate(); err != nil {
 			return fmt.Errorf("subscription %q filter: %w", sub.Name, err)
 		}
+	}
+	if err := c.validatePools(); err != nil {
+		return err
 	}
 	if err := c.Probe.validate(); err != nil {
 		return fmt.Errorf("probe: %w", err)

@@ -78,6 +78,7 @@ func useCmd(args []string) {
 
 	// File path: merge into an existing config, preserving its settings.
 	cfg := loadForMerge(outPath)
+	refuseWithPools(cfg, outPath)
 	cfg.backfillDefaults(outPath)
 	addEntry(cfg, sub, input, isSub)
 
@@ -111,6 +112,7 @@ func useInteractive(url, outPath string) {
 	sub.Filter = filt
 
 	cfg := loadForMerge(outPath)
+	refuseWithPools(cfg, outPath)
 	cfg.backfillDefaults(outPath)
 	mergeSubscription(cfg, sub)
 
@@ -157,12 +159,16 @@ func defaultSubscription(url string) config.SubscriptionConfig {
 // carries every config field with omitempty on optionals so merged output stays
 // clean, and round-trips refresh_interval as a string to sidestep time.Duration
 // YAML handling. Blocks `use` never edits (probe) are kept as raw YAML nodes so
-// a merge writes them back exactly as the user wrote them.
+// a merge writes them back exactly as the user wrote them (pools and chain
+// too: `use` refuses to merge into a config that has pools, see
+// refuseWithPools).
 type useConfigFile struct {
 	Cores                yaml.Node                   `yaml:"cores,omitempty"`
 	Listeners            yaml.Node                   `yaml:"listeners,omitempty"`
 	Subscriptions        []config.SubscriptionConfig `yaml:"subscriptions,omitempty"`
 	Links                []string                    `yaml:"links,omitempty"`
+	Pools                yaml.Node                   `yaml:"pools,omitempty"`
+	Chain                yaml.Node                   `yaml:"chain,omitempty"`
 	RefreshInterval      string                      `yaml:"refresh_interval,omitempty"`
 	CacheFile            string                      `yaml:"cache_file,omitempty"`
 	StallDetectionWindow int                         `yaml:"stall_detection_window,omitempty"`
@@ -211,6 +217,18 @@ func loadForMerge(outPath string) *useConfigFile {
 		return &useConfigFile{}
 	}
 	return &cfg
+}
+
+// refuseWithPools exits when the config defines pools: `use` adds to the
+// implicit default pool (top-level subscriptions and links), which a config
+// with pools does not have, and which pool a new entry belongs in is the
+// operator's call.
+func refuseWithPools(cfg *useConfigFile, outPath string) {
+	if cfg.Pools.IsZero() {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "error: %s defines pools; add the subscription or link to a pool by hand (see `kudzu explain pools`)\n", outPath)
+	os.Exit(1)
 }
 
 func addEntry(cfg *useConfigFile, sub *config.SubscriptionConfig, rawLink string, isSub bool) {

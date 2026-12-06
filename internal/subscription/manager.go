@@ -3,46 +3,65 @@ package subscription
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"io"
 	"kudzu/internal/config"
-	"kudzu/internal/fsutil"
+	"kudzu/internal/filter"
 	"kudzu/internal/link"
 	"log/slog"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
 )
 
+// Manager holds one pool's links: its subscriptions' (fetched, filtered,
+// cached) and its standalone ones.
 type Manager struct {
+	pool       string
 	subs       []config.SubscriptionConfig
-	cacheFile  string
+	filter     *filter.Filter
+	store      *Store
 	client     *http.Client
 	mu         sync.RWMutex
 	links      []*link.ProxyLink
-	extraLinks []*link.ProxyLink // from config.Links, always included
+	extraLinks []*link.ProxyLink // the pool's standalone links, always included
 }
 
-type Cache struct {
-	FetchedAt time.Time `json:"fetched_at"`
-	Links     []string  `json:"links"`
-}
-
-func New(subs []config.SubscriptionConfig, cacheFile string, links []string) *Manager {
+// New returns the manager for pool, seeded from its cached links in store.
+// filter (nil for none) applies to subscription links after each
+// subscription's own filter.
+func New(pool string, subs []config.SubscriptionConfig, links []string, f *filter.Filter, store *Store) *Manager {
 	m := &Manager{
+		pool:       pool,
 		subs:       subs,
-		cacheFile:  cacheFile,
+		filter:     f,
+		store:      store,
 		client:     &http.Client{Timeout: 30 * time.Second},
 		extraLinks: link.ParseLinks(links),
 	}
-	m.links = m.extraLinks
-	if err := m.loadCache(); err != nil {
-		slog.Debug("no subscription cache loaded", "err", err)
+	if raws, at, ok := store.Links(pool); ok {
+		m.links = m.keep(link.ParseLinks(raws))
+		slog.Info("loaded subscription cache", "pool", pool, "count", len(m.links), "age", time.Since(at).Round(time.Minute))
 	}
 	return m
+}
+
+// keep applies the pool filter.
+func (m *Manager) keep(links []*link.ProxyLink) []*link.ProxyLink {
+	if m.filter == nil {
+		return links
+	}
+	kept := links[:0:0]
+	for _, l := range links {
+		if m.filter.Match(l) {
+			kept = append(kept, l)
+		}
+	}
+	if dropped := len(links) - len(kept); dropped > 0 {
+		slog.Info("pool filter dropped links", "pool", m.pool, "kept", len(kept), "dropped", dropped)
+	}
+	return kept
 }
 
 func (m *Manager) Current() []*link.ProxyLink {
@@ -73,11 +92,11 @@ func (m *Manager) Refresh(ctx context.Context) ([]*link.ProxyLink, error) {
 	var errs []string
 	for i, r := range results {
 		if r.err != nil {
-			slog.Warn("subscription fetch failed", "name", m.subs[i].Name, "err", r.err)
+			slog.Warn("subscription fetch failed", "pool", m.pool, "name", m.subs[i].Name, "err", r.err)
 			errs = append(errs, r.err.Error())
 			continue
 		}
-		slog.Info("subscription fetched", "name", m.subs[i].Name, "count", len(r.links))
+		slog.Info("subscription fetched", "pool", m.pool, "name", m.subs[i].Name, "count", len(r.links))
 		for _, l := range r.links {
 			key := l.Key()
 			if !seen[key] {
@@ -91,16 +110,20 @@ func (m *Manager) Refresh(ctx context.Context) ([]*link.ProxyLink, error) {
 		return nil, fmt.Errorf("all subscriptions failed: %s", strings.Join(errs, "; "))
 	}
 
-	combined := mergeWithExtra(m.extraLinks, merged)
-
 	if len(merged) > 0 {
-		if err := m.saveCache(merged); err != nil {
+		raws := make([]string, len(merged))
+		for i, l := range merged {
+			raws[i] = l.Raw
+		}
+		if err := m.store.Save(m.pool, raws); err != nil {
 			slog.Warn("failed to save subscription cache", "err", err)
 		}
+		merged = m.keep(merged)
 		m.mu.Lock()
 		m.links = merged
 		m.mu.Unlock()
 	}
+	combined := mergeWithExtra(m.extraLinks, merged)
 
 	return combined, nil
 }
@@ -194,36 +217,6 @@ func decode(body []byte) []*link.ProxyLink {
 		}
 	}
 	return link.ParseLinks(splitLines(string(body)))
-}
-
-func (m *Manager) loadCache() error {
-	data, err := os.ReadFile(m.cacheFile)
-	if err != nil {
-		return err
-	}
-	var c Cache
-	if err := json.Unmarshal(data, &c); err != nil {
-		return err
-	}
-	links := link.ParseLinks(c.Links)
-	m.mu.Lock()
-	m.links = links
-	m.mu.Unlock()
-	slog.Info("loaded subscription cache", "count", len(links), "age", time.Since(c.FetchedAt).Round(time.Minute))
-	return nil
-}
-
-func (m *Manager) saveCache(links []*link.ProxyLink) error {
-	raws := make([]string, 0, len(links))
-	for _, l := range links {
-		raws = append(raws, l.Raw)
-	}
-	c := Cache{FetchedAt: time.Now(), Links: raws}
-	data, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return err
-	}
-	return fsutil.WriteFileAtomic(m.cacheFile, data, 0o600)
 }
 
 func splitLines(s string) []string {

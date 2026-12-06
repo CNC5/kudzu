@@ -437,3 +437,76 @@ func TestSessionUntracks(t *testing.T) {
 		t.Fatalf("%d flows still tracked", n)
 	}
 }
+
+// A user flow the core closes without a byte back is dead; one that got a
+// reply is not.
+func TestExitFlowOutcomes(t *testing.T) {
+	r := New(0)
+	defer r.Close()
+	f := newFakeIngress(t)
+	r.Flip(Exit, f.target())
+	echo := echoServer(t)
+	c, err := r.Dial(context.Background(), User, Addr{Host: "localhost", Port: echo.Port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip(t, c, "ok")
+	c.Close()
+
+	// A server that accepts and hangs up: the ingress connects, then EOF.
+	ln := listen(t)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	defer ln.Close()
+	d, err := r.Dial(context.Background(), User, Addr{Host: "localhost", Port: uint16(ln.Addr().(*net.TCPAddr).Port)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Write([]byte("GET / HTTP/1.0\r\n\r\n"))
+	d.SetReadDeadline(time.Now().Add(5 * time.Second))
+	io.Copy(io.Discard, d)
+	d.Close()
+
+	// Probe flows never count.
+	p, _ := r.Dial(context.Background(), Probe, Addr{Host: "localhost", Port: echo.Port})
+	p.Write([]byte("x"))
+	p.Close()
+
+	if cn := r.Counters(); cn.ExitOK != 1 || cn.ExitDead != 1 {
+		t.Fatalf("ok=%d dead=%d", cn.ExitOK, cn.ExitDead)
+	}
+}
+
+// A core that refuses the credential fails the flow instead of hanging.
+func TestTargetRefusesCredential(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, 512)
+		c.Read(buf)
+		c.Write([]byte{5, 2, 1, 1})
+	}()
+	r := New(0)
+	defer r.Close()
+	r.Flip(Exit, &Target{Addr: ln.Addr().(*net.TCPAddr).AddrPort(), User: "u", Password: "bad"})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := r.Dial(ctx, User, Addr{Host: "example.com", Port: 443}); err == nil || !strings.Contains(err.Error(), "credential") {
+		t.Fatalf("dial: %v", err)
+	}
+}

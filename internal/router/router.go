@@ -54,6 +54,12 @@ type Counters struct {
 	// Targets are the bytes through each target (Exit, and every relay's
 	// upstream), keyed by target name.
 	Targets map[string]Traffic
+	// ExitOK counts user flows through the exit that got a byte back;
+	// ExitDead those that failed to open or closed having sent but never
+	// received anything. A core answers a dead server by closing the flow,
+	// which the byte counts alone (bytes to the core) cannot tell from a
+	// short request.
+	ExitOK, ExitDead int64
 }
 
 // Traffic is one direction pair of a target.
@@ -70,6 +76,7 @@ type Router struct {
 	closed  bool
 
 	userUp, userDown, probeUp, probeDown atomic.Int64
+	exitOK, exitDead                     atomic.Int64
 }
 
 // target is one named destination for flows: a core's ingress, swapped
@@ -174,6 +181,7 @@ func (r *Router) Counters() Counters {
 	c := Counters{
 		UserUp: r.userUp.Load(), UserDown: r.userDown.Load(),
 		ProbeUp: r.probeUp.Load(), ProbeDown: r.probeDown.Load(),
+		ExitOK: r.exitOK.Load(), ExitDead: r.exitDead.Load(),
 		Targets: map[string]Traffic{},
 	}
 	r.mu.Lock()
@@ -205,10 +213,24 @@ func (r *Router) Dial(ctx context.Context, cl Class, dst Addr) (net.Conn, error)
 	}
 	c, err := r.DialVia(ctx, Exit, dst)
 	if err != nil {
+		if cl == User && !errors.Is(err, ErrNoTarget) && !errors.Is(err, net.ErrClosed) {
+			r.exitDead.Add(1)
+		}
 		return nil, err
 	}
 	cc := c.(*countConn)
 	cc.up, cc.down = append(cc.up, up), append(cc.down, down)
+	if cl == User {
+		untrack := cc.onClose
+		cc.onClose = func() {
+			untrack()
+			if cc.got.Load() {
+				r.exitOK.Add(1)
+			} else if cc.sent.Load() {
+				r.exitDead.Add(1)
+			}
+		}
+	}
 	return cc, nil
 }
 
@@ -302,12 +324,17 @@ func isPrivate(host string) bool {
 type countConn struct {
 	net.Conn
 	up, down []*atomic.Int64
-	once     sync.Once
-	onClose  func()
+	// sent and got are whether any byte went each way.
+	sent, got atomic.Bool
+	once      sync.Once
+	onClose   func()
 }
 
 func (c *countConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.got.Store(true)
+	}
 	for _, x := range c.down {
 		x.Add(int64(n))
 	}
@@ -316,6 +343,9 @@ func (c *countConn) Read(p []byte) (int, error) {
 
 func (c *countConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.sent.Store(true)
+	}
 	for _, x := range c.up {
 		x.Add(int64(n))
 	}

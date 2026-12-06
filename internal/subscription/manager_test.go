@@ -5,11 +5,13 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 
 	"kudzu/internal/config"
 	"kudzu/internal/filter"
+	"kudzu/internal/link"
 )
 
 const sampleLinks = "vless://11111111-1111-1111-1111-111111111111@us1.example:443?security=tls#US-01\n" +
@@ -49,7 +51,7 @@ func TestRefreshAppliesFilter(t *testing.T) {
 		URL:    srv.URL,
 		Filter: &filter.Filter{Field: "name", Op: "prefix", Value: "US"},
 	}
-	m := New([]config.SubscriptionConfig{sub}, filepath.Join(t.TempDir(), "cache.json"), nil)
+	m := New("p", []config.SubscriptionConfig{sub}, nil, nil, OpenStore(filepath.Join(t.TempDir(), "cache.json")))
 
 	links, err := m.Refresh(context.Background())
 	if err != nil {
@@ -63,4 +65,48 @@ func TestRefreshAppliesFilter(t *testing.T) {
 			t.Errorf("unexpected link kept: %q", l.Name)
 		}
 	}
+}
+
+// Each pool caches its own links in the one file, the pool filter applies on
+// top of the subscription's, and a new manager starts from the cache.
+func TestPoolsShareCacheFile(t *testing.T) {
+	srv := serveSub(t, sampleLinks, true)
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "cache.json")
+	store := OpenStore(path)
+	sub := config.SubscriptionConfig{Name: "s", URL: srv.URL}
+	us := New("us", []config.SubscriptionConfig{sub}, []string{"trojan://pw@extra.example:443#EXTRA"}, &filter.Filter{Field: "name", Op: "prefix", Value: "US"}, store)
+	jp := New("jp", []config.SubscriptionConfig{sub}, nil, &filter.Filter{Field: "name", Op: "prefix", Value: "JP"}, store)
+	got, err := us.Refresh(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 || got[0].Name != "EXTRA" {
+		t.Fatalf("us = %v", names(got))
+	}
+	if _, err := jp.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	srv.Close()
+	again := OpenStore(path)
+	if l := New("jp", nil, nil, &filter.Filter{Field: "name", Op: "prefix", Value: "JP"}, again).Current(); len(l) != 1 || l[0].Name != "JP-01" {
+		t.Fatalf("jp from cache = %v", names(l))
+	}
+}
+
+func TestOldCacheFormatIgnored(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.json")
+	os.WriteFile(path, []byte(`{"fetched_at":"2026-01-01T00:00:00Z","links":["vless://a@b:1"]}`), 0o600)
+	if l := New("default", nil, nil, nil, OpenStore(path)).Current(); len(l) != 0 {
+		t.Fatalf("old cache loaded: %v", names(l))
+	}
+}
+
+func names(ls []*link.ProxyLink) []string {
+	var out []string
+	for _, l := range ls {
+		out = append(out, l.Name)
+	}
+	return out
 }

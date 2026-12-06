@@ -20,8 +20,8 @@ func TestHandleStatus(t *testing.T) {
 	}
 	d := New(cfg, "", "", nil)
 	d.startTime = time.Now().Add(-90 * time.Second)
-	d.proxyCount.Store(3)
-	d.activeProxyIdx.Store(1)
+	d.pools = map[string]*pool{"default": {name: "default", cands: make([]candidate, 3)}}
+	d.hops = []*hop{{i: 0, pool: "default", idx: 1}}
 	d.publishStatus()
 
 	rec := httptest.NewRecorder()
@@ -34,14 +34,11 @@ func TestHandleStatus(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &s); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if s.ProxyCount != 3 || s.ActiveProxyIdx != 1 || s.ActiveTag != "proxy-1" {
-		t.Errorf("unexpected proxy fields: %+v", s)
+	if len(s.Hops) != 1 || s.Hops[0].Size != 3 || s.Hops[0].Index != 1 || s.Hops[0].Up {
+		t.Errorf("unexpected hops: %+v", s.Hops)
 	}
 	if s.Subscriptions != 1 || s.Links != 1 {
 		t.Errorf("unexpected counts: subs=%d links=%d", s.Subscriptions, s.Links)
-	}
-	if s.XrayRunning {
-		t.Errorf("xray should report not running with no active process")
 	}
 	if s.Uptime == "" {
 		t.Errorf("uptime should be populated")

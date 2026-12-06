@@ -2,14 +2,16 @@ package daemon
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"log/slog"
 	"math"
 	"math/rand/v2"
+	"net"
 	"net/http"
-	"net/url"
+	"strconv"
 	"time"
+
+	"kudzu/internal/router"
 )
 
 // probeState is the last-probe snapshot published for the control socket.
@@ -47,23 +49,27 @@ var probeUserAgents = []string{
 	"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0",
 }
 
-// livenessProbe actively verifies the current proxy is alive by driving synthetic
-// browser-like traffic through the dedicated probe inbound. Timing mimics real web
+// livenessProbe actively verifies the chain is alive by driving synthetic
+// browser-like traffic through it end to end. Timing mimics real web
 // browsing (a two-timescale ON/OFF process) rather than a fixed beacon: short
 // bursts of requests separated by long, heavy-tailed think-time gaps. It stays
 // silent while genuine user traffic is flowing and triggers failover after
 // FailureThreshold consecutive failed requests.
 func (d *Daemon) livenessProbe(ctx context.Context, triggerFailover func()) {
 	pc := d.config().Probe
-	if !pc.IsEnabled() || d.probePort == 0 {
-		return
-	}
-
-	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", d.probePort))
 	client := &http.Client{
 		Timeout: pc.Timeout,
 		Transport: &http.Transport{
-			Proxy: http.ProxyURL(proxyURL),
+			// In-process through the router, counted as probe traffic so it
+			// never looks like user activity.
+			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+				host, port, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				p, _ := strconv.Atoi(port)
+				return d.rt.Dial(ctx, router.Probe, router.Addr{Host: host, Port: uint16(p)})
+			},
 		},
 		// Don't chase redirects; the first response already proves the tunnel and
 		// far side are reachable.
@@ -73,8 +79,8 @@ func (d *Daemon) livenessProbe(ctx context.Context, triggerFailover func()) {
 	}
 
 	var (
-		failStreak    int
-		prevActiveIdx = d.activeProxyIdx.Load()
+		failStreak int
+		prevGen    = d.exitGen.Load()
 	)
 
 	sleep := func(dur time.Duration) bool {
@@ -92,8 +98,7 @@ func (d *Daemon) livenessProbe(ctx context.Context, triggerFailover func()) {
 		// Re-read config each cycle so a hot-reload takes effect without a restart.
 		pc = d.config().Probe
 
-		// Honor a live disable. The probe-in inbound stays (re-enabling needs a
-		// restart), but we stop generating probe traffic.
+		// Honor a live disable.
 		if !pc.IsEnabled() {
 			if !sleep(30 * time.Second) {
 				return
@@ -106,16 +111,16 @@ func (d *Daemon) livenessProbe(ctx context.Context, triggerFailover func()) {
 			return
 		}
 
-		// Reset the failure streak when the active proxy changed under us so a fresh
+		// Reset the failure streak when the chain changed under us so a fresh
 		// link starts clean after a failover or reload.
-		if idx := d.activeProxyIdx.Load(); idx != prevActiveIdx {
-			prevActiveIdx = idx
+		if g := d.exitGen.Load(); g != prevGen {
+			prevGen = g
 			failStreak = 0
 		}
 
-		// Nothing to probe if there is no live proxy; the main loop handles the
-		// empty-subscription case on its own.
-		if d.proxyCount.Load() == 0 {
+		// Nothing to probe while a hop is down; the main loop is already
+		// working on it.
+		if !d.chainUp.Load() {
 			continue
 		}
 
@@ -152,7 +157,6 @@ func (d *Daemon) livenessProbe(ctx context.Context, triggerFailover func()) {
 			d.publishProbe(dest, false, now, failStreak)
 			if failStreak >= pc.FailureThreshold {
 				slog.Warn("liveness probe failing, triggering failover",
-					"tag", fmt.Sprintf("proxy-%d", d.activeProxyIdx.Load()),
 					"streak", failStreak, "dest", dest)
 				failStreak = 0
 				triggerFailover()

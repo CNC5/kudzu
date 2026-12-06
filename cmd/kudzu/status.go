@@ -17,9 +17,18 @@ import (
 // daemonStatus mirrors daemon.Status for decoding. Kept local so the CLI doesn't
 // import the daemon package.
 type daemonStatus struct {
-	ActiveProxyIdx int    `json:"active_proxy_idx"`
-	ProxyCount     int    `json:"proxy_count"`
-	ActiveTag      string `json:"active_tag"`
+	Hops []struct {
+		Pool  string `json:"pool"`
+		Index int    `json:"index"`
+		Size  int    `json:"size"`
+		Link  string `json:"link"`
+		Core  string `json:"core"`
+		Up    bool   `json:"up"`
+		Bytes struct {
+			Up   int64 `json:"up"`
+			Down int64 `json:"down"`
+		} `json:"bytes"`
+	} `json:"hops"`
 	Subscriptions  int    `json:"subscriptions"`
 	Links          int    `json:"links"`
 	ListenHTTP     string `json:"listen_http"`
@@ -33,7 +42,6 @@ type daemonStatus struct {
 		Expires  string `json:"expires"`
 		Hostname string `json:"hostname"`
 	} `json:"dhcp_leases"`
-	XrayRunning bool   `json:"xray_running"`
 	StartTime   string `json:"start_time"`
 	LastRefresh string `json:"last_refresh"`
 	Uptime      string `json:"uptime"`
@@ -102,12 +110,16 @@ func statusCmd(args []string) {
 }
 
 func printStatus(s daemonStatus) {
-	xray := "down"
-	if s.XrayRunning {
-		xray = "up"
+	fmt.Printf("chain:         %d hop(s)\n", len(s.Hops))
+	for i, h := range s.Hops {
+		var state string
+		if h.Up {
+			state = fmt.Sprintf("%s (%d of %d in %s) via %s, %s up / %s down", orOff(h.Link), h.Index+1, h.Size, h.Pool, h.Core, bytesHuman(h.Bytes.Up), bytesHuman(h.Bytes.Down))
+		} else {
+			state = fmt.Sprintf("down (pool %s, %d links)", h.Pool, h.Size)
+		}
+		fmt.Printf("  hop %d:       %s\n", i, state)
 	}
-	fmt.Printf("xray:          %s\n", xray)
-	fmt.Printf("active proxy:  %s (%d of %d)\n", s.ActiveTag, s.ActiveProxyIdx+1, s.ProxyCount)
 	fmt.Printf("subscriptions: %d\n", s.Subscriptions)
 	fmt.Printf("links:         %d\n", s.Links)
 	fmt.Printf("http:          %s\n", orOff(s.ListenHTTP))
@@ -171,6 +183,19 @@ func isConnRefused(err error) bool {
 		return true
 	}
 	return false
+}
+
+func bytesHuman(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
 func orOff(v string) string {

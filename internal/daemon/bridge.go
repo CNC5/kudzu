@@ -113,7 +113,7 @@ func (d *Daemon) reconcileBridge(ctx context.Context) {
 	d.bridgeSeal.Store(sl)
 
 	// The tun device may already exist (reload) or not yet (startup); either way
-	// the watcher keeps trying, and applyProxies attaches after configuring it.
+	// the watcher keeps trying, and reconcileListeners attaches after configuring it.
 	if err := sl.AttachTunnel(ctx); err != nil {
 		slog.Debug("tunnel not attached yet", "err", err)
 	}
