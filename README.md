@@ -1,12 +1,21 @@
 # kudzu
 
-Server-side daemon that manages xray-core as a failover outbound proxy client. See `CLAUDE.md` for architecture details.
+Server-side daemon that runs proxy cores (xray, AdGuard's trusttunnel_client, or
+any core described by a Core/CoreConfig manifest) as a failover outbound
+proxy client, optionally chaining several proxies. See `CLAUDE.md` for
+architecture details.
 
 ## Build
 
 ```sh
-make build
+make build            # ./kudzu; downloads verified core binaries on first run
+make build-bundled    # ./kudzu-bundled: the core binaries packed into the executable
 ```
+
+A bundled binary installs its cores without network access (they are still
+checked against the pinned SHA-256). Inspect one with `kudzu bundle ls --verify`.
+Don't strip it: the bundle sits after the ELF end. The Docker image ships the
+bundled binary.
 
 ## Publish
 
@@ -66,7 +75,44 @@ kudzu use "vless://uuid@host:443?security=tls#node"   # add a single link
 `use` merges into an existing config rather than replacing it: your listeners and
 other settings are preserved, and the new subscription/link is appended (deduped
 by URL). If a subscription URL already exists with different settings you're asked
-whether to replace it.
+whether to replace it. A config with `pools` (below) is edited by hand; `use`
+refuses to guess which pool a new entry belongs in.
+
+## Chains
+
+By default traffic leaves through one proxy, failing over across every link. To
+chain proxies, group links into pools and list them in hop order:
+
+```yaml
+pools:
+  entry: {subscriptions: [provider-a]}
+  exit:  {subscriptions: [provider-b]}
+chain: [entry, exit]
+```
+
+The entry hop dials its server directly; each later hop reaches its server through
+the hops before it, and traffic leaves from the last. Each hop fails over within
+its own pool: when traffic stops, kudzu probes the chain hop by hop and replaces
+only the hop that broke. Hops may run different cores. Try a chain before
+configuring it:
+
+```sh
+kudzu test --via 'tt://?...' 'vless://uuid@exit.example.com:443?security=tls#exit'
+```
+
+## Cores
+
+xray (vless, vmess, trojan, shadowsocks) and trusttunnel (`tt://`) are built in.
+Another core is a manifest away, with no code change:
+
+```yaml
+cores:
+  files: [/etc/kudzu/cores/sing-box.yaml]   # Core + CoreConfig documents
+  prefer: {vless: sing-box}                 # when several cores take a link type
+  binaries: {xray: /usr/local/bin/xray}     # run your own build (not digest-checked)
+```
+
+`kudzu explain cores` documents the keys.
 
 `bootstrap systemd`/`install` won't clobber an existing `/etc/kudzu/config.yaml`:
 on a terminal it prompts, non-interactively it keeps the current file. Pass
@@ -81,8 +127,8 @@ kudzu status          # human-readable summary
 kudzu status --json   # machine-readable snapshot
 ```
 
-Reports the active proxy, proxy count, whether xray is up, listen addresses,
-uptime, and last subscription refresh. The socket path defaults to
+Reports each chain hop (its pool, link, core and traffic), listen addresses,
+uptime, the liveness probe and the last subscription refresh. The socket path defaults to
 `/run/kudzu/kudzu.sock` (root) or `$XDG_RUNTIME_DIR/kudzu/kudzu.sock`, and can be
 overridden with `control_socket` in the config or `--socket`.
 

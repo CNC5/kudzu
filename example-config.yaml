@@ -22,13 +22,10 @@ listeners:
     listen: "127.0.0.1:8080"
   socks:
     listen: "127.0.0.1:1080"
-  # Optional TUN inbound (Linux, needs CAP_NET_ADMIN and the `ip` tool). Requires
-  # xray >= v26.1.13; earlier releases have no tun inbound. xray creates the
-  # device; kudzu assigns the address and brings it up.
-  # Routing the host's traffic into it (ip rule/route) is up to you; keep the proxy
-  # servers themselves out of that route or their traffic will loop.
-  # Failover restarts xray without a blue-green drain here (a tun name can't be
-  # shared), so expect a brief traffic interruption when the active proxy changes.
+  # Optional TUN inbound (Linux, needs CAP_NET_ADMIN and the `ip` tool). kudzu
+  # creates the device, assigns the address and brings it up; it stays up across
+  # failovers. Routing the host's traffic into it (ip rule/route) is up to you;
+  # keep the proxy servers themselves out of that route or their traffic will loop.
   # tun:
   #   name: tun0               # default tun0
   #   address: 10.0.0.1/24     # CIDR, default 10.0.0.1/24
@@ -43,9 +40,8 @@ listeners:
   # prohibit rule behind them so guests have NO connectivity (instead of leaking
   # out the host's uplink) whenever the tunnel is down. The seal is installed before
   # the bridge gets its address and is deliberately LEFT IN PLACE when kudzu exits;
-  # remove it with `kudzu unseal`. Which destinations guests may reach is decided by
-  # xray's routing: private ranges are sent `direct`, so guests can reach the host's
-  # LAN. Needs CAP_NET_ADMIN, CAP_NET_BIND_SERVICE and the `ip` and `nft` tools. If
+  # remove it with `kudzu unseal`. kudzu sends private destination ranges direct,
+  # guests' too, so guests can reach the host's LAN. Needs CAP_NET_ADMIN, CAP_NET_BIND_SERVICE and the `ip` and `nft` tools. If
   # Docker is present, DOCKER-USER accepts are added so its FORWARD drop does not
   # block the bridge. Docker keeps its own IPAM, so keep the dhcp range clear of the
   # network's --ip-range. Leases persist to <data_dir>/dhcp-leases.json.
@@ -104,14 +100,32 @@ subscriptions:
 #   - "vless://uuid@host:443?security=reality&sni=example.com&pbk=...#My server"
 #   - "tt://?AAECAQ92cG4uZXhhbXBsZS5jb20..."
 
+# Optional: proxy chains. Without `pools`, every subscription and link above is
+# one failover pool and traffic leaves through a single proxy. With pools, the
+# chain lists pools entry first: the entry hop dials its server directly, each
+# later hop reaches its server through the hops before it, and traffic leaves
+# from the last. Each hop fails over within its own pool (a dead entry is
+# replaced without touching the exit), and hops may use different cores (a tt
+# entry with a vless exit, say). With pools set, every subscription must be in a
+# pool and standalone links go in a pool's `links`. Test a chain first with
+#   kudzu test --via '<entry link>' '<exit link>'
+# pools:
+#   entry:
+#     subscriptions: [provider-a]
+#     filter: { field: name, op: contains, value: "DE" }   # after each subscription's own filter
+#   exit:
+#     subscriptions: [provider-b]
+#     links: ["vless://uuid@exit.example.com:443?security=tls#Exit"]
+# chain: [entry, exit]   # at most 8 hops
+
 refresh_interval: 6h
 cache_file: ./kudzu-cache.json
 data_dir: .
 
 stall_detection_window: 50
 
-# Active liveness probe. Drives synthetic browser-like traffic through the active
-# proxy to catch a dead link even while you are idle, and fails over after
+# Active liveness probe. Drives synthetic browser-like traffic through the chain
+# to catch a dead link even while you are idle, and fails over after
 # `failure_threshold` consecutive failed requests. Timing mimics real browsing (a
 # bursty ON/OFF process) instead of a fixed beacon, and it stays silent while your
 # own traffic is flowing, so it is not fingerprintable by DPI or timing analysis.
