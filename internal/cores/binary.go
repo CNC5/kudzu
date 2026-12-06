@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"kudzu/internal/bundle"
 )
 
 const (
@@ -91,7 +93,7 @@ func (a *Asset) binName(core string) string {
 }
 
 // Want is the sha256 the asset must have: the pin, else the published
-// digest.
+// digest (fetched from the bundle or the network).
 func (a *Asset) Want(ctx context.Context) (string, error) {
 	if a.Pin != "" {
 		return a.Pin, nil
@@ -139,8 +141,15 @@ func parseDigest(r io.Reader, format, assetName string) (string, error) {
 	return "", fmt.Errorf("no sha256 for %s in the %s digest", assetName, format)
 }
 
-// fetch opens url's body over https.
+// fetch opens url's body: from the active bundle when it carries url, else
+// over https.
 func fetch(ctx context.Context, url string, limit int64) (io.ReadCloser, error) {
+	if rc, ok, err := bundle.Fetch(url); ok || err != nil {
+		if err != nil {
+			return nil, fmt.Errorf("bundle: %s: %w", url, err)
+		}
+		return rc, nil
+	}
 	if !strings.HasPrefix(url, "https://") {
 		return nil, fmt.Errorf("fetch %s: not an https:// URL", url)
 	}
@@ -358,4 +367,52 @@ func removeStaleStages(root string) {
 			os.RemoveAll(filepath.Join(root, e.Name()))
 		}
 	}
+}
+
+// BundleCore downloads core name's asset (and digest file) for platform,
+// verifies and test-extracts it, and stores them in w under their URLs.
+func BundleCore(w *bundle.Writer, stage, platform, name string, spec *CoreSpec, manifest string) (bundle.CoreEntry, error) {
+	a, err := AssetFor(spec, platform)
+	if err != nil {
+		return bundle.CoreEntry{}, err
+	}
+	ctx := context.Background()
+	if a.DigestURL != "" {
+		// Carried even when pinned, so a cores.files manifest that drops
+		// the pin still installs offline.
+		rc, err := fetch(ctx, a.DigestURL, maxDigest)
+		if err != nil {
+			if a.Pin == "" {
+				return bundle.CoreEntry{}, err
+			}
+		} else {
+			_, err = w.Add(a.DigestURL, rc)
+			rc.Close()
+			if err != nil {
+				return bundle.CoreEntry{}, err
+			}
+		}
+	}
+	want, err := a.Want(ctx)
+	if err != nil {
+		return bundle.CoreEntry{}, err
+	}
+	asset, err := a.download(ctx, stage, want)
+	if err != nil {
+		return bundle.CoreEntry{}, err
+	}
+	defer os.Remove(asset)
+	if err := a.extract(asset, filepath.Join(stage, "extract-"+name)); err != nil {
+		return bundle.CoreEntry{}, fmt.Errorf("extract: %w", err)
+	}
+	os.Remove(filepath.Join(stage, "extract-"+name))
+	f, err := os.Open(asset)
+	if err != nil {
+		return bundle.CoreEntry{}, err
+	}
+	defer f.Close()
+	if _, err := w.Add(a.URL, f); err != nil {
+		return bundle.CoreEntry{}, err
+	}
+	return bundle.CoreEntry{Name: name, Version: spec.Version, Platform: platform, SHA256: want, AssetURL: a.URL, Manifest: manifest}, nil
 }

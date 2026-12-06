@@ -100,6 +100,9 @@ func runTest(rawLinks []string, configPath, testURL string, timeout time.Duratio
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	if err := useOwnBundle(); err != nil {
+		return fail("%v", err)
+	}
 	cat, err := cores.Load(cfg.Cores)
 	if err != nil {
 		return fail("cores: %v", err)

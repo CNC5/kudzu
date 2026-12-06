@@ -27,6 +27,8 @@ func main() {
 		bootstrapCmd(os.Args[2:])
 	case "runtime":
 		runtimeCmd(os.Args[2:])
+	case "bundle":
+		bundleCmd(os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n", os.Args[1])
 		usage()
@@ -42,8 +44,9 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  status             query a running daemon over its control socket")
 	fmt.Fprintln(os.Stderr, "  unseal             remove the bridge seal(s) left behind by a stopped daemon")
 	fmt.Fprintln(os.Stderr, "  use <url>          configure from subscription URL or proxy link")
-	fmt.Fprintln(os.Stderr, "  test <link>        test a proxy link through a throwaway core")
+	fmt.Fprintln(os.Stderr, "  test <link>        test a proxy link (or chain, with --via) through throwaway cores")
 	fmt.Fprintln(os.Stderr, "  explain [key]      document config keys, e.g. listeners.tun")
+	fmt.Fprintln(os.Stderr, "  bundle build|ls    pack the core binaries into this executable, or list them")
 	fmt.Fprintln(os.Stderr, "  bootstrap docker   configure Docker to use kudzu")
 	fmt.Fprintln(os.Stderr, "  bootstrap systemd  install binary, config, and systemd unit")
 	fmt.Fprintln(os.Stderr, "  bootstrap install  install everything (for installer container use)")

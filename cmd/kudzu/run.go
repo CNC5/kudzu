@@ -39,6 +39,10 @@ func runCmd(args []string) {
 		slog.Error("invalid config", "err", err)
 		os.Exit(1)
 	}
+	if err := useOwnBundle(); err != nil {
+		slog.Error("bundle", "err", err)
+		os.Exit(1)
+	}
 	cat, err := cores.Load(cfg.Cores)
 	if err != nil {
 		slog.Error("invalid cores", "err", err)

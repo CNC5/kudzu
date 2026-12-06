@@ -6,10 +6,15 @@ ifeq ($(TAG),)
 TAG := $(VERSION)
 endif
 
-.PHONY: build docker-build docker-push
+.PHONY: build build-bundled docker-build docker-push
 
 build:
 	go build -o kudzu ./cmd/kudzu
+
+# kudzu with the cores' release assets appended (see `kudzu bundle ls`).
+# Do not strip the result: the bundle sits past the ELF end.
+build-bundled: build
+	./kudzu bundle build -o kudzu-bundled
 
 docker-build:
 	docker buildx build --platform linux/amd64,linux/arm64 \
