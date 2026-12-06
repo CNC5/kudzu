@@ -159,12 +159,7 @@ func defaultSubscription(url string) config.SubscriptionConfig {
 // YAML handling. Blocks `use` never edits (probe) are kept as raw YAML nodes so
 // a merge writes them back exactly as the user wrote them.
 type useConfigFile struct {
-	XrayBinary           string                      `yaml:"xray_binary,omitempty"`
-	XrayVersion          string                      `yaml:"xray_version,omitempty"`
-	XraySHA256           string                      `yaml:"xray_sha256,omitempty"`
-	TrustTunnelBinary    string                      `yaml:"trusttunnel_binary,omitempty"`
-	TrustTunnelVersion   string                      `yaml:"trusttunnel_version,omitempty"`
-	TrustTunnelSHA256    string                      `yaml:"trusttunnel_sha256,omitempty"`
+	Cores                yaml.Node                   `yaml:"cores,omitempty"`
 	Listeners            yaml.Node                   `yaml:"listeners,omitempty"`
 	Subscriptions        []config.SubscriptionConfig `yaml:"subscriptions,omitempty"`
 	Links                []string                    `yaml:"links,omitempty"`
@@ -200,12 +195,6 @@ func (cfg *useConfigFile) backfillDefaults(outPath string) {
 	}
 	if cfg.LogLevel == "" {
 		cfg.LogLevel = "info"
-	}
-	if os.Getuid() == 0 && cfg.XrayBinary == "" {
-		cfg.XrayBinary = "/usr/local/bin/xray"
-	}
-	if os.Getuid() == 0 && cfg.TrustTunnelBinary == "" {
-		cfg.TrustTunnelBinary = "/usr/local/bin/trusttunnel_client"
 	}
 }
 

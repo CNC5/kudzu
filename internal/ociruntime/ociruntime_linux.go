@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"kudzu/internal/config"
+	"kudzu/internal/cores"
 	"kudzu/internal/netutil"
 	"kudzu/internal/xray"
 	"log"
@@ -763,8 +765,8 @@ func readRuntimeConf() (socks5Addr, xrayBinary string, err error) {
 		return "", "", err
 	}
 	var conf struct {
-		Socks5Addr string `json:"socks5_addr"`
-		XrayBinary string `json:"xray_binary"`
+		Socks5Addr  string `json:"socks5_addr"`
+		KudzuConfig string `json:"kudzu_config"`
 	}
 	if err := json.Unmarshal(data, &conf); err != nil {
 		return "", "", err
@@ -772,10 +774,33 @@ func readRuntimeConf() (socks5Addr, xrayBinary string, err error) {
 	if conf.Socks5Addr == "" {
 		return "", "", fmt.Errorf("socks5_addr not set in %s", runtimeConfPath)
 	}
-	if conf.XrayBinary == "" {
-		return "", "", fmt.Errorf("xray_binary not set in %s", runtimeConfPath)
+	if conf.KudzuConfig == "" {
+		return "", "", fmt.Errorf("kudzu_config not set in %s", runtimeConfPath)
 	}
-	return conf.Socks5Addr, conf.XrayBinary, nil
+	xrayBinary, err = sidecarXray(conf.KudzuConfig)
+	if err != nil {
+		return "", "", err
+	}
+	return conf.Socks5Addr, xrayBinary, nil
+}
+
+// sidecarXray resolves the xray the sidecar runs through the daemon's core
+// catalog, so it is the same verified (or operator-provided) executable. A
+// relative data_dir is the daemon's, which runs from the config's directory.
+func sidecarXray(configPath string) (string, error) {
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return "", fmt.Errorf("load %s: %w", configPath, err)
+	}
+	cat, err := cores.Load(cfg.Cores)
+	if err != nil {
+		return "", fmt.Errorf("cores: %w", err)
+	}
+	dataDir := cfg.DataDir
+	if !filepath.IsAbs(dataDir) {
+		dataDir = filepath.Join(filepath.Dir(configPath), dataDir)
+	}
+	return cat.Binary(dataDir, "xray")
 }
 
 func execRunc(args []string) {

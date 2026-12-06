@@ -69,7 +69,7 @@ func bridgeDaemon(t *testing.T, failNft bool) (*Daemon, *eventLog) {
 		t.Fatal(err)
 	}
 	log := &eventLog{}
-	d := New(cfg, "", "")
+	d := New(cfg, "", "", nil)
 	d.newSeal = func(s seal.Spec, dir string) *seal.Seal {
 		return seal.NewWithRunner(s, dir, &eventRunner{log: log, failNft: failNft})
 	}

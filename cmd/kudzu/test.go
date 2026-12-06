@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"kudzu/internal/config"
+	"kudzu/internal/cores"
 	"kudzu/internal/link"
 	"kudzu/internal/netutil"
 	"kudzu/internal/trusttunnel"
@@ -78,12 +79,13 @@ func runTest(rawLink, configPath, testURL string, timeout time.Duration, verbose
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if err := ensureBinary(cfg.XrayBinary, "xray", func() error {
-		xm := xray.NewManager(cfg.XrayBinary, cfg.XrayVersion)
-		xm.SetSHA256(cfg.XraySHA256)
-		return xm.EnsureBinary(ctx)
-	}); err != nil {
-		return fail("%v", err)
+	cat, err := cores.Load(cfg.Cores)
+	if err != nil {
+		return fail("cores: %v", err)
+	}
+	xrayBin, err := cat.Binary(cfg.DataDir, "xray")
+	if err != nil {
+		return fail("xray binary: %v", err)
 	}
 
 	fmt.Printf("link    %s\n", describeLink(l))
@@ -92,10 +94,9 @@ func runTest(rawLink, configPath, testURL string, timeout time.Duration, verbose
 	// Helper-backed links (tt://) get their own client on a private port.
 	var localPort xray.LocalPortFunc
 	if l.Protocol == "tt" {
-		if err := ensureBinary(cfg.TrustTunnelBinary, "trusttunnel_client", func() error {
-			return trusttunnel.EnsureBinary(ctx, cfg.TrustTunnelBinary, cfg.TrustTunnelVersion, cfg.TrustTunnelSHA256)
-		}); err != nil {
-			return fail("%v", err)
+		ttBin, err := cat.Binary(cfg.DataDir, "trusttunnel")
+		if err != nil {
+			return fail("trusttunnel binary: %v", err)
 		}
 		ttPort, err := netutil.FreePort()
 		if err != nil {
@@ -111,7 +112,7 @@ func runTest(rawLink, configPath, testURL string, timeout time.Duration, verbose
 		} else {
 			logw = io.Discard
 		}
-		tt, err := trusttunnel.Start(cfg.TrustTunnelBinary, ttCfg, logw)
+		tt, err := trusttunnel.Start(ttBin, ttCfg, logw)
 		if err != nil {
 			return fail("%v", err)
 		}
@@ -144,7 +145,7 @@ func runTest(rawLink, configPath, testURL string, timeout time.Duration, verbose
 	if verbose {
 		xlogw = os.Stderr
 	}
-	xs, err := xray.StartStandalone(cfg.XrayBinary, xcfg, xlogw)
+	xs, err := xray.StartStandalone(xrayBin, xcfg, xlogw)
 	if err != nil {
 		return fail("%v", err)
 	}
@@ -189,13 +190,6 @@ func loadTestConfig(path string) (*config.Config, error) {
 		return nil, fmt.Errorf("load config %s: %w", path, err)
 	}
 	return cfg, nil
-}
-
-func ensureBinary(path, name string, ensure func() error) error {
-	if _, err := os.Stat(path); err != nil {
-		fmt.Fprintf(os.Stderr, "%s not found at %s, downloading…\n", name, path)
-	}
-	return ensure()
 }
 
 func describeLink(l *link.ProxyLink) string {

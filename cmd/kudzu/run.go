@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"kudzu/internal/config"
+	"kudzu/internal/cores"
 	"kudzu/internal/daemon"
 	"log/slog"
 	"os"
@@ -38,6 +39,11 @@ func runCmd(args []string) {
 		slog.Error("invalid config", "err", err)
 		os.Exit(1)
 	}
+	cat, err := cores.Load(cfg.Cores)
+	if err != nil {
+		slog.Error("invalid cores", "err", err)
+		os.Exit(1)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -50,7 +56,7 @@ func runCmd(args []string) {
 		cancel()
 	}()
 
-	d := daemon.New(cfg, *configPath, cfg.ControlSocketPath())
+	d := daemon.New(cfg, *configPath, cfg.ControlSocketPath(), cat)
 	if err := d.Run(ctx); err != nil {
 		slog.Error("daemon error", "err", err)
 		os.Exit(1)

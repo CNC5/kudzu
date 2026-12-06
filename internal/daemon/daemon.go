@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"kudzu/internal/config"
+	"kudzu/internal/cores"
 	"kudzu/internal/dhcp"
 	"kudzu/internal/link"
 	"kudzu/internal/netutil"
@@ -26,6 +27,7 @@ type Daemon struct {
 	configPath      string
 	controlSocket   string
 	sub             *subscription.Manager
+	cores           *cores.Catalog
 	xraymgr         *xray.Manager
 	tt              *trusttunnel.Manager // trusttunnel_client processes backing tt:// outbounds
 	apiPort         int
@@ -54,19 +56,20 @@ type Daemon struct {
 	ensureBridge func(context.Context, *config.BridgeConfig) (bool, error)
 }
 
-func New(cfg *config.Config, configPath, controlSocket string) *Daemon {
+func New(cfg *config.Config, configPath, controlSocket string, cat *cores.Catalog) *Daemon {
 	d := &Daemon{
 		configPath:     configPath,
 		controlSocket:  controlSocket,
 		sub:            subscription.New(cfg.Subscriptions, cfg.CacheFile, cfg.Links),
-		xraymgr:        xray.NewManager(cfg.XrayBinary, cfg.XrayVersion),
-		tt:             trusttunnel.NewManager(cfg.TrustTunnelBinary, cfg.TrustTunnelVersion, cfg.LogLevel),
+		cores:          cat,
+		xraymgr:        xray.NewManager(),
 		reloadInterval: make(chan time.Duration, 1),
 		newSeal:        seal.New,
 		ensureBridge:   dhcp.EnsureBridge,
 	}
-	d.xraymgr.SetSHA256(cfg.XraySHA256)
-	d.tt.SetSHA256(cfg.TrustTunnelSHA256)
+	d.tt = trusttunnel.NewManager(func() (string, error) {
+		return d.cores.Binary(d.config().DataDir, "trusttunnel")
+	}, cfg.LogLevel)
 	d.cfg.Store(cfg)
 	return d
 }
@@ -79,9 +82,12 @@ func (d *Daemon) Run(ctx context.Context) error {
 	slog.Info("starting kudzu")
 	d.startTime = time.Now()
 
-	if err := d.xraymgr.EnsureBinary(ctx); err != nil {
-		return fmt.Errorf("ensure xray binary: %w", err)
+	slog.Info("cores", "catalog", d.cores.Describe())
+	xrayBin, err := d.cores.Binary(d.config().DataDir, "xray")
+	if err != nil {
+		return fmt.Errorf("xray binary: %w", err)
 	}
+	d.xraymgr.SetBinary(xrayBin)
 
 	// Initial subscription fetch with 30s timeout; fall back to cache if network is unavailable
 	fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)

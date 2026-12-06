@@ -25,13 +25,15 @@ cp example-config.yaml config.yaml
 | Package | Role |
 |---|---|
 | `internal/config` | YAML config loading and validation |
+| `internal/cores` | Core catalog: `Core`/`CoreConfig` manifests (`apiVersion: kudzu/v1alpha1`; compiled-in `defaults/{xray,trusttunnel}.yaml` + `cores.files`), parsed strictly (`spec.go`, unknown keys refused), paired by `spec.core`, checked against `coreVersions` and dry-run with example settings at load; `render.go` renders one unit (context `.Address`, `.Paths`, `.Outbound`, `.Ingress`, `.Route`, `.Fragments`; funcs `quote`, `str`, `toJson`, `commaJoin`, `include`, `dict`, `default`, `joinHostPort`); `Binary` resolves an executable (`cores.binaries`, else `EnsureBinary`: asset over https, verified against the pin or the published digest, extracted from zip/tar.gz/raw into `<data_dir>/cores/<core>/<sha>/`) |
+| `internal/cores/schema` | The JSON-schema subset settings schemas use (`type`, `properties`, `required`, `items`, `enum`, `minimum`/`maximum`, `minLength`, `default`, `format: pemCertificate`); `x-kudzu-role` (`dialAddress`, `dialPort`, `serverName`) marks what a chained hop rewrites, `x-kudzu-secret` what is never logged; undeclared settings are refused |
 | `internal/link` | Proxy URI parsing: vless, vmess, trojan, shadowsocks, TrustTunnel (`tt://` TLV deep links) |
 | `internal/subscription` | HTTP fetch + base64 decode of subscription URLs; disk cache |
 | `internal/xray/builder.go` | Builds client-mode xray JSON config (inbounds, `proxy-N` outbounds, routing to the active proxy, stats API) |
 | `internal/xray/manager.go` | xray process lifecycle with blue-green restarts |
 | `internal/xray/stats.go` | gRPC `StatsService` polling (100ms) via raw protowire (no xray-core import) |
 | `internal/xray/standalone.go` | One-off xray process (no blue-green/stats) used by `kudzu test` |
-| `internal/trusttunnel` | Supervises the official `trusttunnel_client` (SOCKS5 listener mode) backing `tt://` outbounds; TOML config rendering; release download |
+| `internal/trusttunnel` | Supervises the official `trusttunnel_client` (SOCKS5 listener mode) backing `tt://` outbounds; TOML config rendering |
 | `internal/dhcp` | DHCPv4 server bound to a host bridge (`listeners.bridge`): lease pool, JSON lease store, bridge setup via `ip` |
 | `internal/seal` | Seals a bridge into the tun device: per-bridge nft table, `ip rule` + routing table via the tun, prohibit fallback, DOCKER-USER accepts, state file, `kudzu unseal` teardown |
 | `internal/fsutil` | Atomic 0600 file writes shared by the subscription cache and the lease store |
@@ -71,7 +73,7 @@ Xray's `StatsService` is queried using a `rawBytesCodec` that names itself `"pro
 
 See `example-config.yaml`. Required fields: `subscriptions[].url`. Everything else has defaults.
 
-Auto-downloaded `xray`/`trusttunnel_client` archives are SHA-256 verified (fail closed): against `xray_sha256`/`trusttunnel_sha256` if pinned, else the release's published digest (xray `.dgst`, GitHub release asset digest). Files holding secrets (config, cache, xray temp config) are written 0600; a non-loopback `listen` logs a warning because the inbounds are unauthenticated.
+Core binaries come from the catalog (`internal/cores`): `Core` manifests pin every platform's SHA-256 (xray also names its `.dgst`), and `EnsureBinary` verifies fail-closed before installing. There are no `xray_*`/`trusttunnel_*` config keys any more (a config carrying one fails to load); override with `cores.files` or `cores.binaries`. The OCI sidecar resolves its xray through the same catalog (`runtime.json` names the kudzu config). Files holding secrets (config, cache, unit configs) are written 0600; a non-loopback `listen` logs a warning because the inbounds are unauthenticated.
 
 ## Git commit rules
 

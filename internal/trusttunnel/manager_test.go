@@ -50,7 +50,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 
 func TestManagerActivateDrainRestart(t *testing.T) {
 	bin, pids := fakeClient(t)
-	m := NewManager(bin, "", "info")
+	m := NewManager(func() (string, error) { return bin, nil }, "info")
 	m.portWait = 0 // the fake never binds its SOCKS port
 
 	a := ttLink()

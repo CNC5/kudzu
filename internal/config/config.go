@@ -16,12 +16,7 @@ import (
 )
 
 type Config struct {
-	XrayBinary           string               `yaml:"xray_binary"`
-	XrayVersion          string               `yaml:"xray_version"`
-	XraySHA256           string               `yaml:"xray_sha256,omitempty"`
-	TrustTunnelBinary    string               `yaml:"trusttunnel_binary,omitempty"`
-	TrustTunnelVersion   string               `yaml:"trusttunnel_version,omitempty"`
-	TrustTunnelSHA256    string               `yaml:"trusttunnel_sha256,omitempty"`
+	Cores                CoresConfig          `yaml:"cores,omitempty"`
 	Listeners            ListenersConfig      `yaml:"listeners"`
 	Subscriptions        []SubscriptionConfig `yaml:"subscriptions"`
 	Links                []string             `yaml:"links,omitempty"`
@@ -32,6 +27,17 @@ type Config struct {
 	DataDir              string               `yaml:"data_dir"`
 	ControlSocket        string               `yaml:"control_socket,omitempty"`
 	Probe                ProbeConfig          `yaml:"probe"`
+}
+
+// CoresConfig selects the proxy cores. The defaults (xray, trusttunnel) are
+// compiled in; Files adds or replaces Core/CoreConfig manifests, Prefer picks
+// the core for an outbound type several cores declare, and Binaries points a
+// core at an executable the operator provides instead of the verified
+// download (or the copy bundled into kudzu).
+type CoresConfig struct {
+	Files    []string          `yaml:"files,omitempty"`
+	Prefer   map[string]string `yaml:"prefer,omitempty"`
+	Binaries map[string]string `yaml:"binaries,omitempty"`
 }
 
 // ListenersConfig holds the user-facing inbounds. Every listener is optional and
@@ -185,19 +191,6 @@ type SubscriptionConfig struct {
 }
 
 func (c *Config) Defaults() {
-	if c.XrayBinary == "" {
-		c.XrayBinary = "./xray-bin"
-	}
-	if c.XrayVersion == "" {
-		c.XrayVersion = "v26.9.30"
-	}
-	// trusttunnel_client is only downloaded once a tt:// link becomes active.
-	if c.TrustTunnelBinary == "" {
-		c.TrustTunnelBinary = "./trusttunnel_client"
-	}
-	if c.TrustTunnelVersion == "" {
-		c.TrustTunnelVersion = "v1.1.7"
-	}
 	if c.RefreshInterval == 0 {
 		c.RefreshInterval = 24 * time.Hour
 	}

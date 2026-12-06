@@ -18,10 +18,7 @@ const (
 	systemdBinPath    = "/usr/local/bin/kudzu"
 )
 
-const skeletonConfig = `xray_binary: /usr/local/bin/xray
-trusttunnel_binary: /usr/local/bin/trusttunnel_client
-
-listeners:
+const skeletonConfig = `listeners:
   http:
     listen: "127.0.0.1:8080"
   socks:
@@ -94,14 +91,8 @@ func runBootstrapSystemd(root, configSrc, binCanon, configCanon, unitCanon strin
 	writeUnit   := root + unitCanon
 
 	if configSrc != "" {
-		cfg, err := config.Load(configSrc)
-		if err != nil {
+		if _, err := config.Load(configSrc); err != nil {
 			return fmt.Errorf("load config %q: %w", configSrc, err)
-		}
-		if !filepath.IsAbs(cfg.XrayBinary) {
-			fmt.Fprintf(os.Stderr, "warning: xray_binary is a relative path (%q).\n", cfg.XrayBinary)
-			fmt.Fprintf(os.Stderr, "         When running as a systemd service it resolves relative to WorkingDirectory=%s.\n", filepath.Dir(configCanon))
-			fmt.Fprintf(os.Stderr, "         Consider using an absolute path, e.g. /usr/local/bin/xray\n\n")
 		}
 		if confirmConfigWrite(writeConfig, force) {
 			if err := installConfig(configSrc, writeConfig); err != nil {

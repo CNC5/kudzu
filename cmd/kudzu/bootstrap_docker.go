@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const (
@@ -87,16 +88,22 @@ func runBootstrapDocker(root, kudzuConfigPath string) error {
 		fmt.Println("skipped ~/.docker/config.json (not applicable with --root)")
 	}
 
-	// The sidecar (running in each container's netns but on the host filesystem)
-	// execs this xray binary. Resolve to an absolute path since the config default
-	// (./xray-bin) is relative to kudzu's working directory, which the sidecar
-	// does not share.
-	xrayBinary, err := filepath.Abs(cfg.XrayBinary)
+	// The sidecar (the kudzu binary, run as an OCI hook on the host) resolves
+	// its xray through this config's core catalog. Record the config's path
+	// as the host sees it.
+	hostConfig, err := filepath.Abs(kudzuConfigPath)
 	if err != nil {
-		return fmt.Errorf("resolve xray binary path %q: %w", cfg.XrayBinary, err)
+		return fmt.Errorf("resolve config path %q: %w", kudzuConfigPath, err)
+	}
+	if root != "" {
+		if rel, ok := strings.CutPrefix(hostConfig, filepath.Clean(root)); ok && strings.HasPrefix(rel, "/") {
+			hostConfig = rel
+		} else {
+			hostConfig = systemdConfigDest
+		}
 	}
 
-	if err := writeRuntimeConf(root+runtimeConfPath, containerSocks5, xrayBinary); err != nil {
+	if err := writeRuntimeConf(root+runtimeConfPath, containerSocks5, hostConfig); err != nil {
 		return err
 	}
 	return nil
@@ -202,12 +209,13 @@ func cleanupDockerConfigJSON(httpAddr string) error {
 }
 
 // writeRuntimeConf writes the runtime.json with the SOCKS5 address the sidecar's
-// local xray relays proxied traffic to, and the xray binary the sidecar execs.
-func writeRuntimeConf(path, socks5Addr, xrayBinary string) error {
+// local xray relays proxied traffic to, and the kudzu config whose core catalog
+// names the xray the sidecar execs.
+func writeRuntimeConf(path, socks5Addr, kudzuConfig string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return fmt.Errorf("creating %s: %w", filepath.Dir(path), err)
 	}
-	conf := map[string]any{"socks5_addr": socks5Addr, "xray_binary": xrayBinary}
+	conf := map[string]any{"socks5_addr": socks5Addr, "kudzu_config": kudzuConfig}
 	if err := writeJSONFile(path, conf); err != nil {
 		return fmt.Errorf("writing %s: %w", path, err)
 	}

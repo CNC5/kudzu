@@ -1,7 +1,6 @@
 package xray
 
 import (
-	"archive/zip"
 	"bufio"
 	"context"
 	"encoding/json"
@@ -10,17 +9,11 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"time"
-
-	"kudzu/internal/fetch"
 )
 
 type Manager struct {
 	binaryPath    string
-	version       string
-	sha256        string // optional pin for the downloaded archive
-	releaseBase   string // release download base URL; overridden in tests
 	active        *process
 	draining      *process
 	statsCh       chan []TagTraffic
@@ -34,17 +27,12 @@ type process struct {
 	done       chan struct{} // closed when the process has exited
 }
 
-func NewManager(binaryPath, version string) *Manager {
-	return &Manager{
-		binaryPath: binaryPath,
-		version:    version,
-		statsCh:    make(chan []TagTraffic, 200),
-	}
+func NewManager() *Manager {
+	return &Manager{statsCh: make(chan []TagTraffic, 200)}
 }
 
-// SetSHA256 pins the expected SHA-256 of the downloaded release archive. When
-// empty, the release's published digest is used instead.
-func (m *Manager) SetSHA256(sum string) { m.sha256 = sum }
+// SetBinary sets the xray executable Apply runs (resolved by the core catalog).
+func (m *Manager) SetBinary(path string) { m.binaryPath = path }
 
 func (m *Manager) StatsSamples() <-chan []TagTraffic {
 	return m.statsCh
@@ -54,93 +42,6 @@ func (m *Manager) StatsSamples() <-chan []TagTraffic {
 // the daemon's main loop, matching the rest of the Manager's single-writer use.
 func (m *Manager) Running() bool {
 	return m.active != nil
-}
-
-// EnsureBinary downloads the xray binary if it doesn't already exist at binaryPath.
-func (m *Manager) EnsureBinary(ctx context.Context) error {
-	if _, err := os.Stat(m.binaryPath); err == nil {
-		slog.Info("xray binary found", "path", m.binaryPath)
-		return nil
-	}
-
-	if m.version == "" {
-		return fmt.Errorf("xray binary not found at %q and xray_version not set in config", m.binaryPath)
-	}
-
-	base := m.releaseBase
-	if base == "" {
-		base = "https://github.com/XTLS/Xray-core/releases/download"
-	}
-	url := fmt.Sprintf("%s/%s/Xray-linux-64.zip", base, m.version)
-	slog.Info("downloading xray binary", "url", url)
-
-	dir := filepath.Dir(m.binaryPath)
-	zipPath, sum, err := fetch.Download(ctx, url, dir, fetch.MaxArchiveBytes)
-	if err != nil {
-		return fmt.Errorf("download xray: %w", err)
-	}
-	defer os.Remove(zipPath)
-
-	want, source, err := fetch.Expected(m.sha256, func() (string, error) {
-		data, err := fetch.Get(ctx, url+".dgst", 64<<10)
-		if err != nil {
-			return "", err
-		}
-		return fetch.ParseDGST(data)
-	})
-	if err != nil {
-		return fmt.Errorf("verify xray: %w", err)
-	}
-	if err := fetch.Verify(sum, want); err != nil {
-		return fmt.Errorf("verify xray (%s): %w", source, err)
-	}
-	slog.Info("xray archive verified", "sha256", sum, "source", source)
-
-	tmp := m.binaryPath + ".tmp"
-	if err := extractXrayFromZip(zipPath, tmp); err != nil {
-		os.Remove(tmp)
-		return fmt.Errorf("extract xray: %w", err)
-	}
-	if err := os.Chmod(tmp, 0o755); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, m.binaryPath); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	slog.Info("xray binary ready", "path", m.binaryPath)
-	return nil
-}
-
-func extractXrayFromZip(zipPath, destPath string) error {
-	r, err := zip.OpenReader(zipPath)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-
-	for _, f := range r.File {
-		if f.Name != "xray" {
-			continue
-		}
-		src, err := f.Open()
-		if err != nil {
-			return err
-		}
-		dst, err := os.Create(destPath)
-		if err != nil {
-			src.Close()
-			return err
-		}
-		_, err = io.Copy(dst, src)
-		src.Close()
-		if cerr := dst.Close(); err == nil {
-			err = cerr
-		}
-		return err
-	}
-	return fmt.Errorf("xray binary not found in zip")
 }
 
 // Apply writes the config to a temp file, starts a new xray process, and begins

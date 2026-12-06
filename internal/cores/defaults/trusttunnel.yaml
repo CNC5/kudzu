@@ -1,0 +1,97 @@
+# The default TrustTunnel core: AdGuard's official trusttunnel_client in
+# SOCKS5-listener mode, hosting the `tt` outbound type (tt:// deep links). Its
+# one listener is the ingress kudzu dials; the endpoint is the outbound.
+apiVersion: kudzu/v1alpha1
+kind: Core
+metadata: {name: trusttunnel}
+spec:
+  version: v1.1.7
+  platforms:
+    # The release publishes digests only through the GitHub API, so every
+    # platform is pinned (taken from the release's asset digests).
+    linux/amd64: {arch: x86_64, sha256: 791f00819e0242b2c38a04bb1403c30aa32701efbcdb059fbc3a6793ff0a45b5}
+    linux/arm64: {arch: aarch64, sha256: 9fb9da8e83963f1f87dd47b7a18de729844841a304a783f6a773c353abac2169}
+  source:
+    url: "https://github.com/TrustTunnel/TrustTunnelClient/releases/download/{{.Version}}/trusttunnel_client-{{.Version}}-linux-{{.Arch}}.tar.gz"
+    archive: {format: tar.gz, member: "trusttunnel_client-{{.Version}}-linux-{{.Arch}}/trusttunnel_client"}
+  boot:
+    args: [-c, "{{.Paths.ConfigPath}}"]
+    config: {file: client.toml, format: text}
+---
+apiVersion: kudzu/v1alpha1
+kind: CoreConfig
+metadata: {name: trusttunnel}
+spec:
+  core: trusttunnel
+  coreVersions: ">=1.1"
+
+  outboundTypes:
+    tt:
+      description: A TrustTunnel endpoint (tt:// deep link).
+      settingsSchema:
+        type: object
+        required: [address, port, hostname, username, password]
+        properties:
+          address: {type: string, minLength: 1, x-kudzu-role: dialAddress}
+          port: {type: integer, minimum: 1, maximum: 65535, x-kudzu-role: dialPort}
+          hostname: {type: string, description: TLS server name; also the verification name when customSni is set.}
+          customSni: {type: string}
+          username: {type: string}
+          password: {type: string, x-kudzu-secret: true}
+          hasIPv6: {type: boolean, default: true}
+          skipVerification: {type: boolean, default: false}
+          certificate: {type: string, format: pemCertificate, description: PEM chain to verify the endpoint against.}
+          clientRandom: {type: string}
+          dnsUpstreams: {type: array, items: {type: string}}
+          upstreamProtocol: {type: string, enum: [http2, http3], default: http2}
+          antiDpi: {type: boolean, default: false}
+      template: outbound/tt
+
+  # The client's SOCKS5 listener takes one username/password. It carries no
+  # routing of its own: every flow goes to the endpoint.
+  routing: {template: route}
+  ingress: {template: ingress/socks}
+
+  templates: |
+    {{- define "document" -}}
+    loglevel = "warn"
+    vpn_mode = "general"
+    # Without the killswitch the client completes SOCKS requests directly
+    # (bypassing the tunnel) while it reconnects.
+    killswitch_enabled = true
+
+    {{.Fragments.Outbounds}}
+
+    {{.Fragments.Ingress}}
+    {{- end}}
+
+    {{- define "outbound/tt" -}}
+    {{- $ob := .Outbound -}}{{- $s := $ob.Settings -}}
+    [endpoint]
+    hostname = {{quote (str $s.hostname)}}
+    addresses = [{{quote (joinHostPort $ob.DialAddress $ob.DialPort)}}]
+    {{- with $s.customSni}}
+    custom_sni = {{quote (str .)}}
+    {{- end}}
+    has_ipv6 = {{toJson $s.hasIPv6}}
+    username = {{quote (str $s.username)}}
+    password = {{quote (str $s.password)}}
+    client_random = {{quote (str $s.clientRandom)}}
+    skip_verification = {{toJson $s.skipVerification}}
+    certificate = {{quote (str $s.certificate)}}
+    {{- with $s.dnsUpstreams}}
+    dns_upstreams = {{toJson .}}
+    {{- end}}
+    upstream_protocol = {{quote (str $s.upstreamProtocol)}}
+    anti_dpi = {{toJson $s.antiDpi}}
+    {{- end}}
+
+    {{- define "route" -}}{{- end}}
+
+    {{- define "ingress/socks" -}}
+    {{- $ig := .Ingress}}
+    [listener.socks]
+    address = {{quote (joinHostPort $.Address $ig.Port)}}
+    username = {{quote $ig.User}}
+    password = {{quote $ig.Password}}
+    {{- end}}

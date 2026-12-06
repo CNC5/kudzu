@@ -18,7 +18,7 @@ func TestHandleStatus(t *testing.T) {
 		Subscriptions: []config.SubscriptionConfig{{URL: "https://x/sub"}},
 		Links:         []string{"vless://a@h:443"},
 	}
-	d := New(cfg, "", "")
+	d := New(cfg, "", "", nil)
 	d.startTime = time.Now().Add(-90 * time.Second)
 	d.proxyCount.Store(3)
 	d.activeProxyIdx.Store(1)
@@ -49,7 +49,7 @@ func TestHandleStatus(t *testing.T) {
 }
 
 func TestHandleStatusUnavailable(t *testing.T) {
-	d := New(&config.Config{}, "", "")
+	d := New(&config.Config{}, "", "", nil)
 	rec := httptest.NewRecorder()
 	d.handleStatus(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
 	if rec.Code != http.StatusServiceUnavailable {

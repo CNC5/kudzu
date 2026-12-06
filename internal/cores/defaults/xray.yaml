@@ -1,0 +1,189 @@
+# The default xray core: every proxy link kudzu parses natively (vless, vmess,
+# trojan, shadowsocks) is an outbound type here. kudzu hands flows to it over a
+# SOCKS5 ingress on loopback; the core only routes that ingress to the one
+# outbound its unit hosts. A replacement (another xray build, sing-box, ...) is
+# a manifest in cores.files, not Go code.
+apiVersion: kudzu/v1alpha1
+kind: Core
+metadata: {name: xray}
+spec:
+  version: v26.9.30
+  platforms:
+    # Pinned from the release's own .dgst files. A version bump must update
+    # these too, or drop them to rely on the digest file alone.
+    linux/amd64: {arch: "64", sha256: f851110beaff16e78d643f0ccfd9524b4a44dfd59bae3e34bb52bba378f7690e}
+    linux/arm64: {arch: arm64-v8a, sha256: 9886f077f9fd8e6713b84c377c1c7db4e53b9bfa8c276a5bd12561139522b473}
+  source:
+    url: "https://github.com/XTLS/Xray-core/releases/download/{{.Version}}/Xray-{{.OS}}-{{.Arch}}.zip"
+    digest: {url: "{{.URL}}.dgst", format: xray-dgst}
+    archive: {format: zip, member: xray}
+  boot:
+    args: [run, -c, "{{.Paths.ConfigPath}}"]
+    config: {file: config.json, format: json}
+---
+apiVersion: kudzu/v1alpha1
+kind: CoreConfig
+metadata: {name: xray}
+spec:
+  core: xray
+  coreVersions: ">=25.9"
+
+  securityTypes:
+    tls:
+      description: TLS to the proxy server.
+      settingsSchema:
+        type: object
+        properties:
+          serverName: {type: string, description: The SNI presented; the server address when unset., x-kudzu-role: serverName}
+          fingerprint: {type: string, description: "uTLS fingerprint (chrome, firefox, ...)."}
+          alpn: {type: array, items: {type: string}}
+      template: security/tls-out
+    reality:
+      description: REALITY to the proxy server.
+      settingsSchema:
+        type: object
+        properties:
+          serverName: {type: string, x-kudzu-role: serverName}
+          fingerprint: {type: string}
+          publicKey: {type: string, description: The server's X25519 public key.}
+          shortId: {type: string}
+      template: security/reality-out
+
+  outboundTypes:
+    vless:
+      description: A VLESS server.
+      settingsSchema:
+        type: object
+        required: [address, port, id]
+        properties:
+          address: {type: string, minLength: 1, x-kudzu-role: dialAddress}
+          port: {type: integer, minimum: 1, maximum: 65535, x-kudzu-role: dialPort}
+          id: {type: string, x-kudzu-secret: true}
+          flow: {type: string}
+          network: {type: string, description: "Transport: tcp (default), ws, grpc, xhttp, ..."}
+          path: {type: string, description: "ws/xhttp path, or the grpc service name."}
+          host: {type: string, description: "ws Host header, or the xhttp host."}
+          mode: {type: string, description: xhttp mode.}
+      template: outbound/vless
+    vmess:
+      description: A VMess server.
+      settingsSchema:
+        type: object
+        required: [address, port, id]
+        properties:
+          address: {type: string, minLength: 1, x-kudzu-role: dialAddress}
+          port: {type: integer, minimum: 1, maximum: 65535, x-kudzu-role: dialPort}
+          id: {type: string, x-kudzu-secret: true}
+          alterId: {type: integer, minimum: 0, default: 0}
+          network: {type: string}
+          path: {type: string}
+          host: {type: string}
+          mode: {type: string}
+      template: outbound/vmess
+    trojan:
+      description: A Trojan server.
+      settingsSchema:
+        type: object
+        required: [address, port, password]
+        properties:
+          address: {type: string, minLength: 1, x-kudzu-role: dialAddress}
+          port: {type: integer, minimum: 1, maximum: 65535, x-kudzu-role: dialPort}
+          password: {type: string, x-kudzu-secret: true}
+          network: {type: string}
+          path: {type: string}
+          host: {type: string}
+          mode: {type: string}
+      template: outbound/trojan
+    shadowsocks:
+      description: A Shadowsocks server.
+      settingsSchema:
+        type: object
+        required: [address, port, method, password]
+        properties:
+          address: {type: string, minLength: 1, x-kudzu-role: dialAddress}
+          port: {type: integer, minimum: 1, maximum: 65535, x-kudzu-role: dialPort}
+          method: {type: string}
+          password: {type: string, x-kudzu-secret: true}
+      template: outbound/shadowsocks
+
+  routing: {template: route}
+  ingress: {template: ingress/socks}
+
+  templates: |
+    {{- define "document" -}}
+    {
+      "log": {"loglevel": "warning", "access": "none"},
+      "inbounds": [{{.Fragments.Ingress}}],
+      "outbounds": [{{commaJoin `{"tag": "__blackhole__", "protocol": "blackhole"}` .Fragments.Outbounds}}],
+      "routing": {"domainStrategy": "AsIs", "rules": [{{.Fragments.Routes}}]}
+    }
+    {{- end}}
+
+    {{- /* kv renders "k": "v", or nothing for an empty v, so commaJoin can
+        build objects with omitted fields. */ -}}
+    {{- define "kv" -}}{{with .v}}{{quote $.k}}: {{quote (str .)}}{{end}}{{- end}}
+
+    {{- define "security/tls-out" -}}
+    {{- $s := .Outbound.Security.Settings -}}
+    "security": "tls", "tlsSettings": { {{- commaJoin (include "kv" (dict "k" "serverName" "v" $s.serverName)) (include "kv" (dict "k" "fingerprint" "v" $s.fingerprint)) (include "alpn" $s) -}} }
+    {{- end}}
+    {{- define "alpn" -}}{{with .alpn}}"alpn": {{toJson .}}{{end}}{{- end}}
+
+    {{- define "security/reality-out" -}}
+    {{- $s := .Outbound.Security.Settings -}}
+    "security": "reality", "realitySettings": { {{- commaJoin (include "kv" (dict "k" "serverName" "v" $s.serverName)) (include "kv" (dict "k" "fingerprint" "v" $s.fingerprint)) (include "kv" (dict "k" "publicKey" "v" $s.publicKey)) (include "kv" (dict "k" "shortId" "v" $s.shortId)) -}} }
+    {{- end}}
+
+    {{- /* streamSettings, only when the link names a transport or a security. */ -}}
+    {{- define "xray/stream" -}}
+    {{- $ob := .Outbound -}}{{- $s := $ob.Settings -}}
+    {{- $net := str $s.network -}}
+    {{- if or $net $ob.Security.Fragment -}}
+    {{- if not $net}}{{$net = "tcp"}}{{end -}}
+    {{- if eq $net "splithttp"}}{{$net = "xhttp"}}{{end -}}
+    , "streamSettings": {"network": {{quote $net}}
+    {{- with $ob.Security.Fragment}}, {{.}}{{end -}}
+    {{- if eq $net "ws"}}, "wsSettings": { {{- commaJoin (include "kv" (dict "k" "path" "v" $s.path)) (include "wshost" $s) -}} }{{end -}}
+    {{- if eq $net "grpc"}}, "grpcSettings": { {{- include "kv" (dict "k" "serviceName" "v" $s.path) -}} }{{end -}}
+    {{- if eq $net "xhttp"}}, "xhttpSettings": { {{- commaJoin (include "kv" (dict "k" "host" "v" $s.host)) (include "kv" (dict "k" "path" "v" $s.path)) (include "kv" (dict "k" "mode" "v" $s.mode)) -}} }{{end -}}
+    }
+    {{- end -}}
+    {{- end}}
+    {{- define "wshost" -}}{{with .host}}"headers": {"Host": {{quote (str .)}}}{{end}}{{- end}}
+
+    {{- define "outbound/vless" -}}
+    {{- $ob := .Outbound -}}{{- $s := $ob.Settings -}}
+    {"tag": {{quote $ob.Tag}}, "protocol": "vless",
+     "settings": {"vnext": [{"address": {{quote $ob.DialAddress}}, "port": {{$ob.DialPort}}, "users": [{ {{- commaJoin (printf `"id": %s` (quote (str $s.id))) (include "kv" (dict "k" "flow" "v" $s.flow)) `"encryption": "none"` -}} }]}]}
+     {{- include "xray/stream" .}}}
+    {{- end}}
+
+    {{- define "outbound/vmess" -}}
+    {{- $ob := .Outbound -}}{{- $s := $ob.Settings -}}
+    {"tag": {{quote $ob.Tag}}, "protocol": "vmess",
+     "settings": {"vnext": [{"address": {{quote $ob.DialAddress}}, "port": {{$ob.DialPort}}, "users": [{"id": {{quote (str $s.id)}}, "alterId": {{toJson (default 0 $s.alterId)}}, "security": "auto"}]}]}
+     {{- include "xray/stream" .}}}
+    {{- end}}
+
+    {{- define "outbound/trojan" -}}
+    {{- $ob := .Outbound -}}{{- $s := $ob.Settings -}}
+    {"tag": {{quote $ob.Tag}}, "protocol": "trojan",
+     "settings": {"servers": [{"address": {{quote $ob.DialAddress}}, "port": {{$ob.DialPort}}, "password": {{quote (str $s.password)}}}]}
+     {{- include "xray/stream" .}}}
+    {{- end}}
+
+    {{- define "outbound/shadowsocks" -}}
+    {{- $ob := .Outbound -}}{{- $s := $ob.Settings -}}
+    {"tag": {{quote $ob.Tag}}, "protocol": "shadowsocks",
+     "settings": {"servers": [{"address": {{quote $ob.DialAddress}}, "port": {{$ob.DialPort}}, "method": {{quote (str $s.method)}}, "password": {{quote (str $s.password)}}}]}}
+    {{- end}}
+
+    {{- define "route" -}}
+    { {{- with .Route.InboundTags}}"inboundTag": {{toJson .}}, {{else}}"network": "tcp,udp", {{end}}"outboundTag": {{quote .Route.OutboundTag}}}
+    {{- end}}
+
+    {{- define "ingress/socks" -}}
+    {{- $ig := .Ingress -}}
+    {"tag": {{quote $ig.Tag}}, "listen": {{quote $.Address}}, "port": {{$ig.Port}}, "protocol": "socks",
+     "settings": {"auth": "password", "accounts": [{"user": {{quote $ig.User}}, "pass": {{quote $ig.Password}}}], "udp": true, "ip": {{quote $.Address}}}}
+    {{- end}}

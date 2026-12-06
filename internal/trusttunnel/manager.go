@@ -18,9 +18,7 @@ import (
 // but since the daemon routes through a single active proxy, a client process
 // only runs for the active tt link.
 type Manager struct {
-	binary   string
-	version  string
-	sha256   string // optional pin for the downloaded archive
+	binary   func() (string, error) // resolves the client executable (core catalog)
 	logLevel string
 	portWait time.Duration // how long Activate waits for the client's SOCKS port
 
@@ -39,14 +37,12 @@ type instance struct {
 	done   chan struct{}
 }
 
-// SetSHA256 pins the expected SHA-256 of the downloaded release archive.
-func (m *Manager) SetSHA256(sum string) { m.sha256 = sum }
-
-func NewManager(binary, version, logLevel string) *Manager {
+// NewManager returns a Manager whose clients run the executable binary
+// resolves; it is called only once a tt link becomes active.
+func NewManager(binary func() (string, error), logLevel string) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
 		binary:   binary,
-		version:  version,
 		logLevel: logLevel,
 		portWait: 3 * time.Second,
 		ctx:      ctx,
@@ -96,7 +92,8 @@ func (m *Manager) Activate(ctx context.Context, l *link.ProxyLink, drain time.Du
 		if !ok {
 			return fmt.Errorf("no loopback port for tt link")
 		}
-		if err := EnsureBinary(ctx, m.binary, m.version, m.sha256); err != nil {
+		bin, err := m.binary()
+		if err != nil {
 			return err
 		}
 		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
@@ -104,7 +101,7 @@ func (m *Manager) Activate(ctx context.Context, l *link.ProxyLink, drain time.Du
 		if err != nil {
 			return err
 		}
-		p, err := Start(m.binary, cfg, nil)
+		p, err := Start(bin, cfg, nil)
 		if err != nil {
 			return err
 		}
@@ -116,7 +113,7 @@ func (m *Manager) Activate(ctx context.Context, l *link.ProxyLink, drain time.Du
 		sctx, cancel := context.WithCancel(m.ctx)
 		next = &instance{key: l.Key(), cancel: cancel, done: make(chan struct{})}
 		m.wg.Add(1)
-		go m.supervise(sctx, next, p, cfg)
+		go m.supervise(sctx, next, bin, p, cfg)
 	}
 
 	m.mu.Lock()
@@ -142,7 +139,7 @@ func (m *Manager) Activate(ctx context.Context, l *link.ProxyLink, drain time.Du
 // supervise keeps a client running until ctx is cancelled, restarting it with
 // capped exponential backoff whenever it exits on its own (trusttunnel_client
 // exits 0 even on fatal disconnects, so any unrequested exit counts).
-func (m *Manager) supervise(ctx context.Context, inst *instance, p *Process, cfg []byte) {
+func (m *Manager) supervise(ctx context.Context, inst *instance, bin string, p *Process, cfg []byte) {
 	defer m.wg.Done()
 	defer close(inst.done)
 	backoff := time.Second
@@ -165,7 +162,7 @@ func (m *Manager) supervise(ctx context.Context, inst *instance, p *Process, cfg
 		}
 		backoff = min(backoff*2, 30*time.Second)
 
-		np, err := Start(m.binary, cfg, nil)
+		np, err := Start(bin, cfg, nil)
 		if err != nil {
 			slog.Error("trusttunnel client restart failed", "err", err)
 			// Treat as an immediate exit so the loop backs off and retries.

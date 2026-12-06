@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -131,5 +133,19 @@ func TestExampleConfigLoads(t *testing.T) {
 	}
 	if len(c.Subscriptions) == 0 || c.Listeners.HTTP == nil || c.Listeners.SOCKS == nil {
 		t.Errorf("example config lost sections: subs=%d listeners=%+v", len(c.Subscriptions), c.Listeners)
+	}
+}
+
+// The xray_* and trusttunnel_* keys are gone (cores replaced them); a config
+// still carrying one is refused rather than silently ignored.
+func TestLegacyBinaryKeysRejected(t *testing.T) {
+	for _, key := range []string{"xray_binary", "xray_version", "xray_sha256", "trusttunnel_binary", "trusttunnel_version", "trusttunnel_sha256"} {
+		p := filepath.Join(t.TempDir(), "c.yaml")
+		if err := os.WriteFile(p, []byte(key+": x\nlinks: [\"vless://u@h:1\"]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(p); err == nil || !strings.Contains(err.Error(), key) {
+			t.Errorf("%s: err = %v", key, err)
+		}
 	}
 }

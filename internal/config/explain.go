@@ -17,12 +17,10 @@ type Doc struct {
 // Docs is the reference behind `kudzu explain`. Order is the display order.
 // TestDocsCoverConfig keeps it in sync with the Config struct's yaml tags.
 var Docs = []Doc{
-	{"xray_binary", "string", "./xray-bin", "Path to the xray executable. Downloaded here if missing."},
-	{"xray_version", "string", "v26.9.30", "xray-core release to download when xray_binary is missing. The tun listener needs >= v26.1.13."},
-	{"xray_sha256", "string", "", "Pin the SHA-256 of the downloaded xray archive. When unset the release's published digest is used. A mismatch aborts the download."},
-	{"trusttunnel_binary", "string", "./trusttunnel_client", "Path to AdGuard's trusttunnel_client, used for tt:// links. Downloaded on first use."},
-	{"trusttunnel_version", "string", "v1.1.7", "trusttunnel_client release to download."},
-	{"trusttunnel_sha256", "string", "", "Pin the SHA-256 of the trusttunnel_client archive. When unset the GitHub release digest is used."},
+	{"cores", "object", "", "Proxy cores. xray (vless, vmess, trojan, shadowsocks) and trusttunnel (tt) are compiled in as Core/CoreConfig manifests; their binaries come from the copy bundled into kudzu, else a verified download into <data_dir>/cores."},
+	{"cores.files", "list of string", "", "Extra Core/CoreConfig manifest files (multi-document YAML). A Core with a default's name replaces it, together with its CoreConfig."},
+	{"cores.prefer", "map type -> core", "", "Core to use for an outbound type that several cores declare, e.g. vless: xray."},
+	{"cores.binaries", "map core -> path", "", "Run this executable for the core instead of the verified download, e.g. xray: /usr/bin/xray. Not digest-checked."},
 
 	{"listeners", "object", "http + socks", "User-facing inbounds. Each listener is on when its block is present (unless enabled: false) and off when absent. Omit the whole section for http and socks defaults. At least one of http, socks, tun must be on."},
 	{"listeners.http", "object", "", "HTTP proxy inbound. Unauthenticated: keep it on loopback."},

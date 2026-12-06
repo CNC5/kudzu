@@ -76,7 +76,7 @@ func TestRenderConfigDefaults(t *testing.T) {
 }
 
 func TestManagerPort(t *testing.T) {
-	m := NewManager("/nonexistent", "", "info")
+	m := NewManager(func() (string, error) { return "/nonexistent", nil }, "info")
 	defer m.Stop()
 	l := ttLink()
 	p1, ok := m.Port(l)
