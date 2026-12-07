@@ -15,6 +15,8 @@ import (
 // control socket to `kudzu status`. It is built on the main loop and published
 // into an atomic pointer, so the control server never touches loop-owned state.
 type Status struct {
+	// Name is the NodeConfig's metadata.name.
+	Name           string      `json:"name"`
 	Hops           []HopStatus `json:"hops"`
 	Subscriptions  int         `json:"subscriptions"`
 	Links          int         `json:"links"`
@@ -80,6 +82,7 @@ func (d *Daemon) publishStatus() {
 	}
 	d.chainUp.Store(up)
 	s := &Status{
+		Name:          c.Name,
 		Hops:          hops,
 		Subscriptions: len(c.Subscriptions),
 		Links:         len(c.Links),

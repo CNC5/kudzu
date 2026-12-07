@@ -208,7 +208,7 @@ func bundlePlatform(flagPlatform, base string, appending bool) (string, error) {
 func bundleLsCmd(args []string) error {
 	fs := flag.NewFlagSet("bundle ls", flag.ExitOnError)
 	file := fs.String("file", bundle.SelfPath, "binary (or bare bundle zip) to read; default this binary")
-	output := fs.String("o", "table", "table, yaml (the bundled Core manifests, for cores.files) or json (the manifest)")
+	output := fs.String("o", "table", "table, yaml (the bundled Core manifests, for cores.files or inline in the config) or json (the manifest)")
 	verify := fs.Bool("verify", false, "read every entry and check its sha256")
 	fs.Parse(args)
 
@@ -264,7 +264,7 @@ func printBundleTable(out io.Writer, b *bundle.Bundle, verified bool) error {
 	tw.Flush()
 	fmt.Fprintln(out, "A core is served from the bundle only when its Core expands to exactly the ASSET")
 	fmt.Fprintln(out, "above (version, platform arch, source url): the compiled-in defaults do, and so does")
-	fmt.Fprintln(out, "a cores.files manifest taken from `kudzu bundle ls -o yaml`.")
+	fmt.Fprintln(out, "a manifest taken from `kudzu bundle ls -o yaml` (in cores.files or inline in the config).")
 	if self := runtime.GOOS + "/" + runtime.GOARCH; m.Platform != "" && m.Platform != self {
 		fmt.Fprintf(out, "\nThis bundle is for %s; this host is %s.\n", m.Platform, self)
 	}
@@ -272,7 +272,7 @@ func printBundleTable(out io.Writer, b *bundle.Bundle, verified bool) error {
 }
 
 // printBundleYAML prints each bundled core's manifest once, ready for
-// cores.files.
+// cores.files or the config file.
 func printBundleYAML(out io.Writer, m bundle.Manifest) error {
 	fmt.Fprintf(out, "# Bundle for %s, built by %s.\n", orDash(m.Platform), orDash(m.BuiltBy))
 	var seen []string

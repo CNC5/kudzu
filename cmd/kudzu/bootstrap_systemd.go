@@ -18,20 +18,25 @@ const (
 	systemdBinPath    = "/usr/local/bin/kudzu"
 )
 
-const skeletonConfig = `listeners:
-  http:
-    listen: "127.0.0.1:8080"
-  socks:
-    listen: "127.0.0.1:1080"
+const skeletonConfig = `apiVersion: kudzu/v1alpha1
+kind: NodeConfig
+metadata:
+  name: kudzu
+spec:
+  listeners:
+    http:
+      listen: "127.0.0.1:8080"
+    socks:
+      listen: "127.0.0.1:1080"
 
-subscriptions:
-  - name: my-provider
-    url: "https://example.com/your-subscription-url"
+  subscriptions:
+    - name: my-provider
+      url: "https://example.com/your-subscription-url"
 
-refresh_interval: 6h
-cache_file: /etc/kudzu/cache.json
-data_dir: /etc/kudzu
-log_level: info
+  refreshInterval: 6h
+  cacheFile: /etc/kudzu/cache.json
+  dataDir: /etc/kudzu
+  logLevel: info
 `
 
 const unitTemplate = `[Unit]

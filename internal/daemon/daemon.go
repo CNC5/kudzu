@@ -347,7 +347,7 @@ func (d *Daemon) refreshLoop(ctx context.Context) {
 // failover when the exit shows signs of a TCP block:
 //
 //   - Stall: user traffic is active but the exit carries zero bytes in both
-//     directions for stall_detection_window consecutive polls (~100ms each).
+//     directions for stallDetectionWindow consecutive polls (~100ms each).
 //
 //   - RST/freeze: the exit has uplink bytes going out but zero downlink (no
 //     response) for rstThreshold consecutive polls. This distinguishes the

@@ -67,6 +67,24 @@ sudo systemctl restart kudzu
 
 ## Configure
 
+The config is a manifest: one `NodeConfig` document whose `spec` holds the
+settings (see `example-config.yaml`; `kudzu explain spec` documents every key):
+
+```yaml
+apiVersion: kudzu/v1alpha1
+kind: NodeConfig
+metadata:
+  name: edge-1
+spec:
+  listeners:
+    http: {listen: 127.0.0.1:8080}
+  subscriptions:
+    - name: provider-a
+      url: https://example.com/your-subscription-url
+  refreshInterval: 6h
+  dataDir: /etc/kudzu
+```
+
 ```sh
 kudzu use https://example.com/your-subscription-url   # interactive picker
 kudzu use "vless://uuid@host:443?security=tls#node"   # add a single link
@@ -81,13 +99,14 @@ refuses to guess which pool a new entry belongs in.
 ## Chains
 
 By default traffic leaves through one proxy, failing over across every link. To
-chain proxies, group links into pools and list them in hop order:
+chain proxies, group links into pools and list them in hop order (in `spec`):
 
 ```yaml
-pools:
-  entry: {subscriptions: [provider-a]}
-  exit:  {subscriptions: [provider-b]}
-chain: [entry, exit]
+spec:
+  pools:
+    entry: {subscriptions: [provider-a]}
+    exit:  {subscriptions: [provider-b]}
+  chain: [entry, exit]
 ```
 
 The entry hop dials its server directly; each later hop reaches its server through
@@ -103,16 +122,20 @@ kudzu test --via 'tt://?...' 'vless://uuid@exit.example.com:443?security=tls#exi
 ## Cores
 
 xray (vless, vmess, trojan, shadowsocks) and trusttunnel (`tt://`) are built in.
-Another core is a manifest away, with no code change:
+Another core is a manifest away, with no code change: add its `Core` and
+`CoreConfig` documents to the config file after the `NodeConfig` (separated by
+`---`), or keep them in files:
 
 ```yaml
-cores:
-  files: [/etc/kudzu/cores/sing-box.yaml]   # Core + CoreConfig documents
-  prefer: {vless: sing-box}                 # when several cores take a link type
-  binaries: {xray: /usr/local/bin/xray}     # run your own build (not digest-checked)
+spec:
+  cores:
+    files: [/etc/kudzu/cores/sing-box.yaml]   # Core + CoreConfig documents
+    prefer: {vless: sing-box}                 # when several cores take a link type
+    binaries: {xray: /usr/local/bin/xray}     # run your own build (not digest-checked)
 ```
 
-`kudzu explain cores` documents the keys.
+`kudzu explain spec.cores` documents the keys; `kudzu bundle ls -o yaml` prints
+the built-in cores' manifests as a starting point.
 
 `bootstrap systemd`/`install` won't clobber an existing `/etc/kudzu/config.yaml`:
 on a terminal it prompts, non-interactively it keeps the current file. Pass
@@ -130,7 +153,7 @@ kudzu status --json   # machine-readable snapshot
 Reports each chain hop (its pool, link, core and traffic), listen addresses,
 uptime, the liveness probe and the last subscription refresh. The socket path defaults to
 `/run/kudzu/kudzu.sock` (root) or `$XDG_RUNTIME_DIR/kudzu/kudzu.sock`, and can be
-overridden with `control_socket` in the config or `--socket`.
+overridden with `controlSocket` in the config or `--socket`.
 
 ## Per-container routing
 

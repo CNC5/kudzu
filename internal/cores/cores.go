@@ -75,7 +75,8 @@ func parse(name string, raw []byte) (source, error) {
 	return source{raw: raw, cores: cs, configs: ccs}, nil
 }
 
-// Load builds the catalog: the defaults, then each of cfg.Files in order. A
+// Load builds the catalog: the defaults, then each of cfg.Files in order, then
+// the Core/CoreConfig documents inline in the config. A
 // Core named like one loaded before replaces it together with every
 // CoreConfig attached to it. Every core must pair with exactly one
 // CoreConfig, run on this platform and render its dry run.
@@ -92,6 +93,13 @@ func Load(cfg config.CoresConfig) (*Catalog, error) {
 		s, err := parse(path, raw)
 		if err != nil {
 			return nil, fmt.Errorf("cores.files: %w", err)
+		}
+		srcs = append(srcs, s)
+	}
+	if len(cfg.Inline) > 0 {
+		s, err := parse("the config's inline cores", cfg.Inline)
+		if err != nil {
+			return nil, err
 		}
 		srcs = append(srcs, s)
 	}

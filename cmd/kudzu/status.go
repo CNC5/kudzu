@@ -17,6 +17,7 @@ import (
 // daemonStatus mirrors daemon.Status for decoding. Kept local so the CLI doesn't
 // import the daemon package.
 type daemonStatus struct {
+	Name string `json:"name"`
 	Hops []struct {
 		Pool  string `json:"pool"`
 		Index int    `json:"index"`
@@ -110,6 +111,9 @@ func statusCmd(args []string) {
 }
 
 func printStatus(s daemonStatus) {
+	if s.Name != "" {
+		fmt.Printf("config:        %s\n", s.Name)
+	}
 	fmt.Printf("chain:         %d hop(s)\n", len(s.Hops))
 	for i, h := range s.Hops {
 		var state string
@@ -167,7 +171,7 @@ func probeLine(s daemonStatus) string {
 }
 
 // discoverControlSocket resolves the socket path the daemon would use: honoring a
-// control_socket override in a discoverable config, else the per-user default.
+// controlSocket override in a discoverable config, else the per-user default.
 func discoverControlSocket() string {
 	if path := discoverConfig(); path != "" {
 		if cfg, err := config.LoadRaw(path); err == nil {

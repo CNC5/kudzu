@@ -114,12 +114,16 @@ func TestUseConfigFileCoversConfig(t *testing.T) {
 
 func TestMergePreservesProbe(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	orig := `links: ["vless://a@host:443"]
-probe:
-  enabled: false
-  think_median: 90s
-  destinations:
-    - https://example.com/
+	orig := `apiVersion: kudzu/v1alpha1
+kind: NodeConfig
+metadata: {name: n}
+spec:
+  links: ["vless://a@host:443"]
+  probe:
+    enabled: false
+    thinkMedian: 90s
+    destinations:
+      - https://example.com/
 `
 	if err := os.WriteFile(path, []byte(orig), 0o644); err != nil {
 		t.Fatal(err)
@@ -154,7 +158,7 @@ probe:
 // A merge keeps pools and chain exactly as written.
 func TestMergeKeepsPoolsAndChain(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	orig := "pools:\n  exit:\n    links: [\"vless://a@h:1\"]\nchain: [exit]\n"
+	orig := "apiVersion: kudzu/v1alpha1\nkind: NodeConfig\nmetadata: {name: n}\nspec:\n  pools:\n    exit:\n      links: [\"vless://a@h:1\"]\n  chain: [exit]\n"
 	os.WriteFile(path, []byte(orig), 0o600)
 	cfg := loadForMerge(path)
 	if cfg.Pools.IsZero() || cfg.Chain.IsZero() {
@@ -166,5 +170,44 @@ func TestMergeKeepsPoolsAndChain(t *testing.T) {
 	}
 	if !strings.Contains(out, "pools:") || !strings.Contains(out, "chain:") || !strings.Contains(out, "vless://a@h:1") {
 		t.Fatalf("pools/chain lost:\n%s", out)
+	}
+}
+
+// A merge writes the spec back inside the manifest: the envelope and inline
+// Core documents survive, and a new file gets an envelope.
+func TestMergeKeepsManifest(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	core := `apiVersion: kudzu/v1alpha1
+kind: Core
+metadata:
+  name: mine # an inline core
+spec:
+  version: v1.0.0
+`
+	orig := "apiVersion: kudzu/v1alpha1\nkind: NodeConfig\nmetadata:\n  name: edge-1\nspec:\n  links: [\"vless://a@h:1\"]\n---\n" + core
+	os.WriteFile(path, []byte(orig), 0o600)
+	cfg := loadForMerge(path)
+	mergeLink(cfg, "trojan://b@h:2")
+	out, err := marshalUseConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := config.Parse([]byte(out))
+	if err != nil {
+		t.Fatalf("merged config does not parse: %v\n%s", err, out)
+	}
+	if got.Name != "edge-1" || len(got.Links) != 2 {
+		t.Fatalf("merged %+v\n%s", got, out)
+	}
+	if !strings.HasSuffix(out, "---\n"+core) {
+		t.Fatalf("inline core changed:\n%s", out)
+	}
+
+	fresh := &useConfigFile{}
+	fresh.backfillDefaults(path)
+	mergeLink(fresh, "trojan://b@h:2")
+	out, _ = marshalUseConfig(fresh)
+	if got, err := config.Parse([]byte(out)); err != nil || got.Name != "kudzu" {
+		t.Fatalf("fresh config: %v\n%s", err, out)
 	}
 }

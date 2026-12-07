@@ -1,8 +1,6 @@
 package config
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -75,16 +73,16 @@ func TestBridgeValidation(t *testing.T) {
 func TestBridgeRouteTableAndTun(t *testing.T) {
 	c := bridgeCfg(nil)
 	if got := c.Listeners.Bridge.RouteTable; got != DefaultRouteTable {
-		t.Errorf("route_table default = %d, want %d", got, DefaultRouteTable)
+		t.Errorf("routeTable default = %d, want %d", got, DefaultRouteTable)
 	}
 	for _, tbl := range []int{-1, 253, 254, 255, 32765, 40000} {
 		c := bridgeCfg(func(b *BridgeConfig) { b.RouteTable = tbl })
 		if err := c.Validate(); err == nil {
-			t.Errorf("route_table %d should be rejected", tbl)
+			t.Errorf("routeTable %d should be rejected", tbl)
 		}
 	}
 	if err := bridgeCfg(func(b *BridgeConfig) { b.RouteTable = 9000 }).Validate(); err != nil {
-		t.Errorf("route_table 9000 should be fine: %v", err)
+		t.Errorf("routeTable 9000 should be fine: %v", err)
 	}
 
 	// The bridge is always sealed into the tun device, so tun is mandatory.
@@ -136,16 +134,46 @@ func TestExampleConfigLoads(t *testing.T) {
 	}
 }
 
-// The xray_* and trusttunnel_* keys are gone (cores replaced them); a config
-// still carrying one is refused rather than silently ignored.
-func TestLegacyBinaryKeysRejected(t *testing.T) {
-	for _, key := range []string{"xray_binary", "xray_version", "xray_sha256", "trusttunnel_binary", "trusttunnel_version", "trusttunnel_sha256"} {
-		p := filepath.Join(t.TempDir(), "c.yaml")
-		if err := os.WriteFile(p, []byte(key+": x\nlinks: [\"vless://u@h:1\"]\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := Load(p); err == nil || !strings.Contains(err.Error(), key) {
+// manifest wraps spec (YAML at spec's indentation) as a NodeConfig.
+func manifest(spec string) string {
+	return "apiVersion: kudzu/v1alpha1\nkind: NodeConfig\nmetadata: {name: test}\nspec:\n" + spec
+}
+
+// The xray_* and trusttunnel_* keys are gone (cores replaced them), and so
+// are the snake_case spellings; a config still carrying one is refused rather
+// than silently ignored.
+func TestLegacyKeysRejected(t *testing.T) {
+	for _, key := range []string{"xray_binary", "xray_version", "xray_sha256", "trusttunnel_binary", "trusttunnel_version", "trusttunnel_sha256", "refresh_interval", "data_dir"} {
+		if _, err := Parse([]byte(manifest("  " + key + ": x\n  links: [\"vless://u@h:1\"]\n"))); err == nil || !strings.Contains(err.Error(), key) {
 			t.Errorf("%s: err = %v", key, err)
+		}
+	}
+}
+
+func TestManifest(t *testing.T) {
+	coreDoc := "apiVersion: kudzu/v1alpha1\nkind: Core\nmetadata: {name: mine}\nspec: {version: v1}\n"
+	cfg, err := Parse([]byte(manifest("  links: [\"vless://u@h:1\"]\n  refreshInterval: 2h\n  dataDir: /d\n") + "---\n" + coreDoc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Name != "test" || cfg.RefreshInterval.Hours() != 2 || cfg.DataDir != "/d" || len(cfg.Links) != 1 {
+		t.Fatalf("parsed %+v", cfg)
+	}
+	if !strings.Contains(string(cfg.Cores.Inline), "kind: Core") || !strings.Contains(string(cfg.Cores.Inline), "name: mine") {
+		t.Fatalf("inline cores = %q", cfg.Cores.Inline)
+	}
+
+	for name, tc := range map[string]struct{ src, want string }{
+		"flat":            {"links: [\"vless://u@h:1\"]\nrefresh_interval: 6h\n", "flat config"},
+		"no NodeConfig":   {coreDoc, "no NodeConfig"},
+		"two NodeConfigs": {manifest("  links: []\n") + "---\n" + manifest("  links: []\n"), "second NodeConfig"},
+		"unknown kind":    {"apiVersion: kudzu/v1alpha1\nkind: Pool\nmetadata: {name: p}\nspec: {}\n", `kind "Pool"`},
+		"apiVersion":      {"apiVersion: v1\nkind: NodeConfig\nmetadata: {name: n}\nspec: {}\n", "apiVersion"},
+		"bad name":        {"apiVersion: kudzu/v1alpha1\nkind: NodeConfig\nmetadata: {name: My_Node}\nspec: {}\n", "metadata.name"},
+		"unknown field":   {"apiVersion: kudzu/v1alpha1\nkind: NodeConfig\nmetadata: {name: n}\nstatus: {}\nspec: {}\n", "status"},
+	} {
+		if _, err := Parse([]byte(tc.src)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
 		}
 	}
 }

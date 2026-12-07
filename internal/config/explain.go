@@ -14,10 +14,21 @@ type Doc struct {
 	Desc    string
 }
 
-// Docs is the reference behind `kudzu explain`. Order is the display order.
+// Envelope documents the manifest around the spec: what `kudzu explain`
+// shows with no key.
+var Envelope = []Doc{
+	{"apiVersion", "string", "", "Always " + APIVersion + "."},
+	{"kind", "string", "", "NodeConfig. The same file may also hold Core and CoreConfig documents (separated by ---), defining cores inline; they load after cores.files and replace a core of the same name."},
+	{"metadata", "object", "", "The config's identity."},
+	{"metadata.name", "string", "", "A lowercase DNS label naming this node's config; shown by `kudzu status`."},
+	{"spec", "object", "", "Everything the node runs; `kudzu explain spec.<key>` for each key below."},
+}
+
+// Docs is the reference behind `kudzu explain`, rooted at spec. Order is the
+// display order.
 // TestDocsCoverConfig keeps it in sync with the Config struct's yaml tags.
 var Docs = []Doc{
-	{"cores", "object", "", "Proxy cores. xray (vless, vmess, trojan, shadowsocks) and trusttunnel (tt) are compiled in as Core/CoreConfig manifests; their binaries come from the copy bundled into kudzu, else a verified download into <data_dir>/cores."},
+	{"cores", "object", "", "Proxy cores. xray (vless, vmess, trojan, shadowsocks) and trusttunnel (tt) are compiled in as Core/CoreConfig manifests; their binaries come from the copy bundled into kudzu, else a verified download into <dataDir>/cores."},
 	{"cores.files", "list of string", "", "Extra Core/CoreConfig manifest files (multi-document YAML). A Core with a default's name replaces it, together with its CoreConfig."},
 	{"cores.prefer", "map type -> core", "", "Core to use for an outbound type that several cores declare, e.g. vless: xray."},
 	{"cores.binaries", "map core -> path", "", "Run this executable for the core instead of the verified download, e.g. xray: /usr/bin/xray. Not digest-checked."},
@@ -40,8 +51,8 @@ var Docs = []Doc{
 	{"listeners.bridge.name", "string", "", "Required. Bridge device name: 1-15 characters, no spaces or slashes."},
 	{"listeners.bridge.address", "string", "", "Required. kudzu's own IPv4 address on the bridge in CIDR form, e.g. 10.77.0.1/24. Guests use it as gateway."},
 	{"listeners.bridge.create", "bool", "false", "Create the bridge if it does not exist (and delete it again on unseal)."},
-	{"listeners.bridge.route_table", "int", "7100", "Routing table holding the bridge's default route via the tun. The ip rule priorities are route_table and route_table+1. Range 1-32764, not 253-255."},
-	{"listeners.bridge.dhcp", "object", "", "DHCPv4 server on the bridge. Omit to only set up the bridge address. Keep the range clear of Docker's --ip-range. Leases persist to <data_dir>/dhcp-leases.json."},
+	{"listeners.bridge.routeTable", "int", "7100", "Routing table holding the bridge's default route via the tun. The ip rule priorities are routeTable and routeTable+1. Range 1-32764, not 253-255."},
+	{"listeners.bridge.dhcp", "object", "", "DHCPv4 server on the bridge. Omit to only set up the bridge address. Keep the range clear of Docker's --ip-range. Leases persist to <dataDir>/dhcp-leases.json."},
 	{"listeners.bridge.dhcp.range", "string", "", "Required. Pool as first-last, e.g. 10.77.0.100-10.77.0.250. Must lie inside the bridge subnet and exclude the bridge address."},
 	{"listeners.bridge.dhcp.dns", "list of string", "[1.1.1.1]", "DNS servers handed to guests. They must be reachable through the tunnel."},
 	{"listeners.bridge.dhcp.lease", "duration", "12h", "Lease time, at least 1m."},
@@ -51,7 +62,7 @@ var Docs = []Doc{
 	{"subscriptions", "list of object", "", "Subscription URLs (base64 proxy link lists). Required unless links is set."},
 	{"subscriptions.url", "string", "", "Required. Subscription URL."},
 	{"subscriptions.name", "string", "", "Label used in logs and status."},
-	{"subscriptions.user_agent", "string", "", "User-Agent header sent when fetching."},
+	{"subscriptions.userAgent", "string", "", "User-Agent header sent when fetching."},
 	{"subscriptions.headers", "map string -> string", "", "Extra HTTP headers sent when fetching (some providers check device headers)."},
 	{"subscriptions.filter", "object", "", "Keep only matching links. A node is either a leaf (field/op/value) or a branch (and/or holding a list of nodes); any node can be negated with not: true. `kudzu use <url>` builds one interactively."},
 	{"subscriptions.filter.field", "string", "", "Leaf: what to match. One of name, protocol, host, port, user, network, security, sni, alpn, flow, path."},
@@ -74,23 +85,23 @@ var Docs = []Doc{
 	{"pools.filter.not", "bool", "false", "Negate this node."},
 	{"chain", "list of string", "[default]", "Pools in hop order: the first hop dials its server directly, each later hop reaches its server through the hops before it, and the last hop is where traffic leaves. At most 8. Each hop fails over within its own pool; a pool may appear more than once. Required with pools."},
 
-	{"refresh_interval", "duration", "24h", "How often subscriptions are re-fetched. They are also re-fetched when every proxy has failed and when the subscription set changes."},
-	{"cache_file", "string", "./kudzu-cache.json", "Where every pool's fetched links are cached (0600), so the chain can start without network."},
-	{"data_dir", "string", ".", "Directory for state: dhcp-leases.json and seal-state.json."},
-	{"stall_detection_window", "int", "50", "Consecutive 100ms polls of user traffic with zero bytes in both directions through the chain before failing over."},
-	{"log_level", "string", "info", "debug, info, warn or error."},
-	{"control_socket", "string", "/run/kudzu/kudzu.sock", "Unix socket for `kudzu status`. Default is /run/kudzu/kudzu.sock as root, else $XDG_RUNTIME_DIR/kudzu/kudzu.sock."},
+	{"refreshInterval", "duration", "24h", "How often subscriptions are re-fetched. They are also re-fetched when every proxy has failed and when the subscription set changes."},
+	{"cacheFile", "string", "./kudzu-cache.json", "Where every pool's fetched links are cached (0600), so the chain can start without network."},
+	{"dataDir", "string", ".", "Directory for state: dhcp-leases.json and seal-state.json."},
+	{"stallDetectionWindow", "int", "50", "Consecutive 100ms polls of user traffic with zero bytes in both directions through the chain before failing over."},
+	{"logLevel", "string", "info", "debug, info, warn or error."},
+	{"controlSocket", "string", "/run/kudzu/kudzu.sock", "Unix socket for `kudzu status`. Default is /run/kudzu/kudzu.sock as root, else $XDG_RUNTIME_DIR/kudzu/kudzu.sock."},
 
 	{"probe", "object", "", "Active liveness probe: synthetic browser-like traffic through the chain that catches a dead link while you are idle. Timing is a bursty ON/OFF process, and it stays silent while your own traffic flows. The whole block is optional."},
 	{"probe.enabled", "bool", "true", "Set false to disable the probe."},
-	{"probe.think_median", "duration", "45s", "Median of the heavy-tailed gap between bursts."},
-	{"probe.think_max", "duration", "300s", "Ceiling on a single gap. Must be >= think_median."},
-	{"probe.burst_min", "int", "1", "Minimum requests per burst."},
-	{"probe.burst_max", "int", "4", "Maximum requests per burst. Must be >= burst_min."},
-	{"probe.intra_mean", "duration", "1200ms", "Mean spacing between requests inside a burst."},
-	{"probe.idle_grace", "duration", "8s", "Skip a burst if real traffic was seen this recently."},
+	{"probe.thinkMedian", "duration", "45s", "Median of the heavy-tailed gap between bursts."},
+	{"probe.thinkMax", "duration", "300s", "Ceiling on a single gap. Must be >= thinkMedian."},
+	{"probe.burstMin", "int", "1", "Minimum requests per burst."},
+	{"probe.burstMax", "int", "4", "Maximum requests per burst. Must be >= burstMin."},
+	{"probe.intraMean", "duration", "1200ms", "Mean spacing between requests inside a burst."},
+	{"probe.idleGrace", "duration", "8s", "Skip a burst if real traffic was seen this recently."},
 	{"probe.timeout", "duration", "10s", "Per-request deadline."},
-	{"probe.failure_threshold", "int", "3", "Consecutive failed requests before failing over."},
+	{"probe.failureThreshold", "int", "3", "Consecutive failed requests before failing over."},
 	{"probe.destinations", "list of string", "built-in pool", "Override the probed sites. Each must be an https:// URL."},
 }
 
@@ -99,6 +110,31 @@ var Docs = []Doc{
 // subscriptions[].filter and subscriptions.filter are the same key.
 func Explain(path string, recursive bool) (doc *Doc, children []Doc, err error) {
 	path = strings.Trim(strings.ReplaceAll(path, "[]", ""), ".")
+	switch {
+	case path == "":
+		for _, d := range Envelope {
+			if recursive || !strings.Contains(d.Path, ".") {
+				children = append(children, d)
+			}
+		}
+		return nil, children, nil
+	case path == "spec":
+		doc = &Envelope[len(Envelope)-1]
+		path = ""
+	case strings.HasPrefix(path, "spec."):
+		path = strings.TrimPrefix(path, "spec.")
+	default:
+		for i := range Envelope {
+			if Envelope[i].Path == path {
+				for _, d := range Envelope {
+					if rest, ok := strings.CutPrefix(d.Path, path+"."); ok && (recursive || !strings.Contains(rest, ".")) {
+						children = append(children, d)
+					}
+				}
+				return &Envelope[i], children, nil
+			}
+		}
+	}
 	if path != "" {
 		for i := range Docs {
 			if Docs[i].Path == path {
@@ -137,7 +173,7 @@ func suggest(path string) string {
 		}
 	}
 	if len(out) == 0 {
-		return " (run `kudzu explain` to list the top-level keys)"
+		return " (run `kudzu explain spec` to list the top-level keys)"
 	}
 	return " (did you mean " + strings.Join(out, ", ") + "?)"
 }

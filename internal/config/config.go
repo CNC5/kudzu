@@ -2,12 +2,15 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -15,19 +18,34 @@ import (
 	"kudzu/internal/filter"
 )
 
+// APIVersion is the manifest version of the config and of core manifests.
+const APIVersion = "kudzu/v1alpha1"
+
+// Manifest kinds a config file may hold: one NodeConfig, plus Core and
+// CoreConfig documents defining cores inline.
+const (
+	KindNodeConfig = "NodeConfig"
+	KindCore       = "Core"
+	KindCoreConfig = "CoreConfig"
+)
+
+// Config is a NodeConfig's spec: everything one kudzu node runs.
 type Config struct {
+	// Name is the NodeConfig's metadata.name.
+	Name string `yaml:"-"`
+
 	Cores                CoresConfig           `yaml:"cores,omitempty"`
 	Listeners            ListenersConfig       `yaml:"listeners"`
 	Subscriptions        []SubscriptionConfig  `yaml:"subscriptions"`
 	Links                []string              `yaml:"links,omitempty"`
 	Pools                map[string]PoolConfig `yaml:"pools,omitempty"`
 	Chain                []string              `yaml:"chain,omitempty"`
-	RefreshInterval      time.Duration         `yaml:"refresh_interval"`
-	CacheFile            string                `yaml:"cache_file"`
-	StallDetectionWindow int                   `yaml:"stall_detection_window"`
-	LogLevel             string                `yaml:"log_level"`
-	DataDir              string                `yaml:"data_dir"`
-	ControlSocket        string                `yaml:"control_socket,omitempty"`
+	RefreshInterval      time.Duration         `yaml:"refreshInterval"`
+	CacheFile            string                `yaml:"cacheFile"`
+	StallDetectionWindow int                   `yaml:"stallDetectionWindow"`
+	LogLevel             string                `yaml:"logLevel"`
+	DataDir              string                `yaml:"dataDir"`
+	ControlSocket        string                `yaml:"controlSocket,omitempty"`
 	Probe                ProbeConfig           `yaml:"probe"`
 }
 
@@ -40,6 +58,9 @@ type CoresConfig struct {
 	Files    []string          `yaml:"files,omitempty"`
 	Prefer   map[string]string `yaml:"prefer,omitempty"`
 	Binaries map[string]string `yaml:"binaries,omitempty"`
+	// Inline is the config file's own Core and CoreConfig documents, as a
+	// multi-document YAML stream; they load after Files.
+	Inline []byte `yaml:"-"`
 }
 
 // ListenersConfig holds the user-facing inbounds. Every listener is optional and
@@ -82,7 +103,7 @@ type TUNConfig struct {
 }
 
 // DefaultRouteTable is the policy-routing table (and ip rule priority) used to
-// route a sealed bridge into the tun device when route_table is unset.
+// route a sealed bridge into the tun device when routeTable is unset.
 const DefaultRouteTable = 7100
 
 // BridgeConfig makes kudzu an L3 endpoint on a host bridge: it owns the bridge
@@ -97,7 +118,7 @@ type BridgeConfig struct {
 	Create  bool   `yaml:"create,omitempty"`
 	// RouteTable is the routing table holding the bridge's default route via the
 	// tun device. The ip rules use RouteTable and RouteTable+1 as priorities.
-	RouteTable int         `yaml:"route_table,omitempty"`
+	RouteTable int         `yaml:"routeTable,omitempty"`
 	DHCP       *DHCPConfig `yaml:"dhcp,omitempty"`
 }
 
@@ -166,14 +187,14 @@ func (d *DHCPConfig) ParseReservations() (map[string]net.IP, error) {
 // and triggers failover after FailureThreshold consecutive failed requests.
 type ProbeConfig struct {
 	Enabled          *bool         `yaml:"enabled"`
-	ThinkMedian      time.Duration `yaml:"think_median"`
-	ThinkMax         time.Duration `yaml:"think_max"`
-	BurstMin         int           `yaml:"burst_min"`
-	BurstMax         int           `yaml:"burst_max"`
-	IntraMean        time.Duration `yaml:"intra_mean"`
-	IdleGrace        time.Duration `yaml:"idle_grace"`
+	ThinkMedian      time.Duration `yaml:"thinkMedian"`
+	ThinkMax         time.Duration `yaml:"thinkMax"`
+	BurstMin         int           `yaml:"burstMin"`
+	BurstMax         int           `yaml:"burstMax"`
+	IntraMean        time.Duration `yaml:"intraMean"`
+	IdleGrace        time.Duration `yaml:"idleGrace"`
 	Timeout          time.Duration `yaml:"timeout"`
-	FailureThreshold int           `yaml:"failure_threshold"`
+	FailureThreshold int           `yaml:"failureThreshold"`
 	Destinations     []string      `yaml:"destinations,omitempty"`
 }
 
@@ -286,7 +307,7 @@ func (c *Config) validatePools() error {
 type SubscriptionConfig struct {
 	URL       string            `yaml:"url"`
 	Name      string            `yaml:"name"`
-	UserAgent string            `yaml:"user_agent"`
+	UserAgent string            `yaml:"userAgent"`
 	Headers   map[string]string `yaml:"headers,omitempty"`
 	Filter    *filter.Filter    `yaml:"filter,omitempty"`
 }
@@ -442,7 +463,7 @@ func (b *BridgeConfig) validate() error {
 	// The ip rules sit at priorities RouteTable and RouteTable+1, which must stay
 	// below the main table's rule (32766); 253-255 are reserved kernel tables.
 	if t := b.RouteTable; t < 1 || t > 32764 || (t >= 253 && t <= 255) {
-		return fmt.Errorf("route_table %d must be between 1 and 32764 and not 253-255", t)
+		return fmt.Errorf("routeTable %d must be between 1 and 32764 and not 253-255", t)
 	}
 	d := b.DHCP
 	if d == nil {
@@ -497,21 +518,21 @@ func (p ProbeConfig) validate() error {
 		return nil
 	}
 	for name, d := range map[string]time.Duration{
-		"think_median": p.ThinkMedian, "think_max": p.ThinkMax,
-		"intra_mean": p.IntraMean, "idle_grace": p.IdleGrace, "timeout": p.Timeout,
+		"thinkMedian": p.ThinkMedian, "thinkMax": p.ThinkMax,
+		"intraMean": p.IntraMean, "idleGrace": p.IdleGrace, "timeout": p.Timeout,
 	} {
 		if d <= 0 {
 			return fmt.Errorf("%s must be positive", name)
 		}
 	}
 	if p.ThinkMedian > p.ThinkMax {
-		return fmt.Errorf("think_median (%s) must not exceed think_max (%s)", p.ThinkMedian, p.ThinkMax)
+		return fmt.Errorf("thinkMedian (%s) must not exceed thinkMax (%s)", p.ThinkMedian, p.ThinkMax)
 	}
 	if p.BurstMin < 1 || p.BurstMax < p.BurstMin {
-		return fmt.Errorf("require 1 <= burst_min (%d) <= burst_max (%d)", p.BurstMin, p.BurstMax)
+		return fmt.Errorf("require 1 <= burstMin (%d) <= burstMax (%d)", p.BurstMin, p.BurstMax)
 	}
 	if p.FailureThreshold < 1 {
-		return fmt.Errorf("failure_threshold must be >= 1")
+		return fmt.Errorf("failureThreshold must be >= 1")
 	}
 	for _, dst := range p.Destinations {
 		u, err := url.Parse(dst)
@@ -546,7 +567,7 @@ func DefaultControlSocket() string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("kudzu-%d.sock", os.Getuid()))
 }
 
-// ParseLevel maps a config log_level string to an slog.Level, defaulting to
+// ParseLevel maps a config logLevel string to an slog.Level, defaulting to
 // info for unrecognized values.
 func ParseLevel(level string) slog.Level {
 	switch level {
@@ -574,19 +595,130 @@ func Load(path string) (*Config, error) {
 // see only the fields the user actually set (e.g. to merge and re-serialize
 // without writing back every default) can do so.
 func LoadRaw(path string) (*Config, error) {
-	f, err := os.Open(path)
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-
-	var cfg Config
-	dec := yaml.NewDecoder(f)
-	dec.KnownFields(true)
-	if err := dec.Decode(&cfg); err != nil {
-		return nil, fmt.Errorf("parse config: %w", err)
+	cfg, err := Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	return &cfg, nil
+	return cfg, nil
+}
+
+// envelope is one manifest document.
+type envelope struct {
+	APIVersion string `yaml:"apiVersion"`
+	Kind       string `yaml:"kind"`
+	Metadata   struct {
+		Name string `yaml:"name"`
+	} `yaml:"metadata"`
+	Spec yaml.Node `yaml:"spec"`
+}
+
+var nameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// errFlat explains how to convert a config from before manifests.
+var errFlat = fmt.Errorf("this is a flat config; wrap it as a manifest (apiVersion: %s, kind: %s, metadata: {name: ...}, spec: <the old content, keys in camelCase>; see example-config.yaml)", APIVersion, KindNodeConfig)
+
+// Parse reads a config file: exactly one NodeConfig document, and any number
+// of Core and CoreConfig documents, which go to Cores.Inline unparsed.
+func Parse(raw []byte) (*Config, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	var cfg *Config
+	var inline [][]byte
+	for i := 1; ; i++ {
+		var n yaml.Node
+		err := dec.Decode(&n)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("document %d: %w", i, err)
+		}
+		if isFlat(&n) {
+			return nil, errFlat
+		}
+		var env envelope
+		if err := decodeStrict(&n, &env); err != nil {
+			return nil, fmt.Errorf("document %d: %w", i, err)
+		}
+		if env.APIVersion == "" && env.Kind == "" {
+			continue // an empty document
+		}
+		if env.APIVersion != APIVersion {
+			return nil, fmt.Errorf("document %d: apiVersion %q, want %s", i, env.APIVersion, APIVersion)
+		}
+		if !nameRE.MatchString(env.Metadata.Name) {
+			return nil, fmt.Errorf("document %d: metadata.name %q: want a lowercase DNS label", i, env.Metadata.Name)
+		}
+		switch env.Kind {
+		case KindNodeConfig:
+			if cfg != nil {
+				return nil, fmt.Errorf("document %d: a second %s; a file holds one", i, KindNodeConfig)
+			}
+			cfg = &Config{}
+			if err := decodeStrict(&env.Spec, cfg); err != nil {
+				return nil, fmt.Errorf("%s %q: spec: %w", KindNodeConfig, env.Metadata.Name, err)
+			}
+			cfg.Name = env.Metadata.Name
+		case KindCore, KindCoreConfig:
+			b, err := yaml.Marshal(&n)
+			if err != nil {
+				return nil, err
+			}
+			inline = append(inline, b)
+		default:
+			return nil, fmt.Errorf("document %d: kind %q, want %s, %s or %s", i, env.Kind, KindNodeConfig, KindCore, KindCoreConfig)
+		}
+	}
+	if cfg == nil {
+		return nil, fmt.Errorf("no %s document", KindNodeConfig)
+	}
+	if len(inline) > 0 {
+		cfg.Cores.Inline = bytes.Join(inline, []byte("---\n"))
+	}
+	return cfg, nil
+}
+
+// isFlat reports whether a document is a config from before manifests: a
+// mapping with config keys and no apiVersion or kind.
+func isFlat(n *yaml.Node) bool {
+	if n.Kind == yaml.DocumentNode && len(n.Content) == 1 {
+		n = n.Content[0]
+	}
+	if n.Kind != yaml.MappingNode {
+		return false
+	}
+	flat := false
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		switch n.Content[i].Value {
+		case "apiVersion", "kind":
+			return false
+		case "listeners", "subscriptions", "links", "pools", "chain", "cores", "probe",
+			"refresh_interval", "cache_file", "data_dir", "log_level", "refreshInterval", "dataDir":
+			flat = true
+		}
+	}
+	return flat
+}
+
+// decodeStrict decodes n into v refusing unknown fields, which
+// yaml.Node.Decode alone does not.
+func decodeStrict(n *yaml.Node, v any) error {
+	if n.IsZero() {
+		return nil
+	}
+	b, err := yaml.Marshal(n)
+	if err != nil {
+		return err
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	if err := dec.Decode(v); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
 }
 
 // isLoopbackAddr reports whether a host:port binds only to the loopback

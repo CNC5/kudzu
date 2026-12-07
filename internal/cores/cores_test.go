@@ -154,3 +154,19 @@ func writeFile(t *testing.T, s string) string {
 	}
 	return p
 }
+
+// Core/CoreConfig documents inline in the config load last, replacing a
+// default of the same name.
+func TestInlineReplacesDefault(t *testing.T) {
+	m := strings.Replace(defaultManifest(t, "trusttunnel.yaml"), "version: v1.1.7", "version: v1.3.0", 1)
+	c, err := Load(config.CoresConfig{Inline: []byte(m)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e, _ := c.Entry("trusttunnel"); e.Spec.Version != "v1.3.0" {
+		t.Fatalf("version = %s", e.Spec.Version)
+	}
+	if _, err := Load(config.CoresConfig{Inline: []byte("apiVersion: kudzu/v1alpha1\nkind: Core\nmetadata: {name: x}\nspec: {bogus: 1}\n")}); err == nil || !strings.Contains(err.Error(), "inline") {
+		t.Fatalf("bad inline core: %v", err)
+	}
+}

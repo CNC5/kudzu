@@ -70,8 +70,17 @@ func TestExplain(t *testing.T) {
 	if d, kids, _ := Explain("subscriptions[].filter", false); d == nil || len(kids) != 6 {
 		t.Errorf("bracket path: doc=%v kids=%d", d, len(kids))
 	}
-	if d, kids, err := Explain("", false); err != nil || d != nil || len(kids) == 0 {
+	if d, kids, err := Explain("", false); err != nil || d != nil || len(kids) != 4 {
 		t.Errorf("root: doc=%v kids=%d err=%v", d, len(kids), err)
+	}
+	if d, kids, err := Explain("spec", false); err != nil || d == nil || d.Path != "spec" || len(kids) < 10 {
+		t.Errorf("spec: doc=%v kids=%d err=%v", d, len(kids), err)
+	}
+	if d, _, err := Explain("spec.listeners.tun", false); err != nil || d.Path != "listeners.tun" {
+		t.Errorf("spec.listeners.tun: doc=%v err=%v", d, err)
+	}
+	if d, kids, err := Explain("metadata", false); err != nil || d.Path != "metadata" || len(kids) != 1 {
+		t.Errorf("metadata: doc=%v kids=%d err=%v", d, len(kids), err)
 	}
 	if _, _, err := Explain("tun", false); err == nil || !strings.Contains(err.Error(), "listeners.tun") {
 		t.Errorf("want suggestion for tun, got %v", err)

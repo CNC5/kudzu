@@ -14,17 +14,15 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"kudzu/internal/config"
 	"kudzu/internal/cores/schema"
 )
-
-// APIVersion is the manifest version this kudzu reads.
-const APIVersion = "kudzu/v1alpha1"
 
 // Manifest kinds. A Core says how to get and boot a binary; a CoreConfig
 // says how its config renders and which outbound types it hosts.
 const (
-	KindCore       = "Core"
-	KindCoreConfig = "CoreConfig"
+	KindCore       = config.KindCore
+	KindCoreConfig = config.KindCoreConfig
 )
 
 // CoreSpec is a Core manifest's spec.
@@ -149,8 +147,8 @@ func ParseManifests(raw []byte) (map[string]*CoreSpec, map[string]*CoreConfigSpe
 		if h.APIVersion == "" && h.Kind == "" {
 			continue // an empty document
 		}
-		if h.APIVersion != APIVersion {
-			return nil, nil, fmt.Errorf("document %d: apiVersion %q, want %s", i, h.APIVersion, APIVersion)
+		if h.APIVersion != config.APIVersion {
+			return nil, nil, fmt.Errorf("document %d: apiVersion %q, want %s", i, h.APIVersion, config.APIVersion)
 		}
 		name := h.Metadata.Name
 		if !nameRE.MatchString(name) {

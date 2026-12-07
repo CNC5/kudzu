@@ -786,7 +786,7 @@ func readRuntimeConf() (socks5Addr, xrayBinary string, err error) {
 
 // sidecarXray resolves the xray the sidecar runs through the daemon's core
 // catalog, so it is the same verified (or operator-provided) executable. A
-// relative data_dir is the daemon's, which runs from the config's directory.
+// relative dataDir is the daemon's, which runs from the config's directory.
 func sidecarXray(configPath string) (string, error) {
 	cfg, err := config.Load(configPath)
 	if err != nil {

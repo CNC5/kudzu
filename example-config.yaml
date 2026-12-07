@@ -1,150 +1,187 @@
-# Proxy cores. No core is compiled into kudzu: each is a Core manifest
-# (where to fetch a verified binary, how to boot it) plus a CoreConfig (how its
-# config renders). xray (vless, vmess, trojan, shadowsocks) and trusttunnel
-# (tt://, AdGuard's trusttunnel_client) are built in; their binaries come from
-# the copy bundled into kudzu (`kudzu bundle ls`), else a download verified
-# against the pinned SHA-256, installed under <data_dir>/cores. The whole block
-# is optional.
-# cores:
-#   files: [/etc/kudzu/cores/sing-box.yaml]   # extra Core/CoreConfig manifests;
-#                                             # a Core named like a default replaces it
-#   prefer: {vless: sing-box}                 # core for a type several cores declare
-#   binaries: {xray: /usr/local/bin/xray}     # run this executable instead (not digest-checked)
+# A kudzu config is a manifest: one NodeConfig document, whose spec holds
+# everything the node runs. `kudzu explain spec` documents every key.
+apiVersion: kudzu/v1alpha1
+kind: NodeConfig
+metadata:
+  name: kudzu
+spec:
+  # Proxy cores. No core is compiled into kudzu: each is a Core manifest
+  # (where to fetch a verified binary, how to boot it) plus a CoreConfig (how its
+  # config renders). xray (vless, vmess, trojan, shadowsocks) and trusttunnel
+  # (tt://, AdGuard's trusttunnel_client) are built in; their binaries come from
+  # the copy bundled into kudzu (`kudzu bundle ls`), else a download verified
+  # against the pinned SHA-256, installed under <dataDir>/cores. The whole block
+  # is optional.
+  # cores:
+  #   files: [/etc/kudzu/cores/sing-box.yaml]   # extra Core/CoreConfig manifests (or put them inline, see the end);
+  #                                             # a Core named like a default replaces it
+  #   prefer: {vless: sing-box}                 # core for a type several cores declare
+  #   binaries: {xray: /usr/local/bin/xray}     # run this executable instead (not digest-checked)
 
-# User-facing inbounds. Every listener is optional and works the same way: it is
-# on when its block is present (set `enabled: false` to switch it off without
-# deleting it) and off when absent. If this whole section is omitted, http and
-# socks are on with the defaults below. At least one proxy listener (http, socks
-# or tun) must be enabled; `bridge` is not a proxy inbound and does not count.
-# The http/socks inbounds are unauthenticated: keep them on loopback.
-listeners:
-  http:
-    listen: "127.0.0.1:8080"
-  socks:
-    listen: "127.0.0.1:1080"
-  # Optional TUN inbound (Linux, needs CAP_NET_ADMIN and the `ip` tool). kudzu
-  # creates the device, assigns the address and brings it up; it stays up across
-  # failovers. Routing the host's traffic into it (ip rule/route) is up to you;
-  # keep the proxy servers themselves out of that route or their traffic will loop.
-  # tun:
-  #   name: tun0               # default tun0
-  #   address: 10.0.0.1/24     # CIDR, default 10.0.0.1/24
-  #   mtu: 1500                # default 1500
-  #
-  # Optional bridge for VMs/containers that should reach the network only through
-  # kudzu. A TUN device is L3 and cannot be a bridge port, so kudzu instead owns the
-  # bridge address (the guests' gateway) and serves DHCP on it. The bridge is always
-  # sealed into the tun device, so it requires `tun` above: kudzu installs an nft
-  # table (guests may only be forwarded to the tun, no spoofing, no IPv6, the host
-  # answers only DHCP) plus ip rules routing the bridge into <route_table>, with a
-  # prohibit rule behind them so guests have NO connectivity (instead of leaking
-  # out the host's uplink) whenever the tunnel is down. The seal is installed before
-  # the bridge gets its address and is deliberately LEFT IN PLACE when kudzu exits;
-  # remove it with `kudzu unseal`. kudzu sends private destination ranges direct,
-  # guests' too, so guests can reach the host's LAN. Needs CAP_NET_ADMIN, CAP_NET_BIND_SERVICE and the `ip` and `nft` tools. If
-  # Docker is present, DOCKER-USER accepts are added so its FORWARD drop does not
-  # block the bridge. Docker keeps its own IPAM, so keep the dhcp range clear of the
-  # network's --ip-range. Leases persist to <data_dir>/dhcp-leases.json.
-  # bridge:
-  #   name: br-kz                # required
-  #   address: 10.77.0.1/24      # required; kudzu's own address and the guests' gateway
-  #   create: false              # create the bridge if it does not exist
-  #   route_table: 7100          # routing table for the bridge's route via the tun;
-  #                              # ip rule priorities are route_table and route_table+1
-  #   dhcp:                      # omit to only set up the bridge address
-  #     range: 10.77.0.100-10.77.0.250
-  #     dns: [1.1.1.1]           # default 1.1.1.1; should be reachable through the tunnel
-  #     lease: 12h
-  #     mtu: 0                   # 0 = advertise listeners.tun.mtu when tun is on
-  #     reservations:
-  #       "aa:bb:cc:dd:ee:ff": 10.77.0.50
-
-subscriptions:
-  - name: provider-a
-    url: "https://example.com/sub/your-token-here"
-  - name: provider-b
-    url: "https://raw.githubusercontent.com/user/repo/main/sub.txt"
-    user_agent: "Happ/3.13.0"
-    headers:
-      X-Device-Os: Android
-      X-Device-Locale: en
-      X-Device-Model: ELP-NX1
-      X-Ver-Os: "15"
-      X-Hwid: a1b2c3d4e5f67890
-      X-Real-Ip: 101.202.303.404
-      X-Forwarded-For: 101.202.303.404
-    # Optional: keep only the links you want. A filter is a recursive tree of
-    # leaf and branch nodes; a link is used only if the tree matches it.
+  # User-facing inbounds. Every listener is optional and works the same way: it is
+  # on when its block is present (set `enabled: false` to switch it off without
+  # deleting it) and off when absent. If this whole section is omitted, http and
+  # socks are on with the defaults below. At least one proxy listener (http, socks
+  # or tun) must be enabled; `bridge` is not a proxy inbound and does not count.
+  # The http/socks inbounds are unauthenticated: keep them on loopback.
+  listeners:
+    http:
+      listen: "127.0.0.1:8080"
+    socks:
+      listen: "127.0.0.1:1080"
+    # Optional TUN inbound (Linux, needs CAP_NET_ADMIN and the `ip` tool). kudzu
+    # creates the device, assigns the address and brings it up; it stays up across
+    # failovers. Routing the host's traffic into it (ip rule/route) is up to you;
+    # keep the proxy servers themselves out of that route or their traffic will loop.
+    # tun:
+    #   name: tun0               # default tun0
+    #   address: 10.0.0.1/24     # CIDR, default 10.0.0.1/24
+    #   mtu: 1500                # default 1500
     #
-    #   leaf:   field / op / value  (+ optional `not: true` to negate)
-    #   branch: `and:` or `or:` holding a list of sub-filters (also negatable)
-    #
-    #   fields: name protocol host port user network security sni alpn flow path
-    #   ops:    contains (default) · equals · prefix · suffix · regex
-    #           (all case-insensitive except regex)
-    #
-    # The interactive `kudzu use <url>` picker builds this block for you.
-    #
-    # Example: US or Germany servers, but never anything marked "expire".
-    filter:
-      and:
-        - or:
-            - { field: name, op: contains, value: "US" }
-            - { field: name, op: contains, value: "DE" }
-        - { field: name, op: contains, value: "expire", not: true }
+    # Optional bridge for VMs/containers that should reach the network only through
+    # kudzu. A TUN device is L3 and cannot be a bridge port, so kudzu instead owns the
+    # bridge address (the guests' gateway) and serves DHCP on it. The bridge is always
+    # sealed into the tun device, so it requires `tun` above: kudzu installs an nft
+    # table (guests may only be forwarded to the tun, no spoofing, no IPv6, the host
+    # answers only DHCP) plus ip rules routing the bridge into <routeTable>, with a
+    # prohibit rule behind them so guests have NO connectivity (instead of leaking
+    # out the host's uplink) whenever the tunnel is down. The seal is installed before
+    # the bridge gets its address and is deliberately LEFT IN PLACE when kudzu exits;
+    # remove it with `kudzu unseal`. kudzu sends private destination ranges direct,
+    # guests' too, so guests can reach the host's LAN. Needs CAP_NET_ADMIN, CAP_NET_BIND_SERVICE and the `ip` and `nft` tools. If
+    # Docker is present, DOCKER-USER accepts are added so its FORWARD drop does not
+    # block the bridge. Docker keeps its own IPAM, so keep the dhcp range clear of the
+    # network's --ip-range. Leases persist to <dataDir>/dhcp-leases.json.
+    # bridge:
+    #   name: br-kz                # required
+    #   address: 10.77.0.1/24      # required; kudzu's own address and the guests' gateway
+    #   create: false              # create the bridge if it does not exist
+    #   routeTable: 7100          # routing table for the bridge's route via the tun;
+    #                              # ip rule priorities are routeTable and routeTable+1
+    #   dhcp:                      # omit to only set up the bridge address
+    #     range: 10.77.0.100-10.77.0.250
+    #     dns: [1.1.1.1]           # default 1.1.1.1; should be reachable through the tunnel
+    #     lease: 12h
+    #     mtu: 0                   # 0 = advertise listeners.tun.mtu when tun is on
+    #     reservations:
+    #       "aa:bb:cc:dd:ee:ff": 10.77.0.50
 
-# Optional: individual proxy links, always included ahead of subscription links.
-# Schemes: vless, vmess, trojan, ss, tt (TrustTunnel deep link, tt://?<base64url>).
-# Check any link without touching the running daemon: kudzu test '<link>'
-# links:
-#   - "vless://uuid@host:443?security=reality&sni=example.com&pbk=...#My server"
-#   - "tt://?AAECAQ92cG4uZXhhbXBsZS5jb20..."
+  subscriptions:
+    - name: provider-a
+      url: "https://example.com/sub/your-token-here"
+    - name: provider-b
+      url: "https://raw.githubusercontent.com/user/repo/main/sub.txt"
+      userAgent: "Happ/3.13.0"
+      headers:
+        X-Device-Os: Android
+        X-Device-Locale: en
+        X-Device-Model: ELP-NX1
+        X-Ver-Os: "15"
+        X-Hwid: a1b2c3d4e5f67890
+        X-Real-Ip: 101.202.303.404
+        X-Forwarded-For: 101.202.303.404
+      # Optional: keep only the links you want. A filter is a recursive tree of
+      # leaf and branch nodes; a link is used only if the tree matches it.
+      #
+      #   leaf:   field / op / value  (+ optional `not: true` to negate)
+      #   branch: `and:` or `or:` holding a list of sub-filters (also negatable)
+      #
+      #   fields: name protocol host port user network security sni alpn flow path
+      #   ops:    contains (default) · equals · prefix · suffix · regex
+      #           (all case-insensitive except regex)
+      #
+      # The interactive `kudzu use <url>` picker builds this block for you.
+      #
+      # Example: US or Germany servers, but never anything marked "expire".
+      filter:
+        and:
+          - or:
+              - { field: name, op: contains, value: "US" }
+              - { field: name, op: contains, value: "DE" }
+          - { field: name, op: contains, value: "expire", not: true }
 
-# Optional: proxy chains. Without `pools`, every subscription and link above is
-# one failover pool and traffic leaves through a single proxy. With pools, the
-# chain lists pools entry first: the entry hop dials its server directly, each
-# later hop reaches its server through the hops before it, and traffic leaves
-# from the last. Each hop fails over within its own pool (a dead entry is
-# replaced without touching the exit), and hops may use different cores (a tt
-# entry with a vless exit, say). With pools set, every subscription must be in a
-# pool and standalone links go in a pool's `links`. Test a chain first with
-#   kudzu test --via '<entry link>' '<exit link>'
-# pools:
-#   entry:
-#     subscriptions: [provider-a]
-#     filter: { field: name, op: contains, value: "DE" }   # after each subscription's own filter
-#   exit:
-#     subscriptions: [provider-b]
-#     links: ["vless://uuid@exit.example.com:443?security=tls#Exit"]
-# chain: [entry, exit]   # at most 8 hops
+  # Optional: individual proxy links, always included ahead of subscription links.
+  # Schemes: vless, vmess, trojan, ss, tt (TrustTunnel deep link, tt://?<base64url>).
+  # Check any link without touching the running daemon: kudzu test '<link>'
+  # links:
+  #   - "vless://uuid@host:443?security=reality&sni=example.com&pbk=...#My server"
+  #   - "tt://?AAECAQ92cG4uZXhhbXBsZS5jb20..."
 
-refresh_interval: 6h
-cache_file: ./kudzu-cache.json
-data_dir: .
+  # Optional: proxy chains. Without `pools`, every subscription and link above is
+  # one failover pool and traffic leaves through a single proxy. With pools, the
+  # chain lists pools entry first: the entry hop dials its server directly, each
+  # later hop reaches its server through the hops before it, and traffic leaves
+  # from the last. Each hop fails over within its own pool (a dead entry is
+  # replaced without touching the exit), and hops may use different cores (a tt
+  # entry with a vless exit, say). With pools set, every subscription must be in a
+  # pool and standalone links go in a pool's `links`. Test a chain first with
+  #   kudzu test --via '<entry link>' '<exit link>'
+  # pools:
+  #   entry:
+  #     subscriptions: [provider-a]
+  #     filter: { field: name, op: contains, value: "DE" }   # after each subscription's own filter
+  #   exit:
+  #     subscriptions: [provider-b]
+  #     links: ["vless://uuid@exit.example.com:443?security=tls#Exit"]
+  # chain: [entry, exit]   # at most 8 hops
 
-stall_detection_window: 50
+  refreshInterval: 6h
+  cacheFile: ./kudzu-cache.json
+  dataDir: .
 
-# Active liveness probe. Drives synthetic browser-like traffic through the chain
-# to catch a dead link even while you are idle, and fails over after
-# `failure_threshold` consecutive failed requests. Timing mimics real browsing (a
-# bursty ON/OFF process) instead of a fixed beacon, and it stays silent while your
-# own traffic is flowing, so it is not fingerprintable by DPI or timing analysis.
-# The whole block is optional; omit it to accept the defaults shown here.
-probe:
-  enabled: true
-  think_median: 45s      # median of the long, heavy-tailed gap between bursts
-  think_max: 300s        # ceiling on a single gap
-  burst_min: 1           # requests per burst (a synthetic "page load")
-  burst_max: 4
-  intra_mean: 1200ms     # mean spacing between requests within a burst
-  idle_grace: 8s         # skip a burst if real traffic was seen this recently
-  timeout: 10s           # per-request deadline
-  failure_threshold: 3   # consecutive failed requests before failover
-  # destinations: []     # optional override; empty uses a built-in pool of
-                         # popular HTTPS sites (apple.com, cloudflare.com, ...)
+  stallDetectionWindow: 50
 
-log_level: info
+  # Active liveness probe. Drives synthetic browser-like traffic through the chain
+  # to catch a dead link even while you are idle, and fails over after
+  # `failureThreshold` consecutive failed requests. Timing mimics real browsing (a
+  # bursty ON/OFF process) instead of a fixed beacon, and it stays silent while your
+  # own traffic is flowing, so it is not fingerprintable by DPI or timing analysis.
+  # The whole block is optional; omit it to accept the defaults shown here.
+  probe:
+    enabled: true
+    thinkMedian: 45s      # median of the long, heavy-tailed gap between bursts
+    thinkMax: 300s        # ceiling on a single gap
+    burstMin: 1           # requests per burst (a synthetic "page load")
+    burstMax: 4
+    intraMean: 1200ms     # mean spacing between requests within a burst
+    idleGrace: 8s         # skip a burst if real traffic was seen this recently
+    timeout: 10s           # per-request deadline
+    failureThreshold: 3   # consecutive failed requests before failover
+    # destinations: []     # optional override; empty uses a built-in pool of
+                           # popular HTTPS sites (apple.com, cloudflare.com, ...)
 
-# Unix socket the daemon serves status on, queried by `kudzu status`. Omit to use
-# the per-user default (/run/kudzu/kudzu.sock as root, else $XDG_RUNTIME_DIR/kudzu/kudzu.sock).
-# control_socket: /run/kudzu/kudzu.sock
+  logLevel: info
+
+  # Unix socket the daemon serves status on, queried by `kudzu status`. Omit to use
+  # the per-user default (/run/kudzu/kudzu.sock as root, else $XDG_RUNTIME_DIR/kudzu/kudzu.sock).
+  # controlSocket: /run/kudzu/kudzu.sock
+
+# The file may also hold Core and CoreConfig documents, defining a core inline
+# instead of in cores.files: a third-party core, or a default's replacement
+# (same name). `kudzu bundle ls -o yaml` prints the defaults as a starting
+# point. Inline documents load after cores.files.
+# ---
+# apiVersion: kudzu/v1alpha1
+# kind: Core
+# metadata: {name: sing-box}
+# spec:
+#   version: v1.12.0
+#   platforms:
+#     linux/amd64: {arch: amd64, sha256: <pinned sha256>}
+#   source:
+#     url: "https://github.com/SagerNet/sing-box/releases/download/{{.Version}}/sing-box-{{.Version}}-linux-{{.Arch}}.tar.gz"
+#     archive: {format: tar.gz, member: "sing-box-{{.Version}}-linux-{{.Arch}}/sing-box"}
+#   boot:
+#     args: [run, -c, "{{.Paths.ConfigPath}}"]
+#     config: {file: config.json, format: json}
+# ---
+# apiVersion: kudzu/v1alpha1
+# kind: CoreConfig
+# metadata: {name: sing-box}
+# spec:
+#   core: sing-box
+#   outboundTypes: {...}         # settingsSchema + template per type
+#   routing: {template: route}
+#   ingress: {template: ingress/socks}
+#   templates: |
+#     {{- define "document" -}} ... {{- end}}

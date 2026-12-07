@@ -18,7 +18,7 @@ func explainCmd(args []string) {
 	recursive := fs.Bool("r", false, "list all descendants, not just direct children")
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: kudzu explain [-r] [key]")
-		fmt.Fprintln(os.Stderr, "  e.g. kudzu explain listeners.bridge.dhcp")
+		fmt.Fprintln(os.Stderr, "  e.g. kudzu explain spec.listeners.bridge.dhcp")
 		fs.PrintDefaults()
 	}
 	// Allow the flag after the key too: `kudzu explain listeners -r`.
@@ -51,7 +51,8 @@ func printExplain(w io.Writer, doc *config.Doc, children []config.Doc) {
 		}
 		fmt.Fprintf(w, "\n%s\n", doc.Desc)
 	} else {
-		fmt.Fprintln(w, "Top-level config keys. Run `kudzu explain <key>` for details.")
+		fmt.Fprintln(w, "A kudzu config is a NodeConfig manifest. Run `kudzu explain <key>` for details,")
+		fmt.Fprintln(w, "e.g. `kudzu explain spec` or `kudzu explain spec.listeners.tun`.")
 	}
 	if len(children) == 0 {
 		return

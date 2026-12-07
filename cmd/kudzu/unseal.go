@@ -16,8 +16,8 @@ import (
 // its ip rules, routing table, DOCKER-USER accepts and nft table go away.
 func unsealCmd(args []string) {
 	fs := flag.NewFlagSet("unseal", flag.ExitOnError)
-	configPath := fs.String("config", "", "path to config file (used to find data_dir and the control socket)")
-	dataDir := fs.String("data-dir", "", "directory holding seal-state.json (default: data_dir from the config, else .)")
+	configPath := fs.String("config", "", "path to config file (used to find dataDir and the control socket)")
+	dataDir := fs.String("data-dir", "", "directory holding seal-state.json (default: dataDir from the config, else .)")
 	force := fs.Bool("force", false, "unseal even if a daemon answers on the control socket")
 	fs.Parse(args)
 

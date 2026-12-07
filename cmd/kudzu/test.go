@@ -37,7 +37,7 @@ func (v *viaFlags) Set(s string) error { *v = append(*v, s); return nil }
 
 func testCmd(args []string) {
 	fs := flag.NewFlagSet("test", flag.ExitOnError)
-	configPath := fs.String("config", "", "config file for cores and data_dir (default: discovered config, else built-in defaults)")
+	configPath := fs.String("config", "", "config file for cores and dataDir (default: discovered config, else built-in defaults)")
 	testURL := fs.String("url", defaultTestURL, "endpoint to request through the proxy")
 	timeout := fs.Duration("timeout", 15*time.Second, "time limit for each core to come up and for the request")
 	verbose := fs.Bool("v", false, "stream core logs to stderr")
@@ -176,7 +176,7 @@ func runTest(rawLinks []string, configPath, testURL string, timeout time.Duratio
 	return 0
 }
 
-// loadTestConfig loads the config only for cores and data_dir; it is not
+// loadTestConfig loads the config only for cores and dataDir; it is not
 // validated (a test doesn't need subscriptions) and nothing is written back.
 func loadTestConfig(path string) (*config.Config, error) {
 	if path == "" {
