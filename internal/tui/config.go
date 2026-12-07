@@ -1,0 +1,876 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"slices"
+	"sort"
+	"strings"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"gopkg.in/yaml.v3"
+
+	"kudzu/internal/config"
+	"kudzu/internal/control"
+	"kudzu/internal/filter"
+	"kudzu/internal/link"
+)
+
+type (
+	configMsg struct {
+		doc *control.ConfigDoc
+		err error
+	}
+	putMsg struct {
+		res control.ActionResult
+		err error
+	}
+	editorDoneMsg struct {
+		path string
+		err  error
+	}
+)
+
+type pane int
+
+const (
+	paneSubs pane = iota
+	paneLinks
+	panePools
+	paneChain
+	numPanes
+)
+
+var paneNames = [numPanes]string{"Subscriptions", "Links", "Pools", "Chain"}
+
+// configEditor is the Config tab. It edits the four spec keys that make the
+// chain (subscriptions, links, pools, chain) as typed values and writes only
+// the keys that changed back into the file as read, so every other key,
+// comment and inline Core document stays as it was. Anything else is edited
+// as text in $EDITOR.
+type configEditor struct {
+	loaded, loading bool
+	loadErr         error
+	doc             *control.ConfigDoc
+	// base is the text the typed edits apply to: the file as read, or as it
+	// came back from $EDITOR.
+	base string
+	// raw is $EDITOR's text when it does not parse; the panes are then
+	// unavailable until it is fixed.
+	raw    string
+	rawErr error
+
+	subs    []config.SubscriptionConfig
+	links   []string
+	pools   map[string]config.PoolConfig
+	chain   []string
+	changed map[string]bool
+
+	content string // what a write sends
+	verr    error  // content's validation error
+	dirty   bool
+
+	pane pane
+	cur  [numPanes]int
+	form *form
+
+	diff    []string
+	diffOff int
+	writing bool
+}
+
+func newConfigEditor() configEditor {
+	return configEditor{changed: map[string]bool{}}
+}
+
+func (c *configEditor) load(m *Model) tea.Cmd {
+	api := m.api
+	return func() tea.Msg {
+		d, err := call(api.Config)
+		return configMsg{doc: d, err: err}
+	}
+}
+
+// open starts editing text (the daemon's file, or $EDITOR's output).
+func (c *configEditor) open(text string) error {
+	ed, err := config.ParseEditable([]byte(text))
+	if err != nil {
+		return err
+	}
+	var subs []config.SubscriptionConfig
+	var links, chain []string
+	var pools map[string]config.PoolConfig
+	for key, v := range map[string]any{"subscriptions": &subs, "links": &links, "pools": &pools, "chain": &chain} {
+		if _, err := ed.Get(key, v); err != nil {
+			return fmt.Errorf("spec.%s: %w", key, err)
+		}
+	}
+	c.base, c.raw, c.rawErr = text, "", nil
+	c.subs, c.links, c.pools, c.chain = subs, links, pools, chain
+	if c.pools == nil {
+		c.pools = map[string]config.PoolConfig{}
+	}
+	c.changed = map[string]bool{}
+	c.render()
+	return nil
+}
+
+// subYAML writes a subscription without its unset keys.
+type subYAML struct {
+	URL       string            `yaml:"url"`
+	Name      string            `yaml:"name,omitempty"`
+	UserAgent string            `yaml:"userAgent,omitempty"`
+	Headers   map[string]string `yaml:"headers,omitempty"`
+	Filter    *filter.Filter    `yaml:"filter,omitempty"`
+}
+
+// render applies the changed keys to base, giving the content a write sends,
+// and validates it.
+func (c *configEditor) render() {
+	defer func() { c.dirty = c.doc != nil && c.content != c.doc.Content }()
+	if c.raw != "" {
+		c.content, c.verr = c.raw, c.rawErr
+		return
+	}
+	ed, err := config.ParseEditable([]byte(c.base))
+	if err != nil {
+		c.content, c.verr = c.base, err
+		return
+	}
+	set := map[string]any{"links": c.links, "pools": c.pools, "chain": c.chain}
+	subs := make([]subYAML, len(c.subs))
+	for i, s := range c.subs {
+		subs[i] = subYAML{URL: s.URL, Name: s.Name, UserAgent: s.UserAgent, Headers: s.Headers, Filter: s.Filter}
+	}
+	set["subscriptions"] = subs
+	for key, v := range set {
+		if c.changed[key] {
+			if err := ed.Set(key, v); err != nil {
+				c.content, c.verr = c.base, err
+				return
+			}
+		}
+	}
+	out, err := ed.Marshal()
+	if err != nil {
+		c.content, c.verr = c.base, err
+		return
+	}
+	c.content = string(out)
+	if !c.anyChanged() {
+		c.content = c.base
+	}
+	c.verr = validate(c.content)
+}
+
+func (c *configEditor) anyChanged() bool {
+	for _, v := range c.changed {
+		if v {
+			return true
+		}
+	}
+	return false
+}
+
+// validate is the daemon's check short of loading cores, whose files the
+// TUI's user may not be able to read; the daemon checks those on write.
+func validate(content string) error {
+	cfg, err := config.Parse([]byte(content))
+	if err != nil {
+		return err
+	}
+	cfg.Defaults()
+	return cfg.Validate()
+}
+
+func (c *configEditor) touch(keys ...string) {
+	for _, k := range keys {
+		c.changed[k] = true
+	}
+	c.render()
+}
+
+func (c *configEditor) update(m *Model, msg tea.Msg) tea.Cmd {
+	switch msg := msg.(type) {
+	case configMsg:
+		c.loading = false
+		if msg.err != nil {
+			c.loadErr = msg.err
+			return nil
+		}
+		c.loadErr, c.doc, c.loaded = nil, msg.doc, true
+		if err := c.open(msg.doc.Content); err != nil {
+			c.raw, c.rawErr = msg.doc.Content, err
+			c.render()
+		}
+	case putMsg:
+		c.writing = false
+		switch {
+		case control.IsCode(msg.err, 409):
+			m.note("the config file changed on disk since it was read: u reloads it (dropping these edits), E edits by hand", true)
+		case msg.err != nil:
+			m.note("write config: "+describeErr(msg.err), true)
+		default:
+			c.diff = nil
+			m.note(msg.res.Note, false)
+			return c.load(m)
+		}
+	case editorDoneMsg:
+		defer os.Remove(msg.path)
+		if msg.err != nil {
+			m.note("editor: "+msg.err.Error(), true)
+			return nil
+		}
+		text, err := os.ReadFile(msg.path)
+		if err != nil {
+			m.note("editor: "+err.Error(), true)
+			return nil
+		}
+		if err := c.open(string(text)); err != nil {
+			c.raw, c.rawErr = string(text), err
+			c.render()
+			m.note("the edited config does not parse; E to fix it", true)
+			return nil
+		}
+		if c.dirty {
+			m.note("edited; w reviews and writes it", false)
+		}
+	}
+	return nil
+}
+
+func (c *configEditor) hints() string {
+	switch {
+	case c.form != nil:
+		return "enter save · tab next field · esc cancel"
+	case c.diff != nil:
+		return "y write · ↑/↓ scroll · esc back"
+	case c.raw != "":
+		return "E edit as text · u reload from the daemon"
+	}
+	h := "←/→ section · ↑/↓ select · a add · e edit · d delete"
+	switch c.pane {
+	case paneChain:
+		h += " · K/J move"
+	case panePools:
+		if len(c.pools) == 0 {
+			h += " · c create pools"
+		}
+	}
+	return h + " · w write · E $EDITOR · u reload"
+}
+
+func (c *configEditor) key(m *Model, k tea.KeyMsg) tea.Cmd {
+	if c.form != nil {
+		done, cmd := c.form.key(k)
+		if done {
+			c.form = nil
+		}
+		return cmd
+	}
+	if !c.loaded {
+		if k.String() == "u" {
+			return c.load(m)
+		}
+		return nil
+	}
+	if c.diff != nil {
+		return c.diffKey(m, k)
+	}
+	switch k.String() {
+	case "u":
+		if c.dirty {
+			m.prompt = &prompt{text: "drop these edits and reload the config? [y/N]", keys: map[string]tea.Cmd{"y": c.load(m)}}
+			return nil
+		}
+		return c.load(m)
+	case "E":
+		return c.edit()
+	case "w":
+		switch {
+		case !c.dirty:
+			m.note("nothing to write", false)
+		case c.verr != nil:
+			m.note("fix the config first: "+c.verr.Error(), true)
+		default:
+			c.diff, c.diffOff = lineDiff(c.doc.Content, c.content, 3), 0
+		}
+		return nil
+	}
+	if c.raw != "" {
+		return nil
+	}
+	switch k.String() {
+	case "left", "h":
+		c.pane = (c.pane + numPanes - 1) % numPanes
+	case "right", "l":
+		c.pane = (c.pane + 1) % numPanes
+	case "up", "k":
+		c.cur[c.pane]--
+	case "down", "j":
+		c.cur[c.pane]++
+	case "a":
+		c.add(m)
+	case "e", "enter":
+		c.editItem(m)
+	case "d", "delete":
+		c.del(m)
+	case "K":
+		c.move(-1)
+	case "J":
+		c.move(1)
+	case "c":
+		if c.pane == panePools && len(c.pools) == 0 {
+			c.toPools(m)
+		}
+	}
+	c.clamp()
+	return nil
+}
+
+func (c *configEditor) diffKey(m *Model, k tea.KeyMsg) tea.Cmd {
+	switch k.String() {
+	case "esc", "n", "q":
+		c.diff = nil
+	case "up", "k":
+		c.diffOff = max(c.diffOff-1, 0)
+	case "down", "j":
+		c.diffOff = min(c.diffOff+1, max(len(c.diff)-1, 0))
+	case "pgup":
+		c.diffOff = max(c.diffOff-10, 0)
+	case "pgdown":
+		c.diffOff = min(c.diffOff+10, max(len(c.diff)-1, 0))
+	case "y":
+		if c.writing {
+			return nil
+		}
+		c.writing = true
+		api, content, hash := m.api, c.content, c.doc.Hash
+		return func() tea.Msg {
+			res, err := call(func(ctx context.Context) (control.ActionResult, error) { return api.PutConfig(ctx, content, hash) })
+			return putMsg{res: res, err: err}
+		}
+	}
+	return nil
+}
+
+// edit opens the working config in $VISUAL/$EDITOR (vi by default).
+func (c *configEditor) edit() tea.Cmd {
+	f, err := os.CreateTemp("", "kudzu-config-*.yaml") // 0600: it holds credentials
+	if err != nil {
+		return func() tea.Msg { return editorDoneMsg{err: err} }
+	}
+	_, err = f.WriteString(c.content)
+	f.Close()
+	if err != nil {
+		return func() tea.Msg { return editorDoneMsg{path: f.Name(), err: err} }
+	}
+	editor := os.Getenv("VISUAL")
+	if editor == "" {
+		editor = os.Getenv("EDITOR")
+	}
+	if editor == "" {
+		editor = "vi"
+	}
+	args := append(strings.Fields(editor), f.Name())
+	path := f.Name()
+	return tea.ExecProcess(exec.Command(args[0], args[1:]...), func(err error) tea.Msg {
+		return editorDoneMsg{path: path, err: err}
+	})
+}
+
+func (c *configEditor) size(p pane) int {
+	switch p {
+	case paneSubs:
+		return len(c.subs)
+	case paneLinks:
+		return len(c.links)
+	case panePools:
+		return len(c.pools)
+	}
+	return len(c.chain)
+}
+
+func (c *configEditor) clamp() {
+	for p := range numPanes {
+		c.cur[p] = min(max(c.cur[p], 0), max(c.size(p)-1, 0))
+	}
+}
+
+func (c *configEditor) poolNames() []string {
+	names := make([]string, 0, len(c.pools))
+	for n := range c.pools {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// filterText renders f as one line of YAML (flow style).
+func filterText(f *filter.Filter) string {
+	if f == nil {
+		return ""
+	}
+	var n yaml.Node
+	if err := n.Encode(f); err != nil {
+		return ""
+	}
+	var flow func(*yaml.Node)
+	flow = func(n *yaml.Node) {
+		if n.Kind == yaml.MappingNode || n.Kind == yaml.SequenceNode {
+			n.Style = yaml.FlowStyle
+		}
+		for _, ch := range n.Content {
+			flow(ch)
+		}
+	}
+	flow(&n)
+	out, err := yaml.Marshal(&n)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// parseFilter reads a filter written as YAML; "" is no filter.
+func parseFilter(s string) (*filter.Filter, error) {
+	if s == "" {
+		return nil, nil
+	}
+	var f filter.Filter
+	if err := yaml.Unmarshal([]byte(s), &f); err != nil {
+		return nil, fmt.Errorf("filter: %w", err)
+	}
+	if err := f.Validate(); err != nil {
+		return nil, fmt.Errorf("filter: %w", err)
+	}
+	return &f, nil
+}
+
+const filterHint = "{field: name, op: contains, value: US}  (or: {or: [...]}, {and: [...]})"
+
+func splitList(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' })
+}
+
+func (c *configEditor) subForm(title string, i int) {
+	var s config.SubscriptionConfig
+	if i >= 0 {
+		s = c.subs[i]
+	}
+	c.form = newForm(title, []field{
+		{"name", s.Name, "unique when pools are used"},
+		{"url", s.URL, "https://example.com/sub"},
+		{"user agent", s.UserAgent, "default"},
+		{"filter", filterText(s.Filter), filterHint},
+	}, func(v []string) error {
+		if !strings.HasPrefix(v[1], "http://") && !strings.HasPrefix(v[1], "https://") {
+			return errors.New("url: needs http:// or https://")
+		}
+		f, err := parseFilter(v[3])
+		if err != nil {
+			return err
+		}
+		for j, o := range c.subs {
+			if j != i && v[0] != "" && o.Name == v[0] {
+				return fmt.Errorf("name: %q is taken", v[0])
+			}
+		}
+		ns := s
+		ns.Name, ns.URL, ns.UserAgent, ns.Filter = v[0], v[1], v[2], f
+		if i < 0 {
+			c.subs = append(c.subs, ns)
+			c.cur[paneSubs] = len(c.subs) - 1
+			c.touch("subscriptions")
+			return nil
+		}
+		old := c.subs[i].Name
+		c.subs[i] = ns
+		keys := []string{"subscriptions"}
+		if old != "" && old != ns.Name && c.renameSubRefs(old, ns.Name) {
+			keys = append(keys, "pools")
+		}
+		c.touch(keys...)
+		return nil
+	})
+}
+
+// renameSubRefs renames (or, with to "", removes) a subscription in the
+// pools naming it, reporting whether any did.
+func (c *configEditor) renameSubRefs(from, to string) bool {
+	found := false
+	for name, p := range c.pools {
+		var subs []string
+		hit := false
+		for _, s := range p.Subscriptions {
+			if s == from {
+				hit = true
+				if to == "" {
+					continue
+				}
+				s = to
+			}
+			subs = append(subs, s)
+		}
+		if hit {
+			p.Subscriptions = subs
+			c.pools[name] = p
+			found = true
+		}
+	}
+	return found
+}
+
+func (c *configEditor) poolForm(title, name string) {
+	p := c.pools[name]
+	c.form = newForm(title, []field{
+		{"name", name, "e.g. entry, exit"},
+		{"subscriptions", strings.Join(p.Subscriptions, ", "), "subscription names, comma-separated"},
+		{"links", strings.Join(p.Links, " "), "standalone proxy links, space-separated"},
+		{"filter", filterText(p.Filter), filterHint},
+	}, func(v []string) error {
+		if v[0] == "" {
+			return errors.New("name: required")
+		}
+		if _, taken := c.pools[v[0]]; taken && v[0] != name {
+			return fmt.Errorf("name: pool %q exists", v[0])
+		}
+		subs := splitList(v[1])
+		for _, s := range subs {
+			if !slices.ContainsFunc(c.subs, func(sc config.SubscriptionConfig) bool { return sc.Name == s }) {
+				return fmt.Errorf("subscriptions: no subscription named %q", s)
+			}
+		}
+		links := strings.Fields(v[2])
+		for _, l := range links {
+			if _, err := link.ParseLink(l); err != nil {
+				return fmt.Errorf("links: %w", err)
+			}
+		}
+		f, err := parseFilter(v[3])
+		if err != nil {
+			return err
+		}
+		if len(subs) == 0 && len(links) == 0 {
+			return errors.New("a pool needs subscriptions or links")
+		}
+		keys := []string{"pools"}
+		if name != "" && name != v[0] {
+			delete(c.pools, name)
+			for i, ch := range c.chain {
+				if ch == name {
+					c.chain[i] = v[0]
+					keys = append(keys, "chain")
+				}
+			}
+		}
+		c.pools[v[0]] = config.PoolConfig{Subscriptions: subs, Links: links, Filter: f}
+		c.cur[panePools] = slices.Index(c.poolNames(), v[0])
+		c.touch(keys...)
+		return nil
+	})
+}
+
+func (c *configEditor) add(m *Model) {
+	switch c.pane {
+	case paneSubs:
+		c.subForm("new subscription", -1)
+	case paneLinks:
+		if len(c.pools) > 0 {
+			m.note("with pools, standalone links go in a pool (Pools section)", true)
+			return
+		}
+		c.form = newForm("new link", []field{{"link", "", "vless://… trojan://… ss://… tt://…"}}, func(v []string) error {
+			if _, err := link.ParseLink(v[0]); err != nil {
+				return err
+			}
+			if slices.Contains(c.links, v[0]) {
+				return errors.New("already listed")
+			}
+			c.links = append(c.links, v[0])
+			c.cur[paneLinks] = len(c.links) - 1
+			c.touch("links")
+			return nil
+		})
+	case panePools:
+		if len(c.pools) == 0 {
+			m.note("c turns the implicit default pool into explicit pools first", true)
+			return
+		}
+		c.poolForm("new pool", "")
+	case paneChain:
+		if len(c.pools) == 0 {
+			m.note("without pools the chain is the default pool alone; create pools first", true)
+			return
+		}
+		if len(c.chain) >= config.MaxHops {
+			m.note(fmt.Sprintf("a chain has at most %d hops", config.MaxHops), true)
+			return
+		}
+		at := min(c.cur[paneChain]+1, len(c.chain))
+		c.form = newForm("add a hop", []field{{"pool", "", strings.Join(c.poolNames(), ", ")}}, func(v []string) error {
+			if _, ok := c.pools[v[0]]; !ok {
+				return fmt.Errorf("no pool %q (have: %s)", v[0], strings.Join(c.poolNames(), ", "))
+			}
+			c.chain = slices.Insert(c.chain, at, v[0])
+			c.cur[paneChain] = at
+			c.touch("chain")
+			return nil
+		})
+	}
+}
+
+func (c *configEditor) editItem(m *Model) {
+	i := c.cur[c.pane]
+	if i >= c.size(c.pane) {
+		return
+	}
+	switch c.pane {
+	case paneSubs:
+		c.subForm("edit subscription", i)
+	case paneLinks:
+		c.form = newForm("edit link", []field{{"link", c.links[i], ""}}, func(v []string) error {
+			if _, err := link.ParseLink(v[0]); err != nil {
+				return err
+			}
+			c.links[i] = v[0]
+			c.touch("links")
+			return nil
+		})
+	case panePools:
+		name := c.poolNames()[i]
+		c.poolForm("edit pool "+name, name)
+	case paneChain:
+		c.form = newForm(fmt.Sprintf("hop %d", i), []field{{"pool", c.chain[i], strings.Join(c.poolNames(), ", ")}}, func(v []string) error {
+			if _, ok := c.pools[v[0]]; !ok {
+				return fmt.Errorf("no pool %q", v[0])
+			}
+			c.chain[i] = v[0]
+			c.touch("chain")
+			return nil
+		})
+	}
+}
+
+func (c *configEditor) del(m *Model) {
+	i := c.cur[c.pane]
+	if i >= c.size(c.pane) {
+		return
+	}
+	var what string
+	var do func()
+	switch c.pane {
+	case paneSubs:
+		s := c.subs[i]
+		what = "subscription " + orURL(s)
+		do = func() {
+			c.subs = slices.Delete(c.subs, i, i+1)
+			keys := []string{"subscriptions"}
+			if s.Name != "" && c.renameSubRefs(s.Name, "") {
+				keys = append(keys, "pools")
+			}
+			c.touch(keys...)
+		}
+	case paneLinks:
+		what = "this link"
+		do = func() {
+			c.links = slices.Delete(c.links, i, i+1)
+			c.touch("links")
+		}
+	case panePools:
+		name := c.poolNames()[i]
+		what = "pool " + name + " (and its hops)"
+		do = func() {
+			delete(c.pools, name)
+			c.chain = slices.DeleteFunc(c.chain, func(s string) bool { return s == name })
+			c.touch("pools", "chain")
+		}
+	case paneChain:
+		what = fmt.Sprintf("hop %d (%s)", i, c.chain[i])
+		do = func() {
+			c.chain = slices.Delete(c.chain, i, i+1)
+			c.touch("chain")
+		}
+	}
+	m.prompt = &prompt{text: "delete " + what + "? [y/N]", keys: map[string]tea.Cmd{"y": func() tea.Msg {
+		return editDone{do}
+	}}}
+}
+
+// editDone carries an edit confirmed in a prompt back onto the update loop,
+// where it is safe to change the model.
+type editDone struct{ do func() }
+
+func orURL(s config.SubscriptionConfig) string {
+	if s.Name != "" {
+		return s.Name
+	}
+	return s.URL
+}
+
+func (c *configEditor) move(d int) {
+	if c.pane != paneChain {
+		return
+	}
+	i := c.cur[paneChain]
+	j := i + d
+	if j < 0 || j >= len(c.chain) {
+		return
+	}
+	c.chain[i], c.chain[j] = c.chain[j], c.chain[i]
+	c.cur[paneChain] = j
+	c.touch("chain")
+}
+
+// toPools turns the implicit default pool into an explicit one, so pools
+// can be added: every subscription gets a name, the top-level links move
+// into the pool, and the chain is that pool alone.
+func (c *configEditor) toPools(m *Model) {
+	taken := map[string]bool{}
+	for _, s := range c.subs {
+		taken[s.Name] = true
+	}
+	var names []string
+	for i := range c.subs {
+		if c.subs[i].Name == "" {
+			n := 1
+			for taken[fmt.Sprintf("sub-%d", n)] {
+				n++
+			}
+			c.subs[i].Name = fmt.Sprintf("sub-%d", n)
+			taken[c.subs[i].Name] = true
+		}
+		names = append(names, c.subs[i].Name)
+	}
+	c.pools = map[string]config.PoolConfig{config.DefaultPool: {Subscriptions: names, Links: c.links}}
+	c.links = nil
+	c.chain = []string{config.DefaultPool}
+	c.touch("subscriptions", "links", "pools", "chain")
+	m.note("made pool "+config.DefaultPool+" explicit; add pools and hops, then w", false)
+}
+
+func (c *configEditor) view(m *Model) string {
+	switch {
+	case c.loadErr != nil:
+		return errStyle.Render("\n  "+describeErr(c.loadErr)) + dimStyle.Render("\n\n  u retries")
+	case !c.loaded:
+		return dimStyle.Render("\n  loading the config…")
+	case c.form != nil:
+		return c.form.view(m.width)
+	case c.diff != nil:
+		return c.diffView(m)
+	}
+	var b strings.Builder
+	state := dimStyle.Render("no changes")
+	if c.dirty {
+		state = warnStyle.Render("modified")
+	}
+	if c.verr != nil {
+		state += "  " + errStyle.Render("invalid: "+c.verr.Error())
+	} else if c.dirty {
+		state += "  " + okStyle.Render("valid")
+	}
+	fmt.Fprintf(&b, " %s  %s\n", dimStyle.Render(c.doc.Path), state)
+	if c.raw != "" {
+		b.WriteString("\n  " + warnStyle.Render("the config was edited as text and does not parse; E edits it again, u drops it") + "\n")
+		return b.String()
+	}
+	var tabs []string
+	for p, n := range paneNames {
+		label := fmt.Sprintf(" %s (%d) ", n, c.size(pane(p)))
+		if pane(p) == c.pane {
+			label = selStyle.Render(label)
+		}
+		tabs = append(tabs, label)
+	}
+	b.WriteString(" " + strings.Join(tabs, " ") + "\n\n")
+
+	var rows []string
+	switch c.pane {
+	case paneSubs:
+		for _, s := range c.subs {
+			row := pad(control.OrOff(s.Name), 16) + " " + s.URL
+			if s.Filter != nil {
+				row += dimStyle.Render("  filter " + filterText(s.Filter))
+			}
+			rows = append(rows, row)
+		}
+	case paneLinks:
+		if len(c.pools) > 0 {
+			b.WriteString(dimStyle.Render("  with pools, standalone links belong to a pool") + "\n")
+		}
+		for _, l := range c.links {
+			label := l
+			if pl, err := link.ParseLink(l); err == nil {
+				label = pad(pl.Name, 24) + " " + dimStyle.Render(fmt.Sprintf("%s %s:%d", pl.Protocol, pl.Host, pl.Port))
+			}
+			rows = append(rows, label)
+		}
+	case panePools:
+		if len(c.pools) == 0 {
+			b.WriteString(dimStyle.Render("  no pools: every subscription and link is one implicit pool, run as a single hop") + "\n")
+			b.WriteString(dimStyle.Render("  c makes it explicit, so pools and hops can be added") + "\n")
+		}
+		for _, n := range c.poolNames() {
+			p := c.pools[n]
+			row := pad(n, 16) + fmt.Sprintf(" subs: %s · links: %d", control.OrOff(strings.Join(p.Subscriptions, ", ")), len(p.Links))
+			if p.Filter != nil {
+				row += dimStyle.Render("  filter " + filterText(p.Filter))
+			}
+			if !slices.Contains(c.chain, n) {
+				row += warnStyle.Render("  (not in the chain)")
+			}
+			rows = append(rows, row)
+		}
+	case paneChain:
+		if len(c.pools) == 0 {
+			b.WriteString(dimStyle.Render("  the chain is ["+config.DefaultPool+"]") + "\n")
+		}
+		for i, n := range c.chain {
+			role := "    "
+			switch {
+			case len(c.chain) == 1:
+				role = "only"
+			case i == 0:
+				role = "entry"
+			case i == len(c.chain)-1:
+				role = "exit"
+			}
+			rows = append(rows, fmt.Sprintf("hop %d  %s  %s", i, pad(role, 5), n))
+		}
+	}
+	if len(rows) == 0 {
+		b.WriteString(dimStyle.Render("  (empty) a adds one") + "\n")
+	}
+	avail := max(m.bodyHeight()-4, 1)
+	top := max(c.cur[c.pane]-avail+1, 0)
+	for i := top; i < len(rows) && i < top+avail; i++ {
+		row := "  " + rows[i]
+		if i == c.cur[c.pane] {
+			row = selStyle.Render(pad(row, m.width-2))
+		}
+		b.WriteString(row + "\n")
+	}
+	return b.String()
+}
+
+func (c *configEditor) diffView(m *Model) string {
+	var b strings.Builder
+	b.WriteString(" " + titleStyle.Render("write these changes to "+c.doc.Path+"?") + "\n\n")
+	rows := max(m.bodyHeight()-2, 1)
+	for _, l := range c.diff[c.diffOff:min(c.diffOff+rows, len(c.diff))] {
+		switch {
+		case strings.HasPrefix(l, "+ "):
+			l = addStyle.Render(l)
+		case strings.HasPrefix(l, "- "):
+			l = delStyle.Render(l)
+		default:
+			l = dimStyle.Render(l)
+		}
+		b.WriteString(" " + l + "\n")
+	}
+	return b.String()
+}

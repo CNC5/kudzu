@@ -2,13 +2,11 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"kudzu/internal/config"
 	"kudzu/internal/link"
 	"os"
@@ -180,11 +178,10 @@ type useConfigFile struct {
 	ControlSocket        string                      `yaml:"controlSocket,omitempty"`
 	Probe                yaml.Node                   `yaml:"probe,omitempty"`
 
-	// docs are the file's manifest documents and node the NodeConfig among
-	// them, written back around the merged spec so the envelope and any
-	// inline Core/CoreConfig documents survive; nil for a new file.
-	docs []*yaml.Node
-	node *yaml.Node
+	// ed is the file the spec was read from, written back around the merged
+	// spec so the envelope and any inline Core/CoreConfig documents survive;
+	// nil for a new file.
+	ed *config.Editable
 }
 
 // backfillDefaults fills only the settings the user hasn't set, so an existing
@@ -226,53 +223,22 @@ func loadForMerge(outPath string) *useConfigFile {
 		fmt.Fprintf(os.Stderr, "warning: could not parse existing config %s (%v); writing a fresh config\n", outPath, err)
 		return &useConfigFile{}
 	}
-	var docs []*yaml.Node
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	for {
-		n := &yaml.Node{}
-		if err := dec.Decode(n); errors.Is(err, io.EOF) {
-			break
-		} else if err != nil {
-			return fresh(err)
+	ed, err := config.ParseEditable(data)
+	if errors.Is(err, config.ErrNoNodeConfig) {
+		if _, err := config.Parse(data); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %s: %v\n", outPath, err)
+			os.Exit(1)
 		}
-		docs = append(docs, n)
+		return fresh(err)
+	} else if err != nil {
+		return fresh(err)
 	}
-	for _, d := range docs {
-		if kind, _ := field(d, "kind"); kind == nil || kind.Value != config.KindNodeConfig {
-			continue
-		}
-		var cfg useConfigFile
-		if spec, _ := field(d, "spec"); spec != nil {
-			if err := spec.Decode(&cfg); err != nil {
-				return fresh(err)
-			}
-		}
-		cfg.docs, cfg.node = docs, d
-		return &cfg
+	var cfg useConfigFile
+	if err := ed.Spec().Decode(&cfg); err != nil {
+		return fresh(err)
 	}
-	if _, err := config.Parse(data); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %s: %v\n", outPath, err)
-		os.Exit(1)
-	}
-	return fresh(fmt.Errorf("no %s document", config.KindNodeConfig))
-}
-
-// field returns the value node of key in a document's top-level mapping, and
-// the mapping.
-func field(doc *yaml.Node, key string) (*yaml.Node, *yaml.Node) {
-	m := doc
-	if m.Kind == yaml.DocumentNode && len(m.Content) == 1 {
-		m = m.Content[0]
-	}
-	if m.Kind != yaml.MappingNode {
-		return nil, nil
-	}
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
-			return m.Content[i+1], m
-		}
-	}
-	return nil, m
+	cfg.ed = ed
+	return &cfg
 }
 
 // refuseWithPools exits when the config defines pools: `use` adds to the
@@ -343,52 +309,17 @@ func confirmReplace(prompt string) bool {
 // marshalUseConfig writes cfg as the NodeConfig's spec: into the documents it
 // was read from, or as a new manifest.
 func marshalUseConfig(cfg *useConfigFile) (string, error) {
-	if cfg.node == nil {
-		out, err := marshalYAML(struct {
-			APIVersion string `yaml:"apiVersion"`
-			Kind       string `yaml:"kind"`
-			Metadata   struct {
-				Name string `yaml:"name"`
-			} `yaml:"metadata"`
-			Spec *useConfigFile `yaml:"spec"`
-		}{APIVersion: config.APIVersion, Kind: config.KindNodeConfig, Metadata: struct {
-			Name string `yaml:"name"`
-		}{Name: "kudzu"}, Spec: cfg})
-		return string(out), err
+	ed := cfg.ed
+	if ed == nil {
+		ed = config.NewEditable("kudzu")
 	}
 	spec := &yaml.Node{}
 	if err := spec.Encode(cfg); err != nil {
 		return "", err
 	}
-	if old, m := field(cfg.node, "spec"); old != nil {
-		*old = *spec
-	} else if m != nil {
-		m.Content = append(m.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: "spec"}, spec)
-	}
-	var parts []string
-	for _, d := range cfg.docs {
-		out, err := marshalYAML(d)
-		if err != nil {
-			return "", err
-		}
-		parts = append(parts, string(out))
-	}
-	return strings.Join(parts, "---\n"), nil
-}
-
-// marshalYAML encodes v with two-space indentation, as configs are written by
-// hand.
-func marshalYAML(v any) ([]byte, error) {
-	var b bytes.Buffer
-	enc := yaml.NewEncoder(&b)
-	enc.SetIndent(2)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	if err := enc.Close(); err != nil {
-		return nil, err
-	}
-	return b.Bytes(), nil
+	ed.SetSpec(spec)
+	out, err := ed.Marshal()
+	return string(out), err
 }
 
 func writeConfigAtomic(outPath, content string) error {

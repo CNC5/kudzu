@@ -2,55 +2,24 @@ package daemon
 
 import (
 	"context"
-	"encoding/json"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"time"
+
+	"kudzu/internal/control"
 )
 
-// Status is a point-in-time snapshot of the daemon's state, served over the
-// control socket to `kudzu status`. It is built on the main loop and published
-// into an atomic pointer, so the control server never touches loop-owned state.
-type Status struct {
-	// Name is the NodeConfig's metadata.name.
-	Name           string      `json:"name"`
-	Hops           []HopStatus `json:"hops"`
-	Subscriptions  int         `json:"subscriptions"`
-	Links          int         `json:"links"`
-	ListenHTTP     string      `json:"listen_http"`
-	ListenSOCKS5   string      `json:"listen_socks5"`
-	ListenTUN      string      `json:"listen_tun"`
-	Bridge         string      `json:"bridge"`
-	BridgeAttached bool        `json:"bridge_attached"`
-	DHCPLeases     []DHCPLease `json:"dhcp_leases,omitempty"`
-	StartTime      time.Time   `json:"start_time"`
-	LastRefresh    time.Time   `json:"last_refresh"`
-	Uptime         string      `json:"uptime"`
-
-	ProbeEnabled    bool      `json:"probe_enabled"`
-	LastProbeTime   time.Time `json:"last_probe_time"`
-	LastProbeOK     bool      `json:"last_probe_ok"`
-	LastProbeDest   string    `json:"last_probe_dest"`
-	ProbeFailStreak int       `json:"probe_fail_streak"`
-}
-
-// HopStatus is one chain hop: its pool, the link it runs (Index of Size) and
-// the bytes through its core's ingress (for the exit hop, all traffic out).
-type HopStatus struct {
-	Pool  string `json:"pool"`
-	Index int    `json:"index"`
-	Size  int    `json:"size"`
-	Link  string `json:"link,omitempty"`
-	Core  string `json:"core,omitempty"`
-	Up    bool   `json:"up"`
-	Bytes struct {
-		Up   int64 `json:"up"`
-		Down int64 `json:"down"`
-	} `json:"bytes"`
-}
+// Status, HopStatus and DHCPLease are the control socket's wire types.
+type (
+	Status    = control.Status
+	HopStatus = control.HopStatus
+	DHCPLease = control.DHCPLease
+)
 
 // publishStatus snapshots the current daemon state into d.status. Must be called
 // from the main loop goroutine (the sole writer of proxyCount/lastRefresh/etc.).
@@ -95,6 +64,37 @@ func (d *Daemon) publishStatus() {
 		ProbeEnabled:  c.Probe.IsEnabled(),
 	}
 	d.status.Store(s)
+	d.publishPools()
+}
+
+// publishPools snapshots every pool's placed links for /pools. Main loop
+// only, like publishStatus.
+func (d *Daemon) publishPools() {
+	names := make([]string, 0, len(d.pools))
+	for name := range d.pools {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]control.PoolStatus, 0, len(names))
+	for _, name := range names {
+		p := d.pools[name]
+		ps := control.PoolStatus{Name: name, Subscriptions: p.cfg.Subscriptions, Links: make([]control.LinkInfo, len(p.cands))}
+		for i, c := range p.cands {
+			li := control.LinkInfo{Index: i}
+			if c.link != nil {
+				li.Name, li.Server = c.link.Name, net.JoinHostPort(c.link.Host, strconv.Itoa(c.link.Port))
+			}
+			if c.placed != nil {
+				li.Type, li.Security = c.placed.Type, c.placed.Security
+				if c.placed.Entry != nil {
+					li.Core = c.placed.Entry.Name
+				}
+			}
+			ps.Links[i] = li
+		}
+		out = append(out, ps)
+	}
+	d.poolsSnap.Store(&out)
 }
 
 // serveControl runs a small HTTP server over a Unix domain socket that reports
@@ -120,9 +120,7 @@ func (d *Daemon) serveControl(ctx context.Context) {
 	_ = os.Chmod(socketPath, 0o660)
 	slog.Info("control socket listening", "path", socketPath)
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/status", d.handleStatus)
-	srv := &http.Server{Handler: mux}
+	srv := &http.Server{Handler: d.controlMux(), ConnContext: withPeer}
 
 	go func() {
 		<-ctx.Done()
@@ -145,13 +143,12 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, r *http.Request) {
 	out := *s
 	out.Hops = append([]HopStatus(nil), s.Hops...)
 	// Byte counts move constantly; read them live.
-	if len(out.Hops) > 0 {
-		cn := d.rt.Counters()
-		for i := range out.Hops {
-			t := cn.Targets[hopTarget(i)]
-			out.Hops[i].Bytes.Up, out.Hops[i].Bytes.Down = t.Up, t.Down
-		}
+	cn := d.rt.Counters()
+	for i := range out.Hops {
+		t := cn.Targets[hopTarget(i)]
+		out.Hops[i].Bytes.Up, out.Hops[i].Bytes.Down = t.Up, t.Down
 	}
+	out.Traffic = control.Traffic{UserUp: cn.UserUp, UserDown: cn.UserDown, ProbeUp: cn.ProbeUp, ProbeDown: cn.ProbeDown, ExitOK: cn.ExitOK, ExitDead: cn.ExitDead}
 	out.Uptime = time.Since(s.StartTime).Round(time.Second).String()
 	// Leases change far more often than the snapshot is republished.
 	out.DHCPLeases = d.dhcpLeases()
@@ -166,6 +163,5 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, r *http.Request) {
 		out.LastProbeDest = p.Dest
 		out.ProbeFailStreak = p.Streak
 	}
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(&out)
+	writeJSON(w, &out)
 }

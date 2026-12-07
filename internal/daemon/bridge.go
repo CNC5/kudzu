@@ -170,14 +170,6 @@ func (d *Daemon) stopBridge() {
 	}
 }
 
-// DHCPLease is a lease as reported over the control socket.
-type DHCPLease struct {
-	MAC      string    `json:"mac"`
-	IP       string    `json:"ip"`
-	Expires  time.Time `json:"expires"`
-	Hostname string    `json:"hostname,omitempty"`
-}
-
 // dhcpLeases snapshots live leases from the running server, if any.
 func (d *Daemon) dhcpLeases() []DHCPLease {
 	srv := d.dhcpSrv.Load()

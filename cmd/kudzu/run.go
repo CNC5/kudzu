@@ -7,6 +7,7 @@ import (
 	"kudzu/internal/config"
 	"kudzu/internal/cores"
 	"kudzu/internal/daemon"
+	"kudzu/internal/logring"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -33,7 +34,7 @@ func runCmd(args []string) {
 		os.Exit(1)
 	}
 
-	setupLogging(cfg.LogLevel)
+	ring, level := setupDaemonLogging(cfg.LogLevel)
 
 	if err := cfg.Validate(); err != nil {
 		slog.Error("invalid config", "err", err)
@@ -61,6 +62,7 @@ func runCmd(args []string) {
 	}()
 
 	d := daemon.New(cfg, *configPath, cfg.ControlSocketPath(), cat)
+	d.SetLogs(ring, level)
 	if err := d.Run(ctx); err != nil {
 		slog.Error("daemon error", "err", err)
 		os.Exit(1)
@@ -78,6 +80,19 @@ func discoverConfig() string {
 		}
 	}
 	return ""
+}
+
+// logRecords is how many log records the daemon keeps for `kudzu tui`.
+const logRecords = 2000
+
+// setupDaemonLogging logs to stderr and into a ring the control socket
+// serves, both at a level a reload can change.
+func setupDaemonLogging(level string) (*logring.Ring, *slog.LevelVar) {
+	lv := &slog.LevelVar{}
+	lv.Set(config.ParseLevel(level))
+	ring := logring.New(logRecords)
+	slog.SetDefault(slog.New(logring.NewHandler(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}), ring, lv)))
+	return ring, lv
 }
 
 func setupLogging(level string) {

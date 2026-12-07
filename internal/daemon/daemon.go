@@ -12,12 +12,15 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"kudzu/internal/config"
+	"kudzu/internal/control"
 	"kudzu/internal/cores"
 	"kudzu/internal/dhcp"
+	"kudzu/internal/logring"
 	"kudzu/internal/netutil"
 	"kudzu/internal/router"
 	"kudzu/internal/seal"
@@ -51,6 +54,7 @@ type Daemon struct {
 	refreshCh chan string // pool names to refresh
 	deathCh   chan hopDeath
 	restartCh chan int
+	ctlCh     chan ctlReq // control socket actions
 
 	// exitGen changes whenever the path out (any hop) changes, so the
 	// monitor and probe restart their counts. Written by the main loop.
@@ -67,8 +71,15 @@ type Daemon struct {
 	// silent (gap-filling only) while genuine browsing is underway.
 	lastInboundActivity atomic.Int64
 
-	status atomic.Pointer[Status]     // published by main loop, read by control server
-	probe  atomic.Pointer[probeState] // published by the probe goroutine, read by control server
+	status    atomic.Pointer[Status]               // published by main loop, read by control server
+	poolsSnap atomic.Pointer[[]control.PoolStatus] // likewise, for /pools
+	// logs is the record buffer /logs serves and logLevel its (and stderr's)
+	// level, set by SetLogs; nil without.
+	logs     *logring.Ring
+	logLevel *slog.LevelVar
+	// configMu serialises config writes through the control socket.
+	configMu sync.Mutex
+	probe    atomic.Pointer[probeState] // published by the probe goroutine, read by control server
 
 	bridge     *bridgeService              // seal watcher + DHCP; only touched by the main loop
 	dhcpSrv    atomic.Pointer[dhcp.Server] // mirror of bridge's server for the control server
@@ -99,6 +110,7 @@ func New(cfg *config.Config, configPath, controlSocket string, cat *cores.Catalo
 		refreshCh:      make(chan string, config.MaxHops),
 		deathCh:        make(chan hopDeath, config.MaxHops),
 		restartCh:      make(chan int, config.MaxHops),
+		ctlCh:          make(chan ctlReq),
 		reloadInterval: make(chan time.Duration, 1),
 		newSeal:        seal.New,
 		ensureBridge:   dhcp.EnsureBridge,
@@ -110,6 +122,13 @@ func New(cfg *config.Config, configPath, controlSocket string, cat *cores.Catalo
 	d.runtimeDir = unitRuntimeDir(controlSocket)
 	d.cfg.Store(cfg)
 	return d
+}
+
+// SetLogs hands the daemon the log buffer /logs serves and the level var the
+// logger was built with, which a reload then sets instead of replacing the
+// logger.
+func (d *Daemon) SetLogs(ring *logring.Ring, level *slog.LevelVar) {
+	d.logs, d.logLevel = ring, level
 }
 
 // unitRuntimeDir puts unit config dirs beside the control socket (a 0755
@@ -202,6 +221,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 		case ev := <-d.deathCh:
 			d.onDeath(ctx, ev)
+
+		case req := <-d.ctlCh:
+			req.reply <- d.control(ctx, req)
 
 		case i := <-d.restartCh:
 			if i < len(d.hops) {
@@ -524,7 +546,9 @@ func (d *Daemon) applyReload(ctx context.Context, newCfg *config.Config) {
 	d.cfg.Store(newCfg)
 	slog.Info("configuration reloaded", "path", d.configPath)
 
-	if newCfg.LogLevel != old.LogLevel {
+	if newCfg.LogLevel != old.LogLevel && d.logLevel != nil {
+		d.logLevel.Set(config.ParseLevel(newCfg.LogLevel))
+	} else if newCfg.LogLevel != old.LogLevel {
 		slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: config.ParseLevel(newCfg.LogLevel)})))
 	}
 	if newCfg.RefreshInterval != old.RefreshInterval {
