@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,11 +37,12 @@ type Config struct {
 	Name string `yaml:"-"`
 
 	Cores                CoresConfig           `yaml:"cores,omitempty"`
-	Listeners            ListenersConfig       `yaml:"listeners"`
+	Listeners            []ListenerConfig      `yaml:"listeners,omitempty"`
+	Bridge               *BridgeConfig         `yaml:"bridge,omitempty"`
 	Subscriptions        []SubscriptionConfig  `yaml:"subscriptions"`
 	Links                []string              `yaml:"links,omitempty"`
 	Pools                map[string]PoolConfig `yaml:"pools,omitempty"`
-	Chain                []string              `yaml:"chain,omitempty"`
+	Chains               map[string][]string   `yaml:"chains,omitempty"`
 	RefreshInterval      time.Duration         `yaml:"refreshInterval"`
 	CacheFile            string                `yaml:"cacheFile"`
 	StallDetectionWindow int                   `yaml:"stallDetectionWindow"`
@@ -63,43 +66,92 @@ type CoresConfig struct {
 	Inline []byte `yaml:"-"`
 }
 
-// ListenersConfig holds the user-facing inbounds. Every listener is optional and
-// handled the same way: a listener is on when its block is present (unless it
-// sets `enabled: false`) and off when absent. If the whole section is omitted,
-// http and socks are on with their defaults.
-type ListenersConfig struct {
-	HTTP   *ListenerConfig `yaml:"http,omitempty"`
-	SOCKS  *ListenerConfig `yaml:"socks,omitempty"`
-	TUN    *TUNConfig      `yaml:"tun,omitempty"`
-	Bridge *BridgeConfig   `yaml:"bridge,omitempty"`
-}
-
-// ListenerConfig is a host:port proxy listener (http or socks).
+// ListenerConfig is one user-facing inbound: an http or socks proxy on a
+// host:port, or a tun device kudzu owns. Route picks where its traffic leaves:
+// a chain's exit ("<chain>") or the hop after which it leaves ("<chain>/<i>").
 type ListenerConfig struct {
+	Name    string `yaml:"name"`
+	Type    string `yaml:"type"`
 	Enabled *bool  `yaml:"enabled,omitempty"`
-	Listen  string `yaml:"listen"`
+	// Listen is the host:port of an http or socks listener.
+	Listen string `yaml:"listen,omitempty"`
+	// Device, Address and MTU configure a tun listener.
+	Device  string `yaml:"device,omitempty"`
+	Address string `yaml:"address,omitempty"`
+	MTU     int    `yaml:"mtu,omitempty"`
+	Route   string `yaml:"route,omitempty"`
 }
 
-// IsEnabled reports whether the listener is configured and not switched off.
+// Listener types.
+const (
+	ListenerHTTP  = "http"
+	ListenerSOCKS = "socks"
+	ListenerTUN   = "tun"
+)
+
+// IsEnabled reports whether the listener is not switched off.
 func (l *ListenerConfig) IsEnabled() bool { return l != nil && (l.Enabled == nil || *l.Enabled) }
 
-// Addr returns the listen address, or "" when the listener is off.
+// Addr returns what the listener binds: the listen address, or the tun
+// device, or "" when the listener is off.
 func (l *ListenerConfig) Addr() string {
-	if !l.IsEnabled() {
+	switch {
+	case !l.IsEnabled():
 		return ""
+	case l.Type == ListenerTUN:
+		return l.Device
 	}
 	return l.Listen
 }
 
-// TUNConfig configures the tun listener.
-type TUNConfig struct {
-	Enabled *bool  `yaml:"enabled,omitempty"`
-	Name    string `yaml:"name"`
-	Address string `yaml:"address"`
-	MTU     int    `yaml:"mtu"`
-	// Bridge is no longer supported: a TUN device is L3 and the kernel refuses to
-	// enslave it to a bridge. Kept only so Validate can point at listeners.bridge.
-	Bridge string `yaml:"bridge,omitempty"`
+// EnabledListeners returns the listeners that are on, in config order.
+func (c *Config) EnabledListeners() []ListenerConfig {
+	var out []ListenerConfig
+	for _, l := range c.Listeners {
+		if l.IsEnabled() {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// FirstListener returns the first enabled listener of type typ, or nil.
+func (c *Config) FirstListener(typ string) *ListenerConfig {
+	for i := range c.Listeners {
+		if l := &c.Listeners[i]; l.IsEnabled() && l.Type == typ {
+			return l
+		}
+	}
+	return nil
+}
+
+// Route is a parsed listener route: a chain, and the hop after which traffic
+// leaves (Hop < 0 is the chain's exit).
+type Route struct {
+	Chain string
+	Hop   int
+}
+
+// ParseRoute parses "<chain>" or "<chain>/<i>" against the resolved chains. A
+// hop naming the chain's last hop is its exit.
+func (c *Config) ParseRoute(s string) (Route, error) {
+	_, chains := c.ResolvedChains()
+	name, hop, hasHop := strings.Cut(s, "/")
+	pools, ok := chains[name]
+	if !ok {
+		return Route{}, fmt.Errorf("route %q: no chain named %q", s, name)
+	}
+	r := Route{Chain: name, Hop: -1}
+	if hasHop {
+		i, err := strconv.Atoi(hop)
+		if err != nil || i < 0 || i >= len(pools) {
+			return Route{}, fmt.Errorf("route %q: hop must be 0..%d", s, len(pools)-1)
+		}
+		if i < len(pools)-1 {
+			r.Hop = i
+		}
+	}
+	return r, nil
 }
 
 // DefaultRouteTable is the policy-routing table (and ip rule priority) used to
@@ -109,13 +161,16 @@ const DefaultRouteTable = 7100
 // BridgeConfig makes kudzu an L3 endpoint on a host bridge: it owns the bridge
 // address (the gateway for guests) and optionally serves DHCP on it. The bridge
 // is always sealed into the tun device (see internal/seal), so it requires
-// listeners.tun. It is not a proxy inbound, so it does not count towards the
+// a tun listener. It is not a proxy inbound, so it does not count towards the
 // "at least one listener" rule.
 type BridgeConfig struct {
 	Enabled *bool  `yaml:"enabled,omitempty"`
 	Name    string `yaml:"name"`
 	Address string `yaml:"address"`
 	Create  bool   `yaml:"create,omitempty"`
+	// Tun names the tun listener the bridge is sealed into; it defaults to the
+	// only one.
+	Tun string `yaml:"tun,omitempty"`
 	// RouteTable is the routing table holding the bridge's default route via the
 	// tun device. The ip rules use RouteTable and RouteTable+1 as priorities.
 	RouteTable int         `yaml:"routeTable,omitempty"`
@@ -202,9 +257,6 @@ type ProbeConfig struct {
 // user leaves `enabled` unset.
 func (p ProbeConfig) IsEnabled() bool { return p.Enabled == nil || *p.Enabled }
 
-// IsEnabled reports whether the tun listener is configured and not switched off.
-func (t *TUNConfig) IsEnabled() bool { return t != nil && (t.Enabled == nil || *t.Enabled) }
-
 // PoolConfig is one named failover group of links: a chain hop draws its
 // proxy from a pool and fails over within it.
 type PoolConfig struct {
@@ -223,18 +275,32 @@ const DefaultPool = "default"
 // MaxHops bounds a chain.
 const MaxHops = 8
 
-// ResolvedPools returns the pools and the chain the daemon runs: the
-// configured ones, or (with no pools) a single DefaultPool holding every
-// subscription and link, alone in the chain.
-func (c *Config) ResolvedPools() (map[string]PoolConfig, []string) {
+// DefaultChain names the implicit chain when no chains are configured.
+const DefaultChain = "default"
+
+// ResolvedChains returns the pools and chains the daemon runs: the configured
+// ones, or (with no pools) a single DefaultPool holding every subscription and
+// link, alone in the chain DefaultChain.
+func (c *Config) ResolvedChains() (map[string]PoolConfig, map[string][]string) {
 	if len(c.Pools) > 0 {
-		return c.Pools, c.Chain
+		return c.Pools, c.Chains
 	}
 	p := PoolConfig{Links: c.Links}
 	for _, s := range c.Subscriptions {
 		p.Subscriptions = append(p.Subscriptions, s.Name)
 	}
-	return map[string]PoolConfig{DefaultPool: p}, []string{DefaultPool}
+	return map[string]PoolConfig{DefaultPool: p}, map[string][]string{DefaultChain: {DefaultPool}}
+}
+
+// ChainNames returns the resolved chains' names, sorted.
+func (c *Config) ChainNames() []string {
+	_, chains := c.ResolvedChains()
+	names := make([]string, 0, len(chains))
+	for n := range chains {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // PoolSubscriptions returns the subscription configs pool p names.
@@ -252,19 +318,16 @@ func (c *Config) PoolSubscriptions(p PoolConfig) []SubscriptionConfig {
 
 func (c *Config) validatePools() error {
 	if len(c.Pools) == 0 {
-		if len(c.Chain) > 0 && !(len(c.Chain) == 1 && c.Chain[0] == DefaultPool) {
-			return fmt.Errorf("chain names pools, but no pools are configured")
+		if len(c.Chains) > 0 {
+			return fmt.Errorf("chains name pools, but no pools are configured")
 		}
 		return nil
 	}
 	if len(c.Links) > 0 {
 		return fmt.Errorf("links: with pools configured, standalone links go in a pool's links")
 	}
-	if len(c.Chain) == 0 {
-		return fmt.Errorf("chain: required when pools are configured (hop order, entry first)")
-	}
-	if len(c.Chain) > MaxHops {
-		return fmt.Errorf("chain: %d hops, at most %d", len(c.Chain), MaxHops)
+	if len(c.Chains) == 0 {
+		return fmt.Errorf("chains: required when pools are configured (name -> pools in hop order, entry first)")
 	}
 	subs := map[string]bool{}
 	for i, s := range c.Subscriptions {
@@ -296,9 +359,27 @@ func (c *Config) validatePools() error {
 			return fmt.Errorf("subscriptions: %q is in no pool", s)
 		}
 	}
-	for i, name := range c.Chain {
-		if _, ok := c.Pools[name]; !ok {
-			return fmt.Errorf("chain[%d]: no pool named %q", i, name)
+	inChain := map[string]bool{}
+	for cn, hops := range c.Chains {
+		if !nameRE.MatchString(cn) {
+			return fmt.Errorf("chains: name %q: want a lowercase DNS label", cn)
+		}
+		if len(hops) == 0 {
+			return fmt.Errorf("chains.%s: needs at least one pool", cn)
+		}
+		if len(hops) > MaxHops {
+			return fmt.Errorf("chains.%s: %d hops, at most %d", cn, len(hops), MaxHops)
+		}
+		for i, name := range hops {
+			if _, ok := c.Pools[name]; !ok {
+				return fmt.Errorf("chains.%s[%d]: no pool named %q", cn, i, name)
+			}
+			inChain[name] = true
+		}
+	}
+	for name := range c.Pools {
+		if !inChain[name] {
+			return fmt.Errorf("pools.%s: in no chain", name)
 		}
 	}
 	return nil
@@ -328,31 +409,59 @@ func (c *Config) Defaults() {
 	if c.DataDir == "" {
 		c.DataDir = "."
 	}
-	l := &c.Listeners
-	if l.HTTP == nil && l.SOCKS == nil && l.TUN == nil && l.Bridge == nil {
-		l.HTTP, l.SOCKS = &ListenerConfig{}, &ListenerConfig{}
-	}
-	if l.HTTP != nil && l.HTTP.Listen == "" {
-		l.HTTP.Listen = "127.0.0.1:8080"
-	}
-	if l.SOCKS != nil && l.SOCKS.Listen == "" {
-		l.SOCKS.Listen = "127.0.0.1:1080"
-	}
-	if t := l.TUN; t != nil {
-		if t.Name == "" {
-			t.Name = "tun0"
-		}
-		if t.Address == "" {
-			t.Address = "10.0.0.1/24"
-		}
-		if t.MTU == 0 {
-			t.MTU = 1500
+	if c.Listeners == nil {
+		c.Listeners = []ListenerConfig{
+			{Name: ListenerHTTP, Type: ListenerHTTP},
+			{Name: ListenerSOCKS, Type: ListenerSOCKS},
 		}
 	}
-	if l.Bridge.IsEnabled() && l.Bridge.RouteTable == 0 {
-		l.Bridge.RouteTable = DefaultRouteTable
+	chains := c.ChainNames()
+	for i := range c.Listeners {
+		l := &c.Listeners[i]
+		if l.Name == "" {
+			l.Name = l.Type
+		}
+		if l.Route == "" && len(chains) == 1 {
+			l.Route = chains[0]
+		}
+		switch l.Type {
+		case ListenerHTTP:
+			if l.Listen == "" {
+				l.Listen = "127.0.0.1:8080"
+			}
+		case ListenerSOCKS:
+			if l.Listen == "" {
+				l.Listen = "127.0.0.1:1080"
+			}
+		case ListenerTUN:
+			if l.Device == "" {
+				l.Device = "tun0"
+			}
+			if l.Address == "" {
+				l.Address = "10.0.0.1/24"
+			}
+			if l.MTU == 0 {
+				l.MTU = 1500
+			}
+		}
 	}
-	if d := l.Bridge.dhcp(); d != nil {
+	if b := c.Bridge; b.IsEnabled() {
+		if b.RouteTable == 0 {
+			b.RouteTable = DefaultRouteTable
+		}
+		if b.Tun == "" {
+			var tuns []string
+			for _, l := range c.EnabledListeners() {
+				if l.Type == ListenerTUN {
+					tuns = append(tuns, l.Name)
+				}
+			}
+			if len(tuns) == 1 {
+				b.Tun = tuns[0]
+			}
+		}
+	}
+	if d := c.Bridge.dhcp(); d != nil {
 		if d.Lease == 0 {
 			d.Lease = 12 * time.Hour
 		}
@@ -398,35 +507,18 @@ func (c *Config) Validate() error {
 	if len(c.Subscriptions) == 0 && len(c.Links) == 0 && poolLinks == 0 {
 		return fmt.Errorf("at least one subscription or link is required")
 	}
-	l := c.Listeners
-	if !l.HTTP.IsEnabled() && !l.SOCKS.IsEnabled() && !l.TUN.IsEnabled() {
-		return fmt.Errorf("at least one proxy listener (http, socks, tun) must be enabled; the bridge is not a proxy inbound")
+	if err := c.validatePools(); err != nil {
+		return err
 	}
-	for name, ln := range map[string]*ListenerConfig{"http": l.HTTP, "socks": l.SOCKS} {
-		addr := ln.Addr()
-		if addr == "" {
-			continue
-		}
-		if _, _, err := net.SplitHostPort(addr); err != nil {
-			return fmt.Errorf("invalid %s listen address %q: %w", name, addr, err)
-		}
-		if !isLoopbackAddr(addr) {
-			slog.Warn("listener is not loopback-only; the proxy inbound is unauthenticated, so anyone who can reach it can relay traffic", "inbound", name, "addr", addr)
-		}
+	if err := c.validateListeners(); err != nil {
+		return err
 	}
-	if l.TUN.IsEnabled() {
-		if _, _, err := net.ParseCIDR(l.TUN.Address); err != nil {
-			return fmt.Errorf("tun address %q must be a valid CIDR: %w", l.TUN.Address, err)
+	if b := c.Bridge; b.IsEnabled() {
+		tun := c.BridgeTun()
+		if tun == nil {
+			return fmt.Errorf("bridge: is always sealed into a tun device; bridge.tun must name an enabled tun listener (required when there are several)")
 		}
-	}
-	if l.TUN != nil && l.TUN.Bridge != "" {
-		return fmt.Errorf("listeners.tun.bridge is no longer supported (a TUN device cannot be a bridge port); use listeners.bridge")
-	}
-	if l.Bridge.IsEnabled() {
-		if !l.TUN.IsEnabled() {
-			return fmt.Errorf("bridge: listeners.bridge is always sealed into the tun device, so listeners.tun must be enabled")
-		}
-		if err := l.Bridge.validate(); err != nil {
+		if err := b.validate(); err != nil {
 			return fmt.Errorf("bridge: %w", err)
 		}
 	}
@@ -435,11 +527,88 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("subscription %q filter: %w", sub.Name, err)
 		}
 	}
-	if err := c.validatePools(); err != nil {
-		return err
-	}
 	if err := c.Probe.validate(); err != nil {
 		return fmt.Errorf("probe: %w", err)
+	}
+	return nil
+}
+
+// BridgeTun returns the enabled tun listener the bridge is sealed into, or nil.
+func (c *Config) BridgeTun() *ListenerConfig {
+	if !c.Bridge.IsEnabled() {
+		return nil
+	}
+	for i := range c.Listeners {
+		if l := &c.Listeners[i]; l.IsEnabled() && l.Type == ListenerTUN && l.Name == c.Bridge.Tun {
+			return l
+		}
+	}
+	return nil
+}
+
+func (c *Config) validateListeners() error {
+	names, binds := map[string]bool{}, map[string]string{}
+	on := 0
+	for i, l := range c.Listeners {
+		where := fmt.Sprintf("listeners[%d]", i)
+		if l.Name != "" {
+			where = "listeners." + l.Name
+		}
+		if !nameRE.MatchString(l.Name) {
+			return fmt.Errorf("%s: name %q: want a lowercase DNS label", where, l.Name)
+		}
+		if names[l.Name] {
+			return fmt.Errorf("listeners: name %q used twice", l.Name)
+		}
+		names[l.Name] = true
+		switch l.Type {
+		case ListenerHTTP, ListenerSOCKS:
+			if l.Device != "" || l.Address != "" || l.MTU != 0 {
+				return fmt.Errorf("%s: device, address and mtu are for tun listeners", where)
+			}
+			if _, _, err := net.SplitHostPort(l.Listen); err != nil {
+				return fmt.Errorf("%s: invalid listen address %q: %w", where, l.Listen, err)
+			}
+		case ListenerTUN:
+			if l.Listen != "" {
+				return fmt.Errorf("%s: listen is for http and socks listeners", where)
+			}
+			if l.Device == "" || len(l.Device) > 15 || strings.ContainsAny(l.Device, "/ \t") {
+				return fmt.Errorf("%s: device %q must be 1-15 characters without spaces or slashes", where, l.Device)
+			}
+			if _, _, err := net.ParseCIDR(l.Address); err != nil {
+				return fmt.Errorf("%s: address %q must be a valid CIDR: %w", where, l.Address, err)
+			}
+			if l.MTU < 576 || l.MTU > 65535 {
+				return fmt.Errorf("%s: mtu %d must be between 576 and 65535", where, l.MTU)
+			}
+		default:
+			return fmt.Errorf("%s: type %q, want http, socks or tun", where, l.Type)
+		}
+		if l.Route == "" {
+			return fmt.Errorf("%s: route is required when there are several chains (one of %s)", where, strings.Join(c.ChainNames(), ", "))
+		}
+		if _, err := c.ParseRoute(l.Route); err != nil {
+			return fmt.Errorf("%s: %w", where, err)
+		}
+		if !l.IsEnabled() {
+			continue
+		}
+		on++
+		key := l.Type + " " + l.Addr()
+		if l.Type != ListenerTUN {
+			key = "tcp " + l.Listen
+		}
+		if other, dup := binds[key]; dup {
+			return fmt.Errorf("listeners %s and %s both bind %s", other, l.Name, l.Addr())
+		}
+		binds[key] = l.Name
+		if l.Type != ListenerTUN && !isLoopbackAddr(l.Listen) {
+			slog.Warn("listener is not loopback-only; the proxy inbound is unauthenticated, so anyone who can reach it can relay traffic", "listener", l.Name, "addr", l.Listen)
+		}
+	}
+	if on == 0 {
+		return fmt.Errorf("listeners: at least one http, socks or tun listener must be enabled; the bridge is not a proxy inbound")
 	}
 	return nil
 }
@@ -658,6 +827,9 @@ func Parse(raw []byte) (*Config, error) {
 				return nil, fmt.Errorf("document %d: a second %s; a file holds one", i, KindNodeConfig)
 			}
 			cfg = &Config{}
+			if err := checkMoved(&env.Spec); err != nil {
+				return nil, fmt.Errorf("%s %q: spec: %w", KindNodeConfig, env.Metadata.Name, err)
+			}
 			if err := decodeStrict(&env.Spec, cfg); err != nil {
 				return nil, fmt.Errorf("%s %q: spec: %w", KindNodeConfig, env.Metadata.Name, err)
 			}
@@ -679,6 +851,32 @@ func Parse(raw []byte) (*Config, error) {
 		cfg.Cores.Inline = bytes.Join(inline, []byte("---\n"))
 	}
 	return cfg, nil
+}
+
+// checkMoved explains keys whose shape changed: the old fixed listeners
+// mapping (listeners.http/socks/tun/bridge) and the single chain.
+func checkMoved(spec *yaml.Node) error {
+	if spec.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(spec.Content); i += 2 {
+		k, v := spec.Content[i].Value, spec.Content[i+1]
+		switch {
+		case k == "chain":
+			return fmt.Errorf("chain: replaced by named chains; write chains: {default: [%s]}", flowList(v))
+		case k == "listeners" && v.Kind == yaml.MappingNode:
+			return fmt.Errorf("listeners: now a list of named listeners, e.g. listeners: [{name: http, type: http, listen: 127.0.0.1:8080}, {name: socks, type: socks, listen: 127.0.0.1:1080}]; a tun block becomes {name: tun, type: tun, device: tun0, address: ..., mtu: ...} and listeners.bridge moves to the top-level bridge key")
+		}
+	}
+	return nil
+}
+
+func flowList(n *yaml.Node) string {
+	var out []string
+	for _, c := range n.Content {
+		out = append(out, c.Value)
+	}
+	return strings.Join(out, ", ")
 }
 
 // isFlat reports whether a document is a config from before manifests: a

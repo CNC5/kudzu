@@ -19,15 +19,15 @@ const tunUDPIdle = time.Minute
 
 // ServeTUN creates the TUN device name (mtu 0 keeps the default) and routes
 // every TCP connection and UDP flow the host sends into it, in a userspace
-// network stack (tun2socks' gVisor netstack). Addressing the device and
+// network stack (tun2socks' gVisor netstack), through the target via. Addressing the device and
 // bringing it up stay with the caller. The device lives until the returned
 // closer (or the router) closes it, across every failover.
-func (r *Router) ServeTUN(name string, mtu uint32) (io.Closer, error) {
+func (r *Router) ServeTUN(name string, mtu uint32, via string) (io.Closer, error) {
 	dev, err := tun.Open(name, mtu)
 	if err != nil {
 		return nil, err
 	}
-	s, err := core.CreateStack(&core.Config{LinkEndpoint: dev, TransportHandler: tunHandler{r}})
+	s, err := core.CreateStack(&core.Config{LinkEndpoint: dev, TransportHandler: tunHandler{r, via}})
 	if err != nil {
 		dev.Close()
 		return nil, fmt.Errorf("tun stack: %w", err)
@@ -43,14 +43,17 @@ func (r *Router) ServeTUN(name string, mtu uint32) (io.Closer, error) {
 	return c, nil
 }
 
-type tunHandler struct{ r *Router }
+type tunHandler struct {
+	r   *Router
+	via string
+}
 
 func (h tunHandler) HandleTCP(c adapter.TCPConn) {
 	go func() {
 		defer recoverFlow("tun tcp", c)
 		dst := endpointAddr(c.ID().LocalAddress, c.ID().LocalPort)
 		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
-		up, err := h.r.Dial(ctx, User, dst)
+		up, err := h.r.Dial(ctx, User, h.via, dst)
 		cancel()
 		if err != nil {
 			c.Close()
@@ -69,7 +72,7 @@ func (h tunHandler) HandleUDP(c adapter.UDPConn) {
 		dst := endpointAddr(c.ID().LocalAddress, c.ID().LocalPort)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		s := h.r.ListenPacket(ctx, User, func(_ Addr, p []byte) { c.Write(p) })
+		s := h.r.ListenPacket(ctx, User, h.via, func(_ Addr, p []byte) { c.Write(p) })
 		defer s.Close()
 		buf := make([]byte, 65535)
 		for {

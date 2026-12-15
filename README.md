@@ -77,7 +77,7 @@ metadata:
   name: edge-1
 spec:
   listeners:
-    http: {listen: 127.0.0.1:8080}
+    - {name: http, type: http, listen: 127.0.0.1:8080}
   subscriptions:
     - name: provider-a
       url: https://example.com/your-subscription-url
@@ -99,21 +99,34 @@ refuses to guess which pool a new entry belongs in.
 ## Chains
 
 By default traffic leaves through one proxy, failing over across every link. To
-chain proxies, group links into pools and list them in hop order (in `spec`):
+chain proxies, group links into pools and name chains that list them in hop
+order (in `spec`):
 
 ```yaml
 spec:
   pools:
     entry: {subscriptions: [provider-a]}
     exit:  {subscriptions: [provider-b]}
-  chain: [entry, exit]
+  chains:
+    main:  [entry, exit]
+    short: [exit]
+  listeners:
+    - {name: private, type: socks, listen: 127.0.0.1:1080, route: main}
+    - {name: fast,    type: socks, listen: 127.0.0.1:1081, route: main/0}
+    - {name: web,     type: http,  listen: 127.0.0.1:8080, route: short}
 ```
 
 The entry hop dials its server directly; each later hop reaches its server through
 the hops before it, and traffic leaves from the last. Each hop fails over within
 its own pool: when traffic stops, kudzu probes the chain hop by hop and replaces
-only the hop that broke. Hops may run different cores. Try a chain before
-configuring it:
+only the hop that broke. Hops may run different cores, and every chain runs and
+fails over on its own.
+
+Each listener picks where its traffic leaves with `route`: `main` is the chain's
+exit, `main/0` leaves after hop 0 (the entry alone), so one set of hops serves
+both a long and a short path. A listener's failover only ever blames the hops
+its traffic crosses. With a single chain `route` may be left out. Try a chain
+before configuring it:
 
 ```sh
 kudzu test --via 'tt://?...' 'vless://uuid@exit.example.com:443?security=tls#exit'
@@ -150,8 +163,8 @@ kudzu status          # human-readable summary
 kudzu status --json   # machine-readable snapshot
 ```
 
-Reports each chain hop (its pool, link, core and traffic), listen addresses,
-uptime, the liveness probe and the last subscription refresh. The socket path defaults to
+Reports each chain (its hops' pools, links, cores and traffic, and its liveness
+probe), each listener with its route, uptime and the last subscription refresh. The socket path defaults to
 `/run/kudzu/kudzu.sock` (root) or `$XDG_RUNTIME_DIR/kudzu/kudzu.sock`, and can be
 overridden with `controlSocket` in the config or `--socket`.
 

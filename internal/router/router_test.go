@@ -185,20 +185,23 @@ func listen(t *testing.T) net.Listener {
 }
 
 // A public destination goes through the exit; with no exit it fails closed.
+// exit is the target the tests' flows go through.
+const exit = "main/exit"
+
 func TestDialRoutesThroughExit(t *testing.T) {
 	r := New(0)
 	defer r.Close()
-	if _, err := r.Dial(context.Background(), User, Addr{Host: "example.com", Port: 80}); err == nil {
+	if _, err := r.Dial(context.Background(), User, exit, Addr{Host: "example.com", Port: 80}); err == nil {
 		t.Fatal("dial without a target must fail closed")
 	}
 	f := newFakeIngress(t)
-	if err := r.Flip(Exit, f.target()); err != nil {
+	if err := r.Flip(exit, f.target()); err != nil {
 		t.Fatal(err)
 	}
 	echo := echoServer(t)
 	// The fake ingress connects to whatever it is asked, so a domain that
 	// resolves to loopback stands in for a public destination.
-	c, err := r.Dial(context.Background(), User, Addr{Host: "localhost", Port: echo.Port})
+	c, err := r.Dial(context.Background(), User, exit, Addr{Host: "localhost", Port: echo.Port})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,8 +211,43 @@ func TestDialRoutesThroughExit(t *testing.T) {
 		t.Fatalf("ingress saw %v (domain must pass through unresolved)", got)
 	}
 	cn := r.Counters()
-	if cn.UserUp != 5 || cn.UserDown != 5 || cn.Targets[Exit].Up != 5 || cn.Targets[Exit].Down != 5 {
+	if cn.UserUp != 5 || cn.UserDown != 5 || cn.Targets[exit].Up != 5 || cn.Targets[exit].Down != 5 {
 		t.Fatalf("counters = %+v", cn)
+	}
+}
+
+// Each listener's flows go to its own target, counted there by class.
+func TestDialPerTarget(t *testing.T) {
+	r := New(0)
+	defer r.Close()
+	a, b := newFakeIngress(t), newFakeIngress(t)
+	r.Flip("a/exit", a.target())
+	r.Flip("a/hop-0", b.target())
+	echo := echoServer(t)
+	dst := Addr{Host: "localhost", Port: echo.Port}
+	for _, via := range []string{"a/exit", "a/hop-0"} {
+		c, err := r.Dial(context.Background(), User, via, dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roundTrip(t, c, "hi")
+		c.Close()
+	}
+	p, err := r.Dial(context.Background(), Probe, "a/hop-0", dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip(t, p, "probe")
+	p.Close()
+	if len(a.seen()) != 1 || len(b.seen()) != 2 {
+		t.Fatalf("exit saw %v, hop-0 saw %v", a.seen(), b.seen())
+	}
+	cn := r.Counters()
+	if h := cn.Targets["a/hop-0"]; h.OK != 1 || h.User.Up != 2 || h.Probe.Up != 5 || h.Up != 7 {
+		t.Fatalf("hop-0 counters = %+v", h)
+	}
+	if e := cn.Targets["a/exit"]; e.User.Up != 2 || e.Probe.Up != 0 {
+		t.Fatalf("exit counters = %+v", e)
 	}
 }
 
@@ -217,9 +255,9 @@ func TestPrivateGoesDirect(t *testing.T) {
 	r := New(0)
 	defer r.Close()
 	f := newFakeIngress(t)
-	r.Flip(Exit, f.target())
+	r.Flip(exit, f.target())
 	echo := echoServer(t)
-	c, err := r.Dial(context.Background(), Probe, echo)
+	c, err := r.Dial(context.Background(), Probe, exit, echo)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,16 +277,16 @@ func TestFlipDrains(t *testing.T) {
 	r := New(100 * time.Millisecond)
 	defer r.Close()
 	a, b := newFakeIngress(t), newFakeIngress(t)
-	r.Flip(Exit, a.target())
+	r.Flip(exit, a.target())
 	echo := echoServer(t)
 	dst := Addr{Host: "localhost", Port: echo.Port}
-	old, err := r.Dial(context.Background(), User, dst)
+	old, err := r.Dial(context.Background(), User, exit, dst)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.Flip(Exit, b.target())
+	r.Flip(exit, b.target())
 	roundTrip(t, old, "still") // within the drain
-	c, err := r.Dial(context.Background(), User, dst)
+	c, err := r.Dial(context.Background(), User, exit, dst)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,9 +306,9 @@ func TestSOCKSConnectAndUDP(t *testing.T) {
 	r := New(0)
 	defer r.Close()
 	f := newFakeIngress(t)
-	r.Flip(Exit, f.target())
+	r.Flip(exit, f.target())
 	ln := listen(t)
-	if err := r.ServeSOCKS(ln); err != nil {
+	if err := r.ServeSOCKS(ln, exit); err != nil {
 		t.Fatal(err)
 	}
 	echo := echoServer(t)
@@ -320,9 +358,9 @@ func TestHTTPProxy(t *testing.T) {
 	r := New(0)
 	defer r.Close()
 	f := newFakeIngress(t)
-	r.Flip(Exit, f.target())
+	r.Flip(exit, f.target())
 	ln := listen(t)
-	r.ServeHTTP(ln)
+	r.ServeHTTP(ln, exit)
 
 	web := listen(t)
 	defer web.Close()
@@ -388,8 +426,8 @@ func TestRelay(t *testing.T) {
 			t.Fatalf("relay asked the hop for %s", d)
 		}
 	}
-	if r.Counters().Targets["hop-0"].Up == 0 {
-		t.Fatal("relay traffic not counted on its upstream target")
+	if tc := r.Counters().Targets["hop-0"]; tc.Up == 0 || tc.User.Up != 0 || tc.Probe.Up != 0 {
+		t.Fatalf("relay traffic must count on its upstream target, as neither user nor probe: %+v", tc)
 	}
 	r.CloseRelay("hop-1")
 	if _, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", itoa(port)), time.Second); err == nil {
@@ -414,10 +452,10 @@ func TestSessionUntracks(t *testing.T) {
 	r := New(0)
 	defer r.Close()
 	f := newFakeIngress(t)
-	r.Flip(Exit, f.target())
+	r.Flip(exit, f.target())
 	echo := echoServer(t)
 	got := make(chan string, 1)
-	s := r.ListenPacket(context.Background(), User, func(_ Addr, p []byte) { got <- string(p) })
+	s := r.ListenPacket(context.Background(), User, exit, func(_ Addr, p []byte) { got <- string(p) })
 	if err := s.Send(Addr{Host: "localhost", Port: echo.Port}, []byte("ping")); err != nil {
 		t.Fatal(err)
 	}
@@ -431,7 +469,7 @@ func TestSessionUntracks(t *testing.T) {
 	}
 	s.Close()
 	r.mu.Lock()
-	n := len(r.targets[Exit].flows)
+	n := len(r.targets[exit].flows)
 	r.mu.Unlock()
 	if n != 0 {
 		t.Fatalf("%d flows still tracked", n)
@@ -444,9 +482,9 @@ func TestExitFlowOutcomes(t *testing.T) {
 	r := New(0)
 	defer r.Close()
 	f := newFakeIngress(t)
-	r.Flip(Exit, f.target())
+	r.Flip(exit, f.target())
 	echo := echoServer(t)
-	c, err := r.Dial(context.Background(), User, Addr{Host: "localhost", Port: echo.Port})
+	c, err := r.Dial(context.Background(), User, exit, Addr{Host: "localhost", Port: echo.Port})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,7 +503,7 @@ func TestExitFlowOutcomes(t *testing.T) {
 		}
 	}()
 	defer ln.Close()
-	d, err := r.Dial(context.Background(), User, Addr{Host: "localhost", Port: uint16(ln.Addr().(*net.TCPAddr).Port)})
+	d, err := r.Dial(context.Background(), User, exit, Addr{Host: "localhost", Port: uint16(ln.Addr().(*net.TCPAddr).Port)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -475,12 +513,12 @@ func TestExitFlowOutcomes(t *testing.T) {
 	d.Close()
 
 	// Probe flows never count.
-	p, _ := r.Dial(context.Background(), Probe, Addr{Host: "localhost", Port: echo.Port})
+	p, _ := r.Dial(context.Background(), Probe, exit, Addr{Host: "localhost", Port: echo.Port})
 	p.Write([]byte("x"))
 	p.Close()
 
-	if cn := r.Counters(); cn.ExitOK != 1 || cn.ExitDead != 1 {
-		t.Fatalf("ok=%d dead=%d", cn.ExitOK, cn.ExitDead)
+	if cn := r.Counters(); cn.Targets[exit].OK != 1 || cn.Targets[exit].Dead != 1 {
+		t.Fatalf("ok=%d dead=%d", cn.Targets[exit].OK, cn.Targets[exit].Dead)
 	}
 }
 
@@ -503,10 +541,10 @@ func TestTargetRefusesCredential(t *testing.T) {
 	}()
 	r := New(0)
 	defer r.Close()
-	r.Flip(Exit, &Target{Addr: ln.Addr().(*net.TCPAddr).AddrPort(), User: "u", Password: "bad"})
+	r.Flip(exit, &Target{Addr: ln.Addr().(*net.TCPAddr).AddrPort(), User: "u", Password: "bad"})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := r.Dial(ctx, User, Addr{Host: "example.com", Port: 443}); err == nil || !strings.Contains(err.Error(), "credential") {
+	if _, err := r.Dial(ctx, User, exit, Addr{Host: "example.com", Port: 443}); err == nil || !strings.Contains(err.Error(), "credential") {
 		t.Fatalf("dial: %v", err)
 	}
 }

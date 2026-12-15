@@ -137,19 +137,23 @@ func (c *Client) Logs(ctx context.Context, after uint64) ([]LogRecord, error) {
 	return l, c.get(ctx, "/logs?after="+strconv.FormatUint(after, 10), &l)
 }
 
-// Failover moves hop to the next link of its pool.
-func (c *Client) Failover(ctx context.Context, hop int) (ActionResult, error) {
-	return c.post(ctx, http.MethodPost, "/failover?hop="+strconv.Itoa(hop), nil)
+func hopQuery(chain string, hop int) string {
+	return "?chain=" + url.QueryEscape(chain) + "&hop=" + strconv.Itoa(hop)
 }
 
-// Restart restarts hop on its current link.
-func (c *Client) Restart(ctx context.Context, hop int) (ActionResult, error) {
-	return c.post(ctx, http.MethodPost, "/restart?hop="+strconv.Itoa(hop), nil)
+// Failover moves a chain's hop to the next link of its pool.
+func (c *Client) Failover(ctx context.Context, chain string, hop int) (ActionResult, error) {
+	return c.post(ctx, http.MethodPost, "/failover"+hopQuery(chain, hop), nil)
 }
 
-// Select moves hop to link index of its pool.
-func (c *Client) Select(ctx context.Context, hop, index int) (ActionResult, error) {
-	return c.post(ctx, http.MethodPost, "/select", SelectRequest{Hop: hop, Index: index})
+// Restart restarts a chain's hop on its current link.
+func (c *Client) Restart(ctx context.Context, chain string, hop int) (ActionResult, error) {
+	return c.post(ctx, http.MethodPost, "/restart"+hopQuery(chain, hop), nil)
+}
+
+// Select moves a chain's hop to link index of its pool.
+func (c *Client) Select(ctx context.Context, chain string, hop, index int) (ActionResult, error) {
+	return c.post(ctx, http.MethodPost, "/select", SelectRequest{Chain: chain, Hop: hop, Index: index})
 }
 
 // Refresh refetches pool ("" for every pool).

@@ -179,10 +179,10 @@ func TestUnitServesThroughRouter(t *testing.T) {
 
 	r := router.New(0)
 	defer r.Close()
-	if err := r.Flip(router.Exit, u.Target()); err != nil {
+	if err := r.Flip("main/exit", u.Target()); err != nil {
 		t.Fatal(err)
 	}
-	c, err := r.Dial(context.Background(), router.User, router.Addr{Host: "example.com", Port: 443})
+	c, err := r.Dial(context.Background(), router.User, "main/exit", router.Addr{Host: "example.com", Port: 443})
 	if err != nil {
 		t.Fatal(err)
 	}

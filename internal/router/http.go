@@ -12,8 +12,9 @@ import (
 )
 
 // ServeHTTP accepts HTTP proxy clients on ln until the router closes: CONNECT
-// tunnels, and absolute-URI requests forwarded one per connection.
-func (r *Router) ServeHTTP(ln net.Listener) error {
+// tunnels, and absolute-URI requests forwarded one per connection, through the
+// target via.
+func (r *Router) ServeHTTP(ln net.Listener, via string) error {
 	if err := r.addCloser(ln); err != nil {
 		return err
 	}
@@ -23,13 +24,13 @@ func (r *Router) ServeHTTP(ln net.Listener) error {
 			if err != nil {
 				return
 			}
-			go r.httpProxy(c)
+			go r.httpProxy(c, via)
 		}
 	}()
 	return nil
 }
 
-func (r *Router) httpProxy(c net.Conn) {
+func (r *Router) httpProxy(c net.Conn, via string) {
 	defer recoverFlow("http", c)
 	c.SetDeadline(time.Now().Add(dialTimeout))
 	br := bufio.NewReader(c)
@@ -54,7 +55,7 @@ func (r *Router) httpProxy(c net.Conn) {
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
-	up, err := r.Dial(ctx, User, dst)
+	up, err := r.Dial(ctx, User, via, dst)
 	cancel()
 	if err != nil {
 		slog.Debug("http proxy dial failed", "dst", dst.String(), "err", err)

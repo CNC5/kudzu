@@ -61,18 +61,24 @@ func printStatus(s *control.Status) {
 	if s.Name != "" {
 		fmt.Printf("config:        %s\n", s.Name)
 	}
-	fmt.Printf("chain:         %d hop(s)\n", len(s.Hops))
-	for i, h := range s.Hops {
-		fmt.Printf("  hop %d:       %s\n", i, control.HopLine(h))
+	for _, c := range s.Chains {
+		state := "up"
+		if !c.Up {
+			state = "degraded"
+		}
+		fmt.Printf("chain %s:  %d hop(s), %s\n", c.Name, len(c.Hops), state)
+		for i, h := range c.Hops {
+			fmt.Printf("  hop %d:       %s\n", i, control.HopLine(h))
+		}
+		fmt.Printf("  probe:       %s\n", control.ProbeLine(s.ProbeEnabled, c.Probe))
 	}
 	fmt.Printf("subscriptions: %d\n", s.Subscriptions)
 	fmt.Printf("links:         %d\n", s.Links)
-	fmt.Printf("http:          %s\n", control.OrOff(s.ListenHTTP))
-	fmt.Printf("socks:         %s\n", control.OrOff(s.ListenSOCKS5))
-	fmt.Printf("tun:           %s\n", control.OrOff(s.ListenTUN))
+	for _, l := range s.Listeners {
+		fmt.Printf("listener %s:  %s\n", l.Name, control.ListenerLine(l))
+	}
 	fmt.Printf("bridge:        %s\n", control.BridgeLine(s))
 	fmt.Printf("uptime:        %s\n", s.Uptime)
-	fmt.Printf("probe:         %s\n", control.ProbeLine(s))
 	if !s.LastRefresh.IsZero() {
 		fmt.Printf("last refresh:  %s\n", s.LastRefresh.Format(time.RFC3339))
 	} else {

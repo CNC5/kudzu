@@ -9,11 +9,12 @@ import (
 )
 
 // Session is one UDP session for a listener: datagrams to a private IP go
-// direct from kudzu, the rest through the exit target. Both paths open on
-// first use.
+// direct from kudzu, the rest through the listener's target. Both paths open
+// on first use.
 type Session struct {
 	r       *Router
 	cl      Class
+	via     string
 	ctx     context.Context
 	deliver func(src Addr, p []byte)
 
@@ -25,10 +26,10 @@ type Session struct {
 	direct     *net.UDPConn
 }
 
-// ListenPacket opens a UDP session for cl. Replies go to deliver with the
-// address they came from.
-func (r *Router) ListenPacket(ctx context.Context, cl Class, deliver func(src Addr, p []byte)) *Session {
-	return &Session{r: r, cl: cl, ctx: ctx, deliver: deliver}
+// ListenPacket opens a UDP session for cl through the target via. Replies go
+// to deliver with the address they came from.
+func (r *Router) ListenPacket(ctx context.Context, cl Class, via string, deliver func(src Addr, p []byte)) *Session {
+	return &Session{r: r, cl: cl, via: via, ctx: ctx, deliver: deliver}
 }
 
 // Send sends p to dst.
@@ -44,7 +45,9 @@ func (s *Session) Send(dst Addr, p []byte) error {
 			return err
 		}
 		n, err := c.WriteToUDP(p, ua)
-		up.Add(int64(n))
+		if up != nil {
+			up.Add(int64(n))
+		}
 		return err
 	}
 	path, tg, err := s.exitPath(down)
@@ -54,8 +57,11 @@ func (s *Session) Send(dst Addr, p []byte) error {
 	if err := path.Send(dst, p); err != nil {
 		return err
 	}
-	up.Add(int64(len(p)))
+	if up != nil {
+		up.Add(int64(len(p)))
+	}
 	tg.up.Add(int64(len(p)))
+	tg.cls[s.cl].up.Add(int64(len(p)))
 	return nil
 }
 
@@ -69,15 +75,18 @@ func (s *Session) exitPath(down *atomic.Int64) (PacketPath, *target, error) {
 		defer s.mu.Unlock()
 		return s.exit, s.exitTg, nil
 	}
-	tg, d, gen, err := s.r.dialer(Exit)
+	tg, d, gen, err := s.r.dialer(s.via)
 	if err != nil {
 		s.mu.Unlock()
 		return nil, nil, err
 	}
 	var fc io.Closer
 	path, err := d.ListenPacket(s.ctx, func(src Addr, p []byte) {
-		down.Add(int64(len(p)))
+		if down != nil {
+			down.Add(int64(len(p)))
+		}
 		tg.down.Add(int64(len(p)))
+		tg.cls[s.cl].down.Add(int64(len(p)))
 		s.deliver(src, p)
 	}, func() {
 		// The emitter ended the session: drop it so the next datagram opens
@@ -128,7 +137,9 @@ func (s *Session) directConn(down *atomic.Int64) (*net.UDPConn, error) {
 			if err != nil {
 				return
 			}
-			down.Add(int64(n))
+			if down != nil {
+				down.Add(int64(n))
+			}
 			ap := from.AddrPort()
 			s.deliver(Addr{Host: ap.Addr().Unmap().String(), Port: ap.Port()}, buf[:n])
 		}

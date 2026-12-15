@@ -18,53 +18,66 @@ spec:
   #   prefer: {vless: sing-box}                 # core for a type several cores declare
   #   binaries: {xray: /usr/local/bin/xray}     # run this executable instead (not digest-checked)
 
-  # User-facing inbounds. Every listener is optional and works the same way: it is
-  # on when its block is present (set `enabled: false` to switch it off without
-  # deleting it) and off when absent. If this whole section is omitted, http and
-  # socks are on with the defaults below. At least one proxy listener (http, socks
-  # or tun) must be enabled; `bridge` is not a proxy inbound and does not count.
-  # The http/socks inbounds are unauthenticated: keep them on loopback.
+  # User-facing inbounds: a list of named listeners, each `type: http`, `socks`
+  # or `tun`, routed to a chain. `route: <chain>` sends the listener's traffic
+  # out of that chain's exit; `route: <chain>/<i>` makes it leave after hop i
+  # (0 is the entry), e.g. a faster one-hop egress beside the full chain. With
+  # a single chain, `route` may be omitted. If this whole section is omitted,
+  # an http listener on 127.0.0.1:8080 and a socks one on 127.0.0.1:1080 are on.
+  # Set `enabled: false` to switch one off without deleting it; at least one
+  # must be on. Private destinations always go direct. The http/socks inbounds
+  # are unauthenticated: keep them on loopback.
   listeners:
-    http:
+    - name: http
+      type: http
       listen: "127.0.0.1:8080"
-    socks:
+    - name: socks
+      type: socks
       listen: "127.0.0.1:1080"
-    # Optional TUN inbound (Linux, needs CAP_NET_ADMIN and the `ip` tool). kudzu
-    # creates the device, assigns the address and brings it up; it stays up across
-    # failovers. Routing the host's traffic into it (ip rule/route) is up to you;
-    # keep the proxy servers themselves out of that route or their traffic will loop.
-    # tun:
-    #   name: tun0               # default tun0
+    # - name: socks-entry     # with chains below: leave after the entry hop only
+    #   type: socks
+    #   listen: "127.0.0.1:1081"
+    #   route: main/0
+    #
+    # A TUN inbound (Linux, needs CAP_NET_ADMIN and the `ip` tool). kudzu
+    # creates the device, assigns the address and brings it up; it stays up
+    # across failovers. Routing the host's traffic into it (ip rule/route) is up
+    # to you; keep the proxy servers themselves out of that route or their
+    # traffic will loop.
+    # - name: tun
+    #   type: tun
+    #   device: tun0             # default tun0
     #   address: 10.0.0.1/24     # CIDR, default 10.0.0.1/24
     #   mtu: 1500                # default 1500
-    #
-    # Optional bridge for VMs/containers that should reach the network only through
-    # kudzu. A TUN device is L3 and cannot be a bridge port, so kudzu instead owns the
-    # bridge address (the guests' gateway) and serves DHCP on it. The bridge is always
-    # sealed into the tun device, so it requires `tun` above: kudzu installs an nft
-    # table (guests may only be forwarded to the tun, no spoofing, no IPv6, the host
-    # answers only DHCP) plus ip rules routing the bridge into <routeTable>, with a
-    # prohibit rule behind them so guests have NO connectivity (instead of leaking
-    # out the host's uplink) whenever the tunnel is down. The seal is installed before
-    # the bridge gets its address and is deliberately LEFT IN PLACE when kudzu exits;
-    # remove it with `kudzu unseal`. kudzu sends private destination ranges direct,
-    # guests' too, so guests can reach the host's LAN. Needs CAP_NET_ADMIN, CAP_NET_BIND_SERVICE and the `ip` and `nft` tools. If
-    # Docker is present, DOCKER-USER accepts are added so its FORWARD drop does not
-    # block the bridge. Docker keeps its own IPAM, so keep the dhcp range clear of the
-    # network's --ip-range. Leases persist to <dataDir>/dhcp-leases.json.
-    # bridge:
-    #   name: br-kz                # required
-    #   address: 10.77.0.1/24      # required; kudzu's own address and the guests' gateway
-    #   create: false              # create the bridge if it does not exist
-    #   routeTable: 7100          # routing table for the bridge's route via the tun;
-    #                              # ip rule priorities are routeTable and routeTable+1
-    #   dhcp:                      # omit to only set up the bridge address
-    #     range: 10.77.0.100-10.77.0.250
-    #     dns: [1.1.1.1]           # default 1.1.1.1; should be reachable through the tunnel
-    #     lease: 12h
-    #     mtu: 0                   # 0 = advertise listeners.tun.mtu when tun is on
-    #     reservations:
-    #       "aa:bb:cc:dd:ee:ff": 10.77.0.50
+
+  # Optional bridge for VMs/containers that should reach the network only through
+  # kudzu. A TUN device is L3 and cannot be a bridge port, so kudzu instead owns the
+  # bridge address (the guests' gateway) and serves DHCP on it. The bridge is always
+  # sealed into a tun listener (so guests leave by its route): kudzu installs an nft
+  # table (guests may only be forwarded to the tun, no spoofing, no IPv6, the host
+  # answers only DHCP) plus ip rules routing the bridge into <routeTable>, with a
+  # prohibit rule behind them so guests have NO connectivity (instead of leaking
+  # out the host's uplink) whenever the tunnel is down. The seal is installed before
+  # the bridge gets its address and is deliberately LEFT IN PLACE when kudzu exits;
+  # remove it with `kudzu unseal`. kudzu sends private destination ranges direct,
+  # guests' too, so guests can reach the host's LAN. Needs CAP_NET_ADMIN, CAP_NET_BIND_SERVICE and the `ip` and `nft` tools. If
+  # Docker is present, DOCKER-USER accepts are added so its FORWARD drop does not
+  # block the bridge. Docker keeps its own IPAM, so keep the dhcp range clear of the
+  # network's --ip-range. Leases persist to <dataDir>/dhcp-leases.json.
+  # bridge:
+  #   name: br-kz                # required
+  #   address: 10.77.0.1/24      # required; kudzu's own address and the guests' gateway
+  #   tun: tun                   # the tun listener to seal into; default the only one
+  #   create: false              # create the bridge if it does not exist
+  #   routeTable: 7100           # routing table for the bridge's route via the tun;
+  #                              # ip rule priorities are routeTable and routeTable+1
+  #   dhcp:                      # omit to only set up the bridge address
+  #     range: 10.77.0.100-10.77.0.250
+  #     dns: [1.1.1.1]           # default 1.1.1.1; should be reachable through the tunnel
+  #     lease: 12h
+  #     mtu: 0                   # 0 = advertise the tun listener's mtu
+  #     reservations:
+  #       "aa:bb:cc:dd:ee:ff": 10.77.0.50
 
   subscriptions:
     - name: provider-a
@@ -108,10 +121,12 @@ spec:
   #   - "tt://?AAECAQ92cG4uZXhhbXBsZS5jb20..."
 
   # Optional: proxy chains. Without `pools`, every subscription and link above is
-  # one failover pool and traffic leaves through a single proxy. With pools, the
-  # chain lists pools entry first: the entry hop dials its server directly, each
-  # later hop reaches its server through the hops before it, and traffic leaves
-  # from the last. Each hop fails over within its own pool (a dead entry is
+  # one failover pool and traffic leaves through a single proxy (a one-hop chain
+  # named `default`). With pools, `chains` names one or more chains, each listing
+  # pools entry first: the entry hop dials its server directly, each later hop
+  # reaches its server through the hops before it, and traffic leaves from the
+  # last. Every chain runs and fails over on its own; listeners pick one with
+  # `route`. Each hop fails over within its own pool (a dead entry is
   # replaced without touching the exit), and hops may use different cores (a tt
   # entry with a vless exit, say). With pools set, every subscription must be in a
   # pool and standalone links go in a pool's `links`. Test a chain first with
@@ -123,7 +138,9 @@ spec:
   #   exit:
   #     subscriptions: [provider-b]
   #     links: ["vless://uuid@exit.example.com:443?security=tls#Exit"]
-  # chain: [entry, exit]   # at most 8 hops
+  # chains:
+  #   main: [entry, exit]   # at most 8 hops each
+  #   direct: [exit]        # every pool must be in some chain
 
   refreshInterval: 6h
   cacheFile: ./kudzu-cache.json

@@ -30,8 +30,9 @@ const (
 )
 
 // ServeSOCKS accepts SOCKS5 clients (no authentication; CONNECT and UDP
-// ASSOCIATE) on ln until the router closes.
-func (r *Router) ServeSOCKS(ln net.Listener) error {
+// ASSOCIATE) on ln until the router closes, routing them through the target
+// via.
+func (r *Router) ServeSOCKS(ln net.Listener, via string) error {
 	if err := r.addCloser(ln); err != nil {
 		return err
 	}
@@ -41,13 +42,13 @@ func (r *Router) ServeSOCKS(ln net.Listener) error {
 			if err != nil {
 				return
 			}
-			go r.socks(c)
+			go r.socks(c, via)
 		}
 	}()
 	return nil
 }
 
-func (r *Router) socks(c net.Conn) {
+func (r *Router) socks(c net.Conn, via string) {
 	defer recoverFlow("socks", c)
 	c.SetDeadline(time.Now().Add(dialTimeout))
 	br := bufio.NewReader(c)
@@ -84,7 +85,7 @@ func (r *Router) socks(c net.Conn) {
 	switch req[1] {
 	case socksConnect:
 		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
-		up, err := r.Dial(ctx, User, dst)
+		up, err := r.Dial(ctx, User, via, dst)
 		cancel()
 		if err != nil {
 			slog.Debug("socks connect failed", "dst", dst.String(), "err", err)
@@ -96,7 +97,7 @@ func (r *Router) socks(c net.Conn) {
 		c.SetDeadline(time.Time{})
 		pipe(&bufConn{Conn: c, r: br}, up)
 	case socksAssociate:
-		r.socksAssociate(c)
+		r.socksAssociate(c, via)
 	default:
 		socksReply(c, socksNotSupported, netip.AddrPort{})
 		c.Close()
@@ -106,7 +107,7 @@ func (r *Router) socks(c net.Conn) {
 // socksAssociate relays a UDP ASSOCIATE: a UDP socket on the control
 // connection's local address carries the client's datagrams for as long as
 // the control connection stays open.
-func (r *Router) socksAssociate(c net.Conn) {
+func (r *Router) socksAssociate(c net.Conn, via string) {
 	defer c.Close()
 	local := c.LocalAddr().(*net.TCPAddr)
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: local.IP})
@@ -126,7 +127,7 @@ func (r *Router) socksAssociate(c net.Conn) {
 	)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s := r.ListenPacket(ctx, User, func(src Addr, p []byte) {
+	s := r.ListenPacket(ctx, User, via, func(src Addr, p []byte) {
 		mu.Lock()
 		to := client
 		mu.Unlock()

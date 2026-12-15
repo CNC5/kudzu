@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"time"
@@ -25,43 +26,49 @@ type (
 // from the main loop goroutine (the sole writer of proxyCount/lastRefresh/etc.).
 func (d *Daemon) publishStatus() {
 	c := d.config()
-	var tunName, bridgeName string
-	if t := c.Listeners.TUN; t.IsEnabled() {
-		tunName = t.Name
-	}
-	if b := c.Listeners.Bridge; b.IsEnabled() {
-		bridgeName = b.Name
-	}
-	up := len(d.hops) > 0
-	hops := make([]HopStatus, len(d.hops))
-	for i, h := range d.hops {
-		hs := HopStatus{Pool: h.pool, Index: h.idx}
-		if p := d.pools[h.pool]; p != nil {
-			hs.Size = len(p.cands)
-		}
-		if h.cand != nil {
-			hs.Link = h.cand.link.Name
-		}
-		if h.unit != nil {
-			hs.Core, hs.Up = h.unit.Core(), true
-		} else {
-			up = false
-		}
-		hops[i] = hs
-	}
-	d.chainUp.Store(up)
 	s := &Status{
 		Name:          c.Name,
-		Hops:          hops,
 		Subscriptions: len(c.Subscriptions),
 		Links:         len(c.Links),
-		ListenHTTP:    c.Listeners.HTTP.Addr(),
-		ListenSOCKS5:  c.Listeners.SOCKS.Addr(),
-		ListenTUN:     tunName,
-		Bridge:        bridgeName,
 		StartTime:     d.startTime,
 		LastRefresh:   d.lastRefresh,
 		ProbeEnabled:  c.Probe.IsEnabled(),
+	}
+	if b := c.Bridge; b.IsEnabled() {
+		s.Bridge, s.BridgeTun = b.Name, b.Tun
+	}
+	for _, name := range d.chainNames() {
+		cr := d.chains[name]
+		cs := control.ChainStatus{Name: name, Hops: make([]HopStatus, len(cr.hops))}
+		lead, leading := 0, true
+		for i, h := range cr.hops {
+			hs := HopStatus{Pool: h.pool, Index: h.idx}
+			if p := d.pools[h.pool]; p != nil {
+				hs.Size = len(p.cands)
+			}
+			if h.cand != nil {
+				hs.Link = h.cand.link.Name
+			}
+			if h.unit != nil {
+				hs.Core, hs.Up = h.unit.Core(), true
+				if leading {
+					lead++
+				}
+			} else {
+				leading = false
+			}
+			cs.Hops[i] = hs
+		}
+		cr.upHops.Store(int32(lead))
+		cs.Up = len(cr.hops) > 0 && lead == len(cr.hops) && len(cr.hops) == len(cr.pools)
+		s.Chains = append(s.Chains, cs)
+	}
+	for _, l := range c.EnabledListeners() {
+		ls := control.ListenerStatus{Name: l.Name, Type: l.Type, Addr: l.Addr(), Route: l.Route}
+		if rl := d.lns[l.Name]; rl != nil && reflect.DeepEqual(rl.cfg, l) {
+			ls.Running = true
+		}
+		s.Listeners = append(s.Listeners, ls)
 	}
 	d.status.Store(s)
 	d.publishPools()
@@ -139,29 +146,47 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "status not available yet", http.StatusServiceUnavailable)
 		return
 	}
-	// Copy so the live Uptime computation doesn't mutate the shared snapshot.
+	// Copy so the live overlays don't mutate the shared snapshot.
 	out := *s
-	out.Hops = append([]HopStatus(nil), s.Hops...)
+	out.Chains = append([]control.ChainStatus(nil), s.Chains...)
+	out.Listeners = append([]control.ListenerStatus(nil), s.Listeners...)
 	// Byte counts move constantly; read them live.
 	cn := d.rt.Counters()
-	for i := range out.Hops {
-		t := cn.Targets[hopTarget(i)]
-		out.Hops[i].Bytes.Up, out.Hops[i].Bytes.Down = t.Up, t.Down
+	chains := map[string]*chainRun{}
+	if p := d.chainsSnap.Load(); p != nil {
+		chains = *p
 	}
-	out.Traffic = control.Traffic{UserUp: cn.UserUp, UserDown: cn.UserDown, ProbeUp: cn.ProbeUp, ProbeDown: cn.ProbeDown, ExitOK: cn.ExitOK, ExitDead: cn.ExitDead}
+	for ci := range out.Chains {
+		cs := &out.Chains[ci]
+		cs.Hops = append([]HopStatus(nil), cs.Hops...)
+		for i := range cs.Hops {
+			t := cn.Targets[hopTarget(cs.Name, i)]
+			cs.Hops[i].Bytes = control.Bytes{Up: t.Up, Down: t.Down}
+		}
+		exit := cn.Targets[exitTarget(cs.Name)]
+		cs.OK, cs.Dead = exit.OK, exit.Dead
+		// The probe updates far more often than the main loop republishes
+		// the snapshot.
+		if cr := chains[cs.Name]; cr != nil {
+			if p := cr.probe.Load(); p != nil {
+				cs.Probe = control.ProbeStatus{Time: p.At, OK: p.OK, Dest: p.Dest, FailStreak: p.Streak}
+			}
+		}
+	}
+	cfg := d.config()
+	for i := range out.Listeners {
+		l := &out.Listeners[i]
+		if r, err := cfg.ParseRoute(l.Route); err == nil {
+			t := cn.Targets[routeTarget(r)]
+			l.Bytes = control.Bytes{Up: t.User.Up, Down: t.User.Down}
+		}
+	}
+	out.Traffic = control.Traffic{UserUp: cn.UserUp, UserDown: cn.UserDown, ProbeUp: cn.ProbeUp, ProbeDown: cn.ProbeDown}
 	out.Uptime = time.Since(s.StartTime).Round(time.Second).String()
 	// Leases change far more often than the snapshot is republished.
 	out.DHCPLeases = d.dhcpLeases()
 	if sl := d.bridgeSeal.Load(); sl != nil {
 		out.BridgeAttached = sl.Attached()
-	}
-	// Overlay the freshest probe result; it updates far more often than the main
-	// loop republishes the snapshot.
-	if p := d.probe.Load(); p != nil {
-		out.LastProbeTime = p.At
-		out.LastProbeOK = p.OK
-		out.LastProbeDest = p.Dest
-		out.ProbeFailStreak = p.Streak
 	}
 	writeJSON(w, &out)
 }

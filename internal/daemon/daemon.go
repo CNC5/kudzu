@@ -36,40 +36,30 @@ type Daemon struct {
 	// rt fronts the cores: listeners, relays and hop targets. It outlives
 	// every failover.
 	rt *router.Router
-	// lns are the running user listeners and the config they came from.
-	lns listenerSet
+	// lns are the running user listeners by name.
+	lns map[string]*runningListener
 
-	// Main-loop state: the pools, the chain of pool names and the hops
-	// running it.
+	// Main-loop state: the pools and the chains running them.
 	store    *subscription.Store
 	pools    map[string]*pool
 	poolSubs map[string][]config.SubscriptionConfig
-	chain    []string
-	hops     []*hop
+	chains   map[string]*chainRun
 	retired  map[hopUnit]bool
+	// chainsSnap mirrors chains for the monitor and the control server.
+	chainsSnap atomic.Pointer[map[string]*chainRun]
 
 	unitKey    []byte // per-boot secret the unit ingress credentials derive from
 	runtimeDir string // units' private config dirs
 
-	refreshCh chan string // pool names to refresh
-	deathCh   chan hopDeath
-	restartCh chan int
-	ctlCh     chan ctlReq // control socket actions
-
-	// exitGen changes whenever the path out (any hop) changes, so the
-	// monitor and probe restart their counts. Written by the main loop.
-	exitGen atomic.Int64
-	// chainUp is whether every hop has a running unit.
-	chainUp atomic.Bool
+	refreshCh  chan string // pool names to refresh
+	deathCh    chan hopDeath
+	restartCh  chan hopRef
+	failoverCh chan failReq
+	ctlCh      chan ctlReq // control socket actions
 
 	reloadInterval chan time.Duration // signals refreshLoop to reset its ticker
 	startTime      time.Time          // set once at Run; read by main loop
 	lastRefresh    time.Time          // only accessed by main loop
-
-	// lastInboundActivity holds the unix-nanos of the most recent real user
-	// traffic, written by connectionMonitor and read by the probe so it can stay
-	// silent (gap-filling only) while genuine browsing is underway.
-	lastInboundActivity atomic.Int64
 
 	status    atomic.Pointer[Status]               // published by main loop, read by control server
 	poolsSnap atomic.Pointer[[]control.PoolStatus] // likewise, for /pools
@@ -79,7 +69,6 @@ type Daemon struct {
 	logLevel *slog.LevelVar
 	// configMu serialises config writes through the control socket.
 	configMu sync.Mutex
-	probe    atomic.Pointer[probeState] // published by the probe goroutine, read by control server
 
 	bridge     *bridgeService              // seal watcher + DHCP; only touched by the main loop
 	dhcpSrv    atomic.Pointer[dhcp.Server] // mirror of bridge's server for the control server
@@ -89,13 +78,15 @@ type Daemon struct {
 	newSeal      func(seal.Spec, string) *seal.Seal
 	ensureBridge func(context.Context, *config.BridgeConfig) (bool, error)
 	startUnit    func(context.Context, string, *cores.Placed) (hopUnit, error)
-	probeHop     func(context.Context, int) error
+	probeHop     func(context.Context, string, int) error
 }
 
-// listenerSet is the running user listeners.
-type listenerSet struct {
-	cfg              config.ListenersConfig
-	http, socks, tun io.Closer
+// runningListener is one serving user listener: the config it was started
+// from and the router target it sends to.
+type runningListener struct {
+	cfg    config.ListenerConfig
+	target string
+	c      io.Closer
 }
 
 func New(cfg *config.Config, configPath, controlSocket string, cat *cores.Catalog) *Daemon {
@@ -106,10 +97,13 @@ func New(cfg *config.Config, configPath, controlSocket string, cat *cores.Catalo
 		rt:             router.New(drain),
 		store:          subscription.OpenStore(cfg.CacheFile),
 		pools:          map[string]*pool{},
+		chains:         map[string]*chainRun{},
+		lns:            map[string]*runningListener{},
 		retired:        map[hopUnit]bool{},
 		refreshCh:      make(chan string, config.MaxHops),
 		deathCh:        make(chan hopDeath, config.MaxHops),
-		restartCh:      make(chan int, config.MaxHops),
+		restartCh:      make(chan hopRef, config.MaxHops),
+		failoverCh:     make(chan failReq, 4*config.MaxHops),
 		ctlCh:          make(chan ctlReq),
 		reloadInterval: make(chan time.Duration, 1),
 		newSeal:        seal.New,
@@ -151,7 +145,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	os.RemoveAll(d.runtimeDir) // units of an earlier, uncleanly stopped run
 	defer os.RemoveAll(d.runtimeDir)
 
-	d.buildPools(d.config())
+	defs, _ := d.buildPools(d.config())
 	// Initial fetch with a 30s timeout; pools keep their cached links if the
 	// network is unavailable.
 	fetchCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -169,22 +163,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return err
 	}
 	d.reconcileBridge(ctx)
-	d.applyChain(ctx, 0)
+	d.applyChains(ctx, defs, nil, true)
 
-	failoverCh := make(chan struct{}, 1)
 	reloadCh := make(chan *config.Config, 1)
 	localizeCh := make(chan localized, 1)
-	triggerFailover := func() {
-		select {
-		case failoverCh <- struct{}{}:
-		default:
-		}
-	}
-	localizing := false
 
 	go d.refreshLoop(ctx)
-	go d.connectionMonitor(ctx, triggerFailover)
-	go d.livenessProbe(ctx, triggerFailover)
+	go d.connectionMonitor(ctx)
 	go d.watchConfig(ctx, reloadCh)
 	go d.serveControl(ctx)
 
@@ -194,9 +179,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 			slog.Info("shutting down kudzu")
 			d.stopBridge()
 			d.rt.Close()
-			for _, h := range d.hops {
-				if h.unit != nil {
-					h.unit.Stop()
+			for _, cr := range d.chains {
+				for _, h := range cr.hops {
+					if h.unit != nil {
+						h.unit.Stop()
+					}
 				}
 			}
 			// Units replaced moments ago are still draining; their
@@ -225,122 +212,145 @@ func (d *Daemon) Run(ctx context.Context) error {
 		case req := <-d.ctlCh:
 			req.reply <- d.control(ctx, req)
 
-		case i := <-d.restartCh:
-			if i < len(d.hops) {
-				d.replaceHop(ctx, i, true)
+		case ref := <-d.restartCh:
+			if cr, h := d.hopOf(ref); h != nil {
+				d.replaceHop(ctx, cr, ref.i, true)
 				d.publishStatus()
 			}
 
-		case <-failoverCh:
-			if localizing || len(d.hops) == 0 {
-				continue
-			}
-			n, gen := len(d.hops), d.exitGen.Load()
-			if n == 1 {
-				d.failHop(ctx, 0)
-				continue
-			}
-			localizing = true
-			go func() {
-				k := d.localize(ctx, n)
-				select {
-				case localizeCh <- localized{hop: k, gen: gen}:
-				case <-ctx.Done():
-				}
-			}()
+		case f := <-d.failoverCh:
+			d.failover(ctx, f, localizeCh)
 
 		case l := <-localizeCh:
-			localizing = false
-			if l.gen != d.exitGen.Load() {
+			cr := d.chains[l.chain]
+			if cr == nil {
+				continue
+			}
+			cr.localizing = false
+			if l.gen != cr.gen.Load() || l.hop >= len(cr.hops) {
 				// The chain changed while probing; the verdict is stale.
 				continue
 			}
-			slog.Warn("failing over hop", "hop", l.hop, "pool", d.hops[l.hop].pool)
-			d.failHop(ctx, l.hop)
+			slog.Warn("failing over hop", "chain", cr.name, "hop", l.hop, "pool", cr.hops[l.hop].pool)
+			d.failHop(ctx, cr, l.hop)
 		}
 	}
 }
 
-// localized is a localize verdict for the chain as it was at gen.
+// failover acts on a failed route: a one-hop route fails its hop over at
+// once; a longer one localizes the failing hop among hops 0..upTo in the
+// background and delivers the verdict to out.
+func (d *Daemon) failover(ctx context.Context, f failReq, out chan<- localized) {
+	cr := d.chains[f.chain]
+	if cr == nil || cr.localizing || len(cr.hops) == 0 {
+		return
+	}
+	n := len(cr.hops)
+	if f.upTo >= 0 && f.upTo < n {
+		n = f.upTo + 1
+	}
+	if n == 1 {
+		d.failHop(ctx, cr, 0)
+		return
+	}
+	cr.localizing = true
+	gen := cr.gen.Load()
+	go func() {
+		k := d.localize(ctx, cr.name, n)
+		select {
+		case out <- localized{chain: cr.name, hop: k, gen: gen}:
+		case <-ctx.Done():
+		}
+	}()
+}
+
+// triggerFailover asks the main loop to fail a chain over (dropped when
+// requests are already piling up: one is enough).
+func (d *Daemon) triggerFailover(f failReq) {
+	select {
+	case d.failoverCh <- f:
+	default:
+	}
+}
+
+// localized is a localize verdict for a chain as it was at gen.
 type localized struct {
-	hop int
-	gen int64
+	chain string
+	hop   int
+	gen   int64
 }
 
 // reconcileListeners starts, restarts or stops the user listeners to match
-// the config. Open flows are untouched: they belong to the router.
+// the config: a listener restarts when anything it was started from changes,
+// its route's target included. Open flows are untouched: they belong to the
+// router.
 func (d *Daemon) reconcileListeners(ctx context.Context) error {
-	want := d.config().Listeners
-	cur := &d.lns
-	first := cur.http == nil && cur.socks == nil && cur.tun == nil
-
-	for _, l := range []struct {
-		name     string
-		old, now *config.ListenerConfig
-		slot     *io.Closer
-		serve    func(net.Listener) error
-	}{
-		{"http", cur.cfg.HTTP, want.HTTP, &cur.http, d.rt.ServeHTTP},
-		{"socks", cur.cfg.SOCKS, want.SOCKS, &cur.socks, d.rt.ServeSOCKS},
-	} {
-		if !first && l.old.Addr() == l.now.Addr() {
+	c := d.config()
+	first := len(d.lns) == 0
+	want := map[string]bool{}
+	for _, l := range c.EnabledListeners() {
+		want[l.Name] = true
+		r, err := c.ParseRoute(l.Route)
+		if err != nil {
+			slog.Error("listener route", "listener", l.Name, "err", err)
 			continue
 		}
-		if *l.slot != nil {
-			(*l.slot).Close()
-			*l.slot = nil
+		target := routeTarget(r)
+		if cur := d.lns[l.Name]; cur != nil {
+			if reflect.DeepEqual(cur.cfg, l) && cur.target == target {
+				continue
+			}
+			cur.c.Close()
+			delete(d.lns, l.Name)
 		}
-		addr := l.now.Addr()
-		if addr == "" {
-			continue
-		}
-		ln, err := net.Listen("tcp", addr)
+		closer, err := d.serveListener(ctx, l, target)
 		if err != nil {
 			if first {
-				return fmt.Errorf("%s listener %s: %w", l.name, addr, err)
+				return fmt.Errorf("%s listener %s: %w", l.Name, l.Addr(), err)
 			}
-			slog.Error("listener failed to start", "listener", l.name, "addr", addr, "err", err)
+			slog.Error("listener failed to start", "listener", l.Name, "addr", l.Addr(), "err", err)
 			continue
 		}
-		if err := l.serve(ln); err != nil {
-			return err
-		}
-		*l.slot = ln
-		slog.Info("listening", "listener", l.name, "addr", ln.Addr().String())
+		d.lns[l.Name] = &runningListener{cfg: l, target: target, c: closer}
 	}
-
-	if first || !reflect.DeepEqual(tunKey(cur.cfg.TUN), tunKey(want.TUN)) {
-		if cur.tun != nil {
-			cur.tun.Close()
-			cur.tun = nil
-		}
-		if t := want.TUN; t.IsEnabled() {
-			c, err := d.rt.ServeTUN(t.Name, uint32(t.MTU))
-			if err != nil {
-				if first {
-					return fmt.Errorf("tun listener %s: %w", t.Name, err)
-				}
-				slog.Error("tun listener failed to start", "name", t.Name, "err", err)
-			} else {
-				cur.tun = c
-				if err := d.configureTUN(ctx, *t); err != nil {
-					slog.Error("failed to configure tun interface", "err", err)
-				}
-				// The device was just created, taking any bridge route with it.
-				d.attachSeal(ctx)
-				slog.Info("listening", "listener", "tun", "name", t.Name, "address", t.Address)
-			}
+	for name, cur := range d.lns {
+		if !want[name] {
+			cur.c.Close()
+			delete(d.lns, name)
+			slog.Info("listener stopped", "listener", name)
 		}
 	}
-	cur.cfg = want
 	return nil
 }
 
-func tunKey(t *config.TUNConfig) *config.TUNConfig {
-	if !t.IsEnabled() {
-		return nil
+// serveListener starts one listener sending its flows to target.
+func (d *Daemon) serveListener(ctx context.Context, l config.ListenerConfig, target string) (io.Closer, error) {
+	if l.Type == config.ListenerTUN {
+		c, err := d.rt.ServeTUN(l.Device, uint32(l.MTU), target)
+		if err != nil {
+			return nil, err
+		}
+		if err := d.configureTUN(ctx, l); err != nil {
+			slog.Error("failed to configure tun interface", "listener", l.Name, "err", err)
+		}
+		// The device was just created, taking any bridge route with it.
+		d.attachSeal(ctx)
+		slog.Info("listening", "listener", l.Name, "type", l.Type, "device", l.Device, "address", l.Address, "route", l.Route)
+		return c, nil
 	}
-	return &config.TUNConfig{Name: t.Name, Address: t.Address, MTU: t.MTU}
+	ln, err := net.Listen("tcp", l.Listen)
+	if err != nil {
+		return nil, err
+	}
+	serve := d.rt.ServeSOCKS
+	if l.Type == config.ListenerHTTP {
+		serve = d.rt.ServeHTTP
+	}
+	if err := serve(ln, target); err != nil {
+		return nil, err
+	}
+	slog.Info("listening", "listener", l.Name, "type", l.Type, "addr", ln.Addr().String(), "route", l.Route)
+	return ln, nil
 }
 
 func (d *Daemon) refreshLoop(ctx context.Context) {
@@ -366,20 +376,23 @@ func (d *Daemon) refreshLoop(ctx context.Context) {
 }
 
 // connectionMonitor watches the router's byte counters passively and triggers
-// failover when the exit shows signs of a TCP block:
+// failover when a listener's route shows signs of a TCP block. Each route
+// (a chain's exit, or a hop a listener leaves after) is watched apart:
 //
-//   - Stall: user traffic is active but the exit carries zero bytes in both
-//     directions for stallDetectionWindow consecutive polls (~100ms each).
+//   - Stall: user traffic is active but the route's target carries zero bytes
+//     in both directions for stallDetectionWindow consecutive polls (~100ms
+//     each).
 //
-//   - RST/freeze: the exit has uplink bytes going out but zero downlink (no
+//   - RST/freeze: the target has uplink bytes going out but zero downlink (no
 //     response) for rstThreshold consecutive polls. This distinguishes the
 //     GFW RST/null-route pattern from a simple idle period.
 //
 //   - Dead flows: deadFlowLimit user connections in a row closed by the chain
 //     without a byte back (how a core reports a server it cannot reach).
 //
-// Probe traffic is counted separately and never counts as user activity.
-func (d *Daemon) connectionMonitor(ctx context.Context, triggerFailover func()) {
+// Only user bytes count: probe flows and the next hop's relayed traffic
+// through the same target are counted apart.
+func (d *Daemon) connectionMonitor(ctx context.Context) {
 	const (
 		poll         = 100 * time.Millisecond
 		inboundDecay = 10 // polls without inbound before treating link as idle
@@ -391,18 +404,18 @@ func (d *Daemon) connectionMonitor(ctx context.Context, triggerFailover func()) 
 	ticker := time.NewTicker(poll)
 	defer ticker.Stop()
 
-	var (
-		prev            = d.rt.Counters()
-		prevGen         = d.exitGen.Load()
+	// routeState is one watched route's counts.
+	type routeState struct {
+		gen             int64
 		stallCount      int
 		rstCount        int
 		deadFlows       int64
 		inboundIdlePoll int
-	)
-	reset := func() {
-		stallCount = 0
-		rstCount = 0
 	}
+	var (
+		prev   = d.rt.Counters()
+		states = map[string]*routeState{}
+	)
 
 	for {
 		select {
@@ -411,74 +424,97 @@ func (d *Daemon) connectionMonitor(ctx context.Context, triggerFailover func()) 
 		case <-ticker.C:
 		}
 		cur := d.rt.Counters()
-		userBytes := (cur.UserUp - prev.UserUp) + (cur.UserDown - prev.UserDown)
-		exitUp := cur.Targets[router.Exit].Up - prev.Targets[router.Exit].Up
-		exitDown := cur.Targets[router.Exit].Down - prev.Targets[router.Exit].Down
-		// The probe's own exit bytes are not the user's.
-		probeBytes := (cur.ProbeUp - prev.ProbeUp) + (cur.ProbeDown - prev.ProbeDown)
-		ok, dead := cur.ExitOK-prev.ExitOK, cur.ExitDead-prev.ExitDead
+		c := d.config()
+		chains := map[string]*chainRun{}
+		if p := d.chainsSnap.Load(); p != nil {
+			chains = *p
+		}
+		watched := map[string]bool{}
+		for _, l := range c.EnabledListeners() {
+			r, err := c.ParseRoute(l.Route)
+			if err != nil {
+				continue
+			}
+			target := routeTarget(r)
+			cr := chains[r.Chain]
+			if cr == nil || watched[target] {
+				continue
+			}
+			watched[target] = true
+			st := states[target]
+			if st == nil {
+				st = &routeState{gen: cr.gen.Load()}
+				states[target] = st
+			}
+			reset := func() { st.stallCount, st.rstCount = 0, 0 }
+			now, was := cur.Targets[target], prev.Targets[target]
+			userUp, userDown := now.User.Up-was.User.Up, now.User.Down-was.User.Down
+			ok, dead := now.OK-was.OK, now.Dead-was.Dead
+
+			if g := cr.gen.Load(); g != st.gen {
+				st.gen = g
+				reset()
+				st.deadFlows = 0
+			}
+			if !cr.routeUp(r.Hop) {
+				reset()
+				st.deadFlows = 0
+				continue
+			}
+			fail := func(why string, n any) {
+				slog.Warn(why+", triggering failover", "chain", r.Chain, "route", l.Route, "count", n)
+				reset()
+				d.triggerFailover(failReq{chain: r.Chain, upTo: r.Hop})
+			}
+
+			if ok > 0 {
+				st.deadFlows = 0
+			}
+			st.deadFlows += dead
+			if st.deadFlows >= deadFlowLimit {
+				fail("chain closes user connections without replying", st.deadFlows)
+				st.deadFlows = 0
+				continue
+			}
+
+			if userUp+userDown > 0 {
+				st.inboundIdlePoll = 0
+				// Record real user activity so the chain's liveness probe
+				// stays silent while genuine traffic is flowing.
+				cr.lastActivity.Store(time.Now().UnixNano())
+			} else {
+				st.inboundIdlePoll++
+			}
+			if st.inboundIdlePoll >= inboundDecay {
+				// No user traffic; clear counters so we don't false-trip on resumption.
+				reset()
+				continue
+			}
+
+			// Classify the route's behaviour this poll.
+			switch {
+			case userDown > 0:
+				reset()
+			case userUp > 0:
+				st.rstCount++
+				st.stallCount = 0
+			default:
+				st.stallCount++
+				st.rstCount = 0
+			}
+
+			if st.stallCount >= c.StallDetectionWindow {
+				fail("stall detected on the chain", st.stallCount)
+			} else if st.rstCount >= rstThreshold {
+				fail("RST/block detected on the chain", st.rstCount)
+			}
+		}
+		for t := range states {
+			if !watched[t] {
+				delete(states, t)
+			}
+		}
 		prev = cur
-
-		if g := d.exitGen.Load(); g != prevGen {
-			prevGen = g
-			reset()
-			deadFlows = 0
-		}
-		if !d.chainUp.Load() {
-			reset()
-			deadFlows = 0
-			continue
-		}
-
-		if ok > 0 {
-			deadFlows = 0
-		}
-		deadFlows += dead
-		if deadFlows >= deadFlowLimit {
-			slog.Warn("chain closes user connections without replying, triggering failover", "flows", deadFlows)
-			deadFlows = 0
-			reset()
-			triggerFailover()
-			continue
-		}
-
-		if userBytes > 0 {
-			inboundIdlePoll = 0
-			// Record real user activity so the liveness probe stays silent
-			// while genuine traffic is flowing.
-			d.lastInboundActivity.Store(time.Now().UnixNano())
-		} else {
-			inboundIdlePoll++
-		}
-		if inboundIdlePoll >= inboundDecay {
-			// No user traffic; clear counters so we don't false-trip on resumption.
-			reset()
-			continue
-		}
-		if probeBytes > 0 && userBytes == 0 {
-			continue
-		}
-
-		// Classify the exit's behaviour this poll.
-		if exitDown > 0 {
-			reset()
-		} else if exitUp > 0 {
-			rstCount++
-			stallCount = 0
-		} else {
-			stallCount++
-			rstCount = 0
-		}
-
-		if stallCount >= d.config().StallDetectionWindow {
-			slog.Warn("stall detected on the chain, triggering failover", "polls", stallCount)
-			reset()
-			triggerFailover()
-		} else if rstCount >= rstThreshold {
-			slog.Warn("RST/block detected on the chain, triggering failover", "polls", rstCount)
-			reset()
-			triggerFailover()
-		}
 	}
 }
 
@@ -530,7 +566,7 @@ func (d *Daemon) watchConfig(ctx context.Context, reloadCh chan<- *config.Config
 
 // applyReload swaps in a freshly loaded config and applies what changed:
 // log level, refresh interval, listeners, the bridge, the core catalog, and
-// the pools and chain (from the first hop that differs). Runs on the main
+// the pools and chains (each from its first hop that differs). Runs on the main
 // loop goroutine.
 func (d *Daemon) applyReload(ctx context.Context, newCfg *config.Config) {
 	old := d.config()
@@ -568,24 +604,14 @@ func (d *Daemon) applyReload(ctx context.Context, newCfg *config.Config) {
 	d.reconcileBridge(ctx)
 
 	coresChanged := !reflect.DeepEqual(old.Cores, newCfg.Cores)
-	oldChain := d.chain
-	changed := d.buildPools(newCfg)
+	defs, changed := d.buildPools(newCfg)
 	if coresChanged {
 		// Every link re-places on the new catalog.
 		for name := range d.pools {
 			d.repool(name)
 		}
 	}
-	from := len(d.chain)
-	for i := range d.chain {
-		if coresChanged || i >= len(oldChain) || oldChain[i] != d.chain[i] || changed[d.chain[i]] {
-			from = i
-			break
-		}
-	}
-	if from < len(d.chain) || len(oldChain) != len(d.chain) {
-		d.applyChain(ctx, from)
-	}
+	d.applyChains(ctx, defs, changed, coresChanged)
 	for name := range changed {
 		d.requestRefresh(name)
 	}
@@ -604,11 +630,11 @@ func hashFile(path string) ([32]byte, error) {
 // configureTUN assigns the address and brings the device up. Each step
 // retries briefly until the device appears. All steps are idempotent. (A TUN
 // device is L3 and cannot be a bridge port; guests on a bridge reach it by
-// routing, see listeners.bridge.)
-func (d *Daemon) configureTUN(ctx context.Context, t config.TUNConfig) error {
+// routing, see bridge.)
+func (d *Daemon) configureTUN(ctx context.Context, t config.ListenerConfig) error {
 	steps := [][]string{
-		{"addr", "replace", t.Address, "dev", t.Name},
-		{"link", "set", t.Name, "mtu", strconv.Itoa(t.MTU), "up"},
+		{"addr", "replace", t.Address, "dev", t.Device},
+		{"link", "set", t.Device, "mtu", strconv.Itoa(t.MTU), "up"},
 	}
 	for _, args := range steps {
 		var err error

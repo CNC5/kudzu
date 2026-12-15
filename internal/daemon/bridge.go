@@ -37,13 +37,13 @@ type bridgeService struct {
 }
 
 func bridgeKeyFor(c *config.Config) (bridgeKey, bool) {
-	b := c.Listeners.Bridge
+	b := c.Bridge
 	if !b.IsEnabled() {
 		return bridgeKey{}, false
 	}
 	k := bridgeKey{Bridge: *b, DataDir: c.DataDir}
-	if t := c.Listeners.TUN; t.IsEnabled() {
-		k.TunName, k.TunMTU = t.Name, t.MTU
+	if t := c.BridgeTun(); t != nil {
+		k.TunName, k.TunMTU = t.Device, t.MTU
 	}
 	return k, true
 }

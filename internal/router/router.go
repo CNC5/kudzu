@@ -1,8 +1,8 @@
 // Package router is everything in front of kudzu's cores: the user-facing
 // listeners (http, socks, tun) and the liveness probe hand every flow to the
 // router, which sends a private destination direct and everything else to the
-// active target — the exit hop's core, dialled on its SOCKS5 ingress with a
-// per-unit credential. Relays carry
+// listener's target (a chain's exit, or one of its hops) — that hop's core,
+// dialled on its SOCKS5 ingress with a per-unit credential. Relays carry
 // a chained hop's own connection to its server through the hop before it.
 //
 // The router owns the user-facing side, so it survives every core restart:
@@ -27,9 +27,6 @@ import (
 // dialTimeout bounds opening a flow through a target.
 const dialTimeout = 10 * time.Second
 
-// Exit is the target user and probe flows go to.
-const Exit = "exit"
-
 // Class is who opened a flow.
 type Class int
 
@@ -39,6 +36,9 @@ const (
 	// Probe flows come from the liveness probe; they never count as user
 	// activity.
 	Probe
+	// Relay flows carry a chained hop's connection to its server.
+	Relay
+	numClasses
 )
 
 // ErrNoTarget fails a flow while its target is unset: fail closed.
@@ -51,15 +51,22 @@ type Counters struct {
 	// ones included; ProbeUp/ProbeDown the probe's.
 	UserUp, UserDown   int64
 	ProbeUp, ProbeDown int64
-	// Targets are the bytes through each target (Exit, and every relay's
-	// upstream), keyed by target name.
-	Targets map[string]Traffic
-	// ExitOK counts user flows through the exit that got a byte back;
-	// ExitDead those that failed to open or closed having sent but never
-	// received anything. A core answers a dead server by closing the flow,
-	// which the byte counts alone (bytes to the core) cannot tell from a
-	// short request.
-	ExitOK, ExitDead int64
+	// Targets are the counts of each target, keyed by target name.
+	Targets map[string]TargetCounters
+}
+
+// TargetCounters are one target's counts.
+type TargetCounters struct {
+	// Traffic is every byte through the target, whoever opened the flow.
+	Traffic
+	// User and Probe are the bytes of user and probe flows alone (relay
+	// flows of the next hop make up the rest).
+	User, Probe Traffic
+	// OK counts user flows through the target that got a byte back; Dead
+	// those that failed to open or closed having sent but never received
+	// anything. A core answers a dead server by closing the flow, which the
+	// byte counts alone (bytes to the core) cannot tell from a short request.
+	OK, Dead int64
 }
 
 // Traffic is one direction pair of a target.
@@ -76,7 +83,6 @@ type Router struct {
 	closed  bool
 
 	userUp, userDown, probeUp, probeDown atomic.Int64
-	exitOK, exitDead                     atomic.Int64
 }
 
 // target is one named destination for flows: a core's ingress, swapped
@@ -88,6 +94,9 @@ type target struct {
 	// flows maps an open flow to the generation it was opened under.
 	flows    map[io.Closer]uint64
 	up, down atomic.Int64
+	// cls counts each class's bytes apart (Relay's too, though unreported).
+	cls      [numClasses]struct{ up, down atomic.Int64 }
+	ok, dead atomic.Int64
 }
 
 // New returns a router that drains a replaced target's flows for drain.
@@ -155,6 +164,14 @@ func (r *Router) dialer(name string) (*target, *dialer, uint64, error) {
 	return tg, tg.d, tg.gen, nil
 }
 
+// Active reports whether the named target is set.
+func (r *Router) Active(name string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	tg := r.targets[name]
+	return tg != nil && tg.d != nil
+}
+
 func (r *Router) track(tg *target, c io.Closer, gen uint64) {
 	r.mu.Lock()
 	if tg.gen == gen && !r.closed {
@@ -181,72 +198,91 @@ func (r *Router) Counters() Counters {
 	c := Counters{
 		UserUp: r.userUp.Load(), UserDown: r.userDown.Load(),
 		ProbeUp: r.probeUp.Load(), ProbeDown: r.probeDown.Load(),
-		ExitOK: r.exitOK.Load(), ExitDead: r.exitDead.Load(),
-		Targets: map[string]Traffic{},
+		Targets: map[string]TargetCounters{},
 	}
 	r.mu.Lock()
 	for n, tg := range r.targets {
-		c.Targets[n] = Traffic{Up: tg.up.Load(), Down: tg.down.Load()}
+		c.Targets[n] = TargetCounters{
+			Traffic: Traffic{Up: tg.up.Load(), Down: tg.down.Load()},
+			User:    Traffic{Up: tg.cls[User].up.Load(), Down: tg.cls[User].down.Load()},
+			Probe:   Traffic{Up: tg.cls[Probe].up.Load(), Down: tg.cls[Probe].down.Load()},
+			OK:      tg.ok.Load(),
+			Dead:    tg.dead.Load(),
+		}
 	}
 	r.mu.Unlock()
 	return c
 }
 
+// classCounters returns the router-wide counters of cl (nil for Relay,
+// which only targets count).
 func (r *Router) classCounters(cl Class) (up, down *atomic.Int64) {
-	if cl == Probe {
+	switch cl {
+	case Probe:
 		return &r.probeUp, &r.probeDown
+	case User:
+		return &r.userUp, &r.userDown
 	}
-	return &r.userUp, &r.userDown
+	return nil, nil
+}
+
+// counters lists the non-nil counters of a pair.
+func counters(cs ...*atomic.Int64) []*atomic.Int64 {
+	out := cs[:0:0]
+	for _, c := range cs {
+		if c != nil {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // Dial opens a TCP flow for cl to dst: direct for a private IP, else through
-// the exit target.
-func (r *Router) Dial(ctx context.Context, cl Class, dst Addr) (net.Conn, error) {
-	up, down := r.classCounters(cl)
+// the target via.
+func (r *Router) Dial(ctx context.Context, cl Class, via string, dst Addr) (net.Conn, error) {
 	if isPrivate(dst.Host) {
+		up, down := r.classCounters(cl)
 		var d net.Dialer
 		c, err := d.DialContext(ctx, "tcp", dst.String())
 		if err != nil {
 			return nil, err
 		}
-		return &countConn{Conn: c, up: []*atomic.Int64{up}, down: []*atomic.Int64{down}}, nil
+		return &countConn{Conn: c, up: counters(up), down: counters(down)}, nil
 	}
-	c, err := r.DialVia(ctx, Exit, dst)
-	if err != nil {
-		if cl == User && !errors.Is(err, ErrNoTarget) && !errors.Is(err, net.ErrClosed) {
-			r.exitDead.Add(1)
-		}
-		return nil, err
-	}
-	cc := c.(*countConn)
-	cc.up, cc.down = append(cc.up, up), append(cc.down, down)
-	if cl == User {
-		untrack := cc.onClose
-		cc.onClose = func() {
-			untrack()
-			if cc.got.Load() {
-				r.exitOK.Add(1)
-			} else if cc.sent.Load() {
-				r.exitDead.Add(1)
-			}
-		}
-	}
-	return cc, nil
+	return r.DialVia(ctx, cl, via, dst)
 }
 
-// DialVia opens a TCP flow to dst through the named target, whatever dst is
-// (relays and chain-prefix probes).
-func (r *Router) DialVia(ctx context.Context, name string, dst Addr) (net.Conn, error) {
+// DialVia opens a TCP flow for cl to dst through the named target, whatever
+// dst is (relays and chain-prefix probes).
+func (r *Router) DialVia(ctx context.Context, cl Class, name string, dst Addr) (net.Conn, error) {
 	tg, d, gen, err := r.dialer(name)
 	if err != nil {
 		return nil, err
 	}
 	c, err := d.DialTCP(ctx, dst)
 	if err != nil {
+		if cl == User {
+			tg.dead.Add(1)
+		}
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
-	cc := &countConn{Conn: c, up: []*atomic.Int64{&tg.up}, down: []*atomic.Int64{&tg.down}}
-	cc.onClose = func() { r.untrack(tg, cc) }
+	up, down := r.classCounters(cl)
+	cc := &countConn{
+		Conn: c,
+		up:   counters(&tg.up, &tg.cls[cl].up, up),
+		down: counters(&tg.down, &tg.cls[cl].down, down),
+	}
+	cc.onClose = func() {
+		r.untrack(tg, cc)
+		if cl != User {
+			return
+		}
+		if cc.got.Load() {
+			tg.ok.Add(1)
+		} else if cc.sent.Load() {
+			tg.dead.Add(1)
+		}
+	}
 	r.track(tg, cc, gen)
 	return cc, nil
 }

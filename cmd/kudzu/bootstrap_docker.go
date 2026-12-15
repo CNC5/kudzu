@@ -50,10 +50,11 @@ func runBootstrapDocker(root, kudzuConfigPath string) error {
 		return fmt.Errorf("failed to load kudzu config %q: %w", kudzuConfigPath, err)
 	}
 
-	httpAddr, socksAddr := cfg.Listeners.HTTP.Addr(), cfg.Listeners.SOCKS.Addr()
-	if httpAddr == "" || socksAddr == "" {
-		return fmt.Errorf("docker integration needs both listeners.http and listeners.socks enabled in %q", kudzuConfigPath)
+	httpL, socksL := cfg.FirstListener(config.ListenerHTTP), cfg.FirstListener(config.ListenerSOCKS)
+	if httpL == nil || socksL == nil {
+		return fmt.Errorf("docker integration needs an http and a socks listener enabled in %q", kudzuConfigPath)
 	}
+	httpAddr, socksAddr := httpL.Listen, socksL.Listen
 	httpHost, httpPort, err := net.SplitHostPort(httpAddr)
 	if err != nil {
 		return fmt.Errorf("invalid http listen address %q: %w", httpAddr, err)
@@ -73,7 +74,7 @@ func runBootstrapDocker(root, kudzuConfigPath string) error {
 	ipS := net.ParseIP(socks5Host)
 	if ipS != nil && ipS.IsLoopback() {
 		fmt.Fprintf(os.Stderr, "warning: kudzu SOCKS5 is bound to %s — containers cannot reach it.\n", socksAddr)
-		fmt.Fprintf(os.Stderr, "         Change listeners.socks.listen to 0.0.0.0:%s or %s:%s for transparent proxy to work.\n\n", socks5Port, dockerBridgeGW, socks5Port)
+		fmt.Fprintf(os.Stderr, "         Change the socks listener's listen to 0.0.0.0:%s or %s:%s for transparent proxy to work.\n\n", socks5Port, dockerBridgeGW, socks5Port)
 	}
 
 	if err := writeDaemonJSON(root+daemonJSONPath, daemonHTTP, containerHTTP); err != nil {

@@ -51,7 +51,7 @@ func TestMergeSubscriptionAppendAndReplace(t *testing.T) {
 
 func TestBackfillPreservesExistingListeners(t *testing.T) {
 	var cfg useConfigFile
-	if err := yaml.Unmarshal([]byte("listeners:\n  tun:\n    name: tun9\n"), &cfg); err != nil {
+	if err := yaml.Unmarshal([]byte("listeners:\n  - {name: tun, type: tun, device: tun9}\n"), &cfg); err != nil {
 		t.Fatal(err)
 	}
 	cfg.backfillDefaults("/etc/kudzu/config.yaml")
@@ -155,20 +155,20 @@ spec:
 	}
 }
 
-// A merge keeps pools and chain exactly as written.
-func TestMergeKeepsPoolsAndChain(t *testing.T) {
+// A merge keeps pools and chains exactly as written.
+func TestMergeKeepsPoolsAndChains(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	orig := "apiVersion: kudzu/v1alpha1\nkind: NodeConfig\nmetadata: {name: n}\nspec:\n  pools:\n    exit:\n      links: [\"vless://a@h:1\"]\n  chain: [exit]\n"
+	orig := "apiVersion: kudzu/v1alpha1\nkind: NodeConfig\nmetadata: {name: n}\nspec:\n  pools:\n    exit:\n      links: [\"vless://a@h:1\"]\n  chains: {main: [exit]}\n"
 	os.WriteFile(path, []byte(orig), 0o600)
 	cfg := loadForMerge(path)
-	if cfg.Pools.IsZero() || cfg.Chain.IsZero() {
+	if cfg.Pools.IsZero() || cfg.Chains.IsZero() {
 		t.Fatal("pools/chain not loaded")
 	}
 	out, err := marshalUseConfig(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "pools:") || !strings.Contains(out, "chain:") || !strings.Contains(out, "vless://a@h:1") {
+	if !strings.Contains(out, "pools:") || !strings.Contains(out, "chains:") || !strings.Contains(out, "vless://a@h:1") {
 		t.Fatalf("pools/chain lost:\n%s", out)
 	}
 }

@@ -109,7 +109,7 @@ func (rl *relay) serveTCP() {
 		go func() {
 			defer recoverFlow("relay "+rl.name, c)
 			ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
-			up, err := rl.r.DialVia(ctx, rl.via, rl.dst)
+			up, err := rl.r.DialVia(ctx, Relay, rl.via, rl.dst)
 			cancel()
 			if err != nil {
 				slog.Debug("relay dial failed", "relay", rl.name, "dst", rl.dst.String(), "err", err)

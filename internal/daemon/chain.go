@@ -7,7 +7,9 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"sort"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"kudzu/internal/config"
@@ -51,8 +53,43 @@ type pool struct {
 	cands []candidate
 }
 
-// hop is one position in the chain. hop 0 dials its server directly; hop i>0
-// dials relay "relay-<i>", which reaches its server through target "hop-<i-1>".
+// chainRun is one named chain: the pool of each hop, the hops running it,
+// and what the monitor and probe read about it from other goroutines.
+type chainRun struct {
+	name  string
+	pools []string
+	hops  []*hop
+
+	// gen changes whenever the path out (any hop) changes, so the monitor
+	// and probe restart their counts. Written by the main loop.
+	gen atomic.Int64
+	// upHops is how many leading hops have a running unit: the chain is up
+	// when it is len(hops), and a route leaving after hop k when it is > k.
+	upHops atomic.Int32
+	// lastActivity holds the unix-nanos of the most recent real user traffic
+	// through the chain, written by connectionMonitor and read by the probe
+	// so it stays silent (gap-filling only) while genuine browsing is
+	// underway.
+	lastActivity atomic.Int64
+	probe        atomic.Pointer[probeState]
+	stopProbe    context.CancelFunc
+	// localizing is whether a localize of this chain is running (main loop).
+	localizing bool
+}
+
+// routeUp reports whether every hop up to hop (the chain's exit when < 0)
+// has a running unit.
+func (cr *chainRun) routeUp(hop int) bool {
+	n := int(cr.upHops.Load())
+	if hop < 0 {
+		return n > 0 && n == len(cr.pools)
+	}
+	return n > hop
+}
+
+// hop is one position in a chain. hop 0 dials its server directly; hop i>0
+// dials relay "relay-<chain>-<i>-<gen>", which reaches its server through
+// target "<chain>/hop-<i-1>".
 type hop struct {
 	i     int
 	pool  string
@@ -66,12 +103,36 @@ type hop struct {
 	deaths   []time.Time
 }
 
-func hopTarget(i int) string { return "hop-" + strconv.Itoa(i) }
+// hopTarget is the router target of a chain's hop i; exitTarget that of its
+// last hop, where flows routed to the whole chain go.
+func hopTarget(chain string, i int) string { return chain + "/hop-" + strconv.Itoa(i) }
+func exitTarget(chain string) string       { return chain + "/exit" }
+
+// routeTarget is the router target of a listener route.
+func routeTarget(r config.Route) string {
+	if r.Hop < 0 {
+		return exitTarget(r.Chain)
+	}
+	return hopTarget(r.Chain, r.Hop)
+}
+
+// hopRef names one hop of one chain.
+type hopRef struct {
+	chain string
+	i     int
+}
 
 // hopDeath reports that a hop's unit exited on its own.
 type hopDeath struct {
-	i    int
+	hopRef
 	unit hopUnit
+}
+
+// failReq asks the main loop to fail a chain over after end-to-end traffic
+// through hops 0..upTo failed (upTo < 0: the whole chain).
+type failReq struct {
+	chain string
+	upTo  int
 }
 
 // placeLinks places every link on its core, skipping (with a log line) those
@@ -93,9 +154,10 @@ func (d *Daemon) placeLinks(name string, links []*link.ProxyLink) []candidate {
 }
 
 // buildPools (re)creates the pool managers from the current config, keeping
-// a pool's manager when its definition did not change.
-func (d *Daemon) buildPools(c *config.Config) (changed map[string]bool) {
-	defs, chain := c.ResolvedPools()
+// a pool's manager when its definition did not change, and returns the chain
+// definitions to run.
+func (d *Daemon) buildPools(c *config.Config) (chains map[string][]string, changed map[string]bool) {
+	defs, chains := c.ResolvedChains()
 	changed = map[string]bool{}
 	next := map[string]*pool{}
 	keep := map[string]bool{}
@@ -115,11 +177,10 @@ func (d *Daemon) buildPools(c *config.Config) (changed map[string]bool) {
 	for name, def := range defs {
 		d.poolSubs[name] = c.PoolSubscriptions(def)
 	}
-	d.chain = chain
 	for name := range changed {
 		d.repool(name)
 	}
-	return changed
+	return chains, changed
 }
 
 func samePool(old *pool, def config.PoolConfig, subs, oldSubs []config.SubscriptionConfig) bool {
@@ -136,9 +197,75 @@ func (d *Daemon) repool(name string) {
 	slog.Debug("pool placed", "pool", name, "links", len(p.cands))
 }
 
+// chainNames returns the running chains' names, sorted (main loop).
+func (d *Daemon) chainNames() []string {
+	names := make([]string, 0, len(d.chains))
+	for n := range d.chains {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// publishChains hands the monitor the current chain set.
+func (d *Daemon) publishChains() {
+	m := make(map[string]*chainRun, len(d.chains))
+	for n, cr := range d.chains {
+		m[n] = cr
+	}
+	d.chainsSnap.Store(&m)
+}
+
+// applyChains makes the running chains match defs: removed chains stop,
+// added ones start, and a changed one re-applies from its first hop whose pool
+// changed (or from hop 0 for every chain with all).
+func (d *Daemon) applyChains(ctx context.Context, defs map[string][]string, changed map[string]bool, all bool) {
+	for name, cr := range d.chains {
+		if _, ok := defs[name]; ok {
+			continue
+		}
+		slog.Info("chain removed", "chain", name)
+		cr.pools = nil
+		d.applyChain(ctx, cr, 0)
+		if cr.stopProbe != nil {
+			cr.stopProbe()
+		}
+		d.rt.Flip(exitTarget(name), nil)
+		delete(d.chains, name)
+	}
+	names := make([]string, 0, len(defs))
+	for n := range defs {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		pools := defs[name]
+		cr := d.chains[name]
+		if cr == nil {
+			cr = &chainRun{name: name}
+			d.chains[name] = cr
+			d.startProbe(ctx, cr)
+		}
+		old := cr.pools
+		cr.pools = append([]string(nil), pools...)
+		from := len(pools)
+		for i := range pools {
+			if all || i >= len(old) || old[i] != pools[i] || changed[pools[i]] {
+				from = i
+				break
+			}
+		}
+		if from < len(pools) || len(old) != len(pools) || len(cr.hops) != len(pools) {
+			d.applyChain(ctx, cr, from)
+		}
+	}
+	d.publishChains()
+	d.publishStatus()
+}
+
 // pick returns hop h's candidate at its index, stepping past a link the hop
 // before it already uses (a link chained to itself goes nowhere new).
-func (d *Daemon) pick(h *hop) *candidate {
+func (d *Daemon) pick(cr *chainRun, h *hop) *candidate {
 	cands := d.pools[h.pool].cands
 	if len(cands) == 0 {
 		return nil
@@ -146,7 +273,7 @@ func (d *Daemon) pick(h *hop) *candidate {
 	h.idx %= len(cands)
 	c := &cands[h.idx]
 	if h.i > 0 && len(cands) > 1 {
-		if prev := d.hops[h.i-1].cand; prev != nil && prev.link.Key() == c.link.Key() {
+		if prev := cr.hops[h.i-1].cand; prev != nil && prev.link.Key() == c.link.Key() {
 			h.idx = (h.idx + 1) % len(cands)
 			c = &cands[h.idx]
 		}
@@ -154,36 +281,37 @@ func (d *Daemon) pick(h *hop) *candidate {
 	return c
 }
 
-// applyChain makes the running chain match d.chain from hop `from` on:
-// extra hops stop, missing ones are created, and every hop from `from`
+// applyChain makes a chain's running hops match its pools from hop `from`
+// on: extra hops stop, missing ones are created, and every hop from `from`
 // starts on its pool's current pick.
-func (d *Daemon) applyChain(ctx context.Context, from int) {
-	for len(d.hops) > len(d.chain) {
-		h := d.hops[len(d.hops)-1]
-		d.retire(h.unit, h.relay, h.i)
-		d.rt.Flip(hopTarget(h.i), nil)
-		d.hops = d.hops[:len(d.hops)-1]
+func (d *Daemon) applyChain(ctx context.Context, cr *chainRun, from int) {
+	for len(cr.hops) > len(cr.pools) {
+		h := cr.hops[len(cr.hops)-1]
+		d.retire(h.unit, h.relay)
+		d.rt.Flip(hopTarget(cr.name, h.i), nil)
+		cr.hops = cr.hops[:len(cr.hops)-1]
+		cr.gen.Add(1)
 	}
-	for i, name := range d.chain {
-		if i >= len(d.hops) {
-			d.hops = append(d.hops, &hop{i: i, pool: name})
+	for i, name := range cr.pools {
+		if i >= len(cr.hops) {
+			cr.hops = append(cr.hops, &hop{i: i, pool: name})
 			if from > i {
 				from = i
 			}
 		}
-		if d.hops[i].pool != name {
-			d.hops[i] = &hop{i: i, pool: name, unit: d.hops[i].unit, relay: d.hops[i].relay, relayGen: d.hops[i].relayGen}
+		if cr.hops[i].pool != name {
+			cr.hops[i] = &hop{i: i, pool: name, unit: cr.hops[i].unit, relay: cr.hops[i].relay, relayGen: cr.hops[i].relayGen}
 			if from > i {
 				from = i
 			}
 		}
 	}
-	for i := from; i < len(d.hops); i++ {
-		d.replaceHop(ctx, i, true)
+	for i := from; i < len(cr.hops); i++ {
+		d.replaceHop(ctx, cr, i, true)
 	}
 	// A shortened chain has a new exit.
-	if n := len(d.hops); n > 0 && d.hops[n-1].unit != nil {
-		d.rt.Flip(router.Exit, d.hops[n-1].unit.Target())
+	if n := len(cr.hops); n > 0 && cr.hops[n-1].unit != nil {
+		d.rt.Flip(exitTarget(cr.name), cr.hops[n-1].unit.Target())
 	}
 	d.publishStatus()
 }
@@ -192,64 +320,65 @@ func (d *Daemon) applyChain(ctx context.Context, from int) {
 // failure. Without force, a hop already running its pick is left alone. When
 // no link of the pool starts, the hop's target is unset (flows fail closed)
 // and the pool is refreshed.
-func (d *Daemon) replaceHop(ctx context.Context, i int, force bool) {
-	h := d.hops[i]
+func (d *Daemon) replaceHop(ctx context.Context, cr *chainRun, i int, force bool) {
+	h := cr.hops[i]
 	p := d.pools[h.pool]
 	if p == nil {
 		return
 	}
+	last := i == len(cr.hops)-1
 	for tries := 0; tries < len(p.cands); tries++ {
-		c := d.pick(h)
+		c := d.pick(cr, h)
 		if c == nil {
 			break
 		}
 		if !force && h.unit != nil && h.cand != nil && h.cand.link.Key() == c.link.Key() {
 			return
 		}
-		u, relay, err := d.startHop(ctx, h, c)
+		u, relay, err := d.startHop(ctx, cr, h, c)
 		if err != nil {
-			slog.Warn("hop failed to start, trying the next link", "hop", i, "pool", h.pool, "link", c.link.Name, "err", err)
+			slog.Warn("hop failed to start, trying the next link", "chain", cr.name, "hop", i, "pool", h.pool, "link", c.link.Name, "err", err)
 			h.idx++
 			continue
 		}
 		oldUnit, oldRelay := h.unit, h.relay
 		h.cand, h.unit, h.relay = c, u, relay
-		d.rt.Flip(hopTarget(i), u.Target())
-		if i == len(d.hops)-1 {
-			d.rt.Flip(router.Exit, u.Target())
+		d.rt.Flip(hopTarget(cr.name, i), u.Target())
+		if last {
+			d.rt.Flip(exitTarget(cr.name), u.Target())
 		}
-		d.exitGen.Add(1)
-		d.retire(oldUnit, oldRelay, i)
-		go d.watchUnit(ctx, i, u)
-		slog.Info("hop active", "hop", i, "pool", h.pool, "idx", h.idx, "of", len(p.cands), "link", c.link.Name, "core", u.Core())
+		cr.gen.Add(1)
+		d.retire(oldUnit, oldRelay)
+		go d.watchUnit(ctx, hopRef{cr.name, i}, u)
+		slog.Info("hop active", "chain", cr.name, "hop", i, "pool", h.pool, "idx", h.idx, "of", len(p.cands), "link", c.link.Name, "core", u.Core())
 		return
 	}
-	slog.Error("no link of the pool could start; the hop is down until a refresh", "hop", i, "pool", h.pool)
-	d.retire(h.unit, h.relay, i)
+	slog.Error("no link of the pool could start; the hop is down until a refresh", "chain", cr.name, "hop", i, "pool", h.pool)
+	d.retire(h.unit, h.relay)
 	h.cand, h.unit, h.relay = nil, nil, ""
-	d.rt.Flip(hopTarget(i), nil)
-	if i == len(d.hops)-1 {
-		d.rt.Flip(router.Exit, nil)
+	d.rt.Flip(hopTarget(cr.name, i), nil)
+	if last {
+		d.rt.Flip(exitTarget(cr.name), nil)
 	}
-	d.exitGen.Add(1)
+	cr.gen.Add(1)
 	d.requestRefresh(h.pool)
 }
 
 // startHop starts c as hop h: through a fresh relay for a chained hop.
-func (d *Daemon) startHop(ctx context.Context, h *hop, c *candidate) (hopUnit, string, error) {
+func (d *Daemon) startHop(ctx context.Context, cr *chainRun, h *hop, c *candidate) (hopUnit, string, error) {
 	placed := c.placed
 	relay := ""
 	if h.i > 0 {
 		host, port := c.placed.Server()
 		h.relayGen++
-		relay = fmt.Sprintf("relay-%d-%d", h.i, h.relayGen)
-		rp, err := d.rt.Relay(relay, hopTarget(h.i-1), router.Addr{Host: host, Port: port})
+		relay = fmt.Sprintf("relay-%s-%d-%d", cr.name, h.i, h.relayGen)
+		rp, err := d.rt.Relay(relay, hopTarget(cr.name, h.i-1), router.Addr{Host: host, Port: port})
 		if err != nil {
 			return nil, "", err
 		}
 		placed = placed.Relayed(rp)
 	}
-	u, err := d.startUnit(ctx, hopTarget(h.i), placed)
+	u, err := d.startUnit(ctx, cr.name+"-hop-"+strconv.Itoa(h.i), placed)
 	if err != nil {
 		if relay != "" {
 			d.rt.CloseRelay(relay)
@@ -275,7 +404,7 @@ func (d *Daemon) startCoreUnit(ctx context.Context, name string, placed *cores.P
 }
 
 // retire stops a replaced unit and its relay once their flows have drained.
-func (d *Daemon) retire(u hopUnit, relay string, i int) {
+func (d *Daemon) retire(u hopUnit, relay string) {
 	if u == nil && relay == "" {
 		return
 	}
@@ -294,26 +423,35 @@ func (d *Daemon) retire(u hopUnit, relay string, i int) {
 }
 
 // watchUnit reports a unit's own exit to the main loop.
-func (d *Daemon) watchUnit(ctx context.Context, i int, u hopUnit) {
+func (d *Daemon) watchUnit(ctx context.Context, ref hopRef, u hopUnit) {
 	select {
 	case <-ctx.Done():
 	case <-u.Done():
 		select {
-		case d.deathCh <- hopDeath{i: i, unit: u}:
+		case d.deathCh <- hopDeath{hopRef: ref, unit: u}:
 		case <-ctx.Done():
 		}
 	}
+}
+
+// hopOf returns the hop ref names, or nil.
+func (d *Daemon) hopOf(ref hopRef) (*chainRun, *hop) {
+	cr := d.chains[ref.chain]
+	if cr == nil || ref.i < 0 || ref.i >= len(cr.hops) {
+		return nil, nil
+	}
+	return cr, cr.hops[ref.i]
 }
 
 // onDeath restarts a hop whose unit exited, on the same link with backoff,
 // until it has died deathLimit times within deathWindow; then the hop fails
 // over.
 func (d *Daemon) onDeath(ctx context.Context, ev hopDeath) {
-	if ev.i >= len(d.hops) || d.hops[ev.i].unit != ev.unit || d.retired[ev.unit] {
+	cr, h := d.hopOf(ev.hopRef)
+	if h == nil || h.unit != ev.unit || d.retired[ev.unit] {
 		delete(d.retired, ev.unit)
 		return
 	}
-	h := d.hops[ev.i]
 	now := time.Now()
 	recent := h.deaths[:0]
 	for _, t := range h.deaths {
@@ -323,16 +461,16 @@ func (d *Daemon) onDeath(ctx context.Context, ev hopDeath) {
 	}
 	h.deaths = append(recent, now)
 	if len(h.deaths) >= deathLimit {
-		slog.Warn("hop core keeps exiting, failing over", "hop", ev.i, "core", ev.unit.Core(), "exits", len(h.deaths))
+		slog.Warn("hop core keeps exiting, failing over", "chain", cr.name, "hop", ev.i, "core", ev.unit.Core(), "exits", len(h.deaths))
 		h.deaths = nil
-		d.failHop(ctx, ev.i)
+		d.failHop(ctx, cr, ev.i)
 		return
 	}
 	backoff := time.Second << (len(h.deaths) - 1)
-	slog.Warn("hop core exited, restarting", "hop", ev.i, "core", ev.unit.Core(), "in", backoff)
+	slog.Warn("hop core exited, restarting", "chain", cr.name, "hop", ev.i, "core", ev.unit.Core(), "in", backoff)
 	time.AfterFunc(backoff, func() {
 		select {
-		case d.restartCh <- ev.i:
+		case d.restartCh <- ev.hopRef:
 		case <-ctx.Done():
 		}
 	})
@@ -340,23 +478,24 @@ func (d *Daemon) onDeath(ctx context.Context, ev hopDeath) {
 
 // failHop moves hop i to the next link of its pool; past the last one it
 // wraps and refreshes the pool.
-func (d *Daemon) failHop(ctx context.Context, i int) {
-	if i >= len(d.hops) {
+func (d *Daemon) failHop(ctx context.Context, cr *chainRun, i int) {
+	if i >= len(cr.hops) {
 		return
 	}
-	h := d.hops[i]
+	h := cr.hops[i]
 	h.idx++
 	if n := len(d.pools[h.pool].cands); n == 0 || h.idx >= n {
-		slog.Warn("pool exhausted, refreshing its subscriptions", "hop", i, "pool", h.pool)
+		slog.Warn("pool exhausted, refreshing its subscriptions", "chain", cr.name, "hop", i, "pool", h.pool)
 		h.idx = 0
 		d.requestRefresh(h.pool)
 	}
-	d.replaceHop(ctx, i, true)
+	d.replaceHop(ctx, cr, i, true)
 	d.publishStatus()
 }
 
-// refreshPool refetches a pool and moves every hop on it to the new links,
-// keeping a hop on its current link when that link is still listed.
+// refreshPool refetches a pool and moves every hop on it, in every chain, to
+// the new links, keeping a hop on its current link when that link is still
+// listed.
 func (d *Daemon) refreshPool(ctx context.Context, name string) {
 	p := d.pools[name]
 	if p == nil {
@@ -374,56 +513,48 @@ func (d *Daemon) refreshPool(ctx context.Context, name string) {
 	d.lastRefresh = time.Now()
 	d.repool(name)
 	slog.Info("pool refreshed", "pool", name, "links", len(p.cands))
-	for _, h := range d.hops {
-		if h.pool != name {
-			continue
-		}
-		h.idx = 0
-		if h.cand != nil {
-			for j, c := range p.cands {
-				if c.link.Key() == h.cand.link.Key() {
-					h.idx = j
+	for _, cn := range d.chainNames() {
+		cr := d.chains[cn]
+		for _, h := range cr.hops {
+			if h.pool != name {
+				continue
+			}
+			h.idx = 0
+			if h.cand != nil {
+				for j, c := range p.cands {
+					if c.link.Key() == h.cand.link.Key() {
+						h.idx = j
+					}
 				}
 			}
+			d.replaceHop(ctx, cr, h.i, h.unit == nil)
 		}
-		d.replaceHop(ctx, h.i, h.unit == nil)
 	}
 	d.publishStatus()
 }
 
-// localize finds the failing hop of a chain whose end-to-end traffic failed:
-// it probes each prefix (hop 0 alone, hops 0-1, ...) and returns the first
-// hop whose prefix fails. If every proper prefix works, the exit hop is the
+// localize finds the failing hop of a chain whose traffic through hops 0..n-1
+// failed: it probes each prefix (hop 0 alone, hops 0-1, ...) and returns the
+// first hop whose prefix fails. If every proper prefix works, hop n-1 is the
 // one to blame.
-func (d *Daemon) localize(ctx context.Context, n int) int {
+func (d *Daemon) localize(ctx context.Context, chain string, n int) int {
 	for k := 0; k < n-1; k++ {
-		if err := d.probeHop(ctx, k); err != nil {
-			slog.Info("chain prefix probe failed", "hop", k, "err", err)
+		if err := d.probeHop(ctx, chain, k); err != nil {
+			slog.Info("chain prefix probe failed", "chain", chain, "hop", k, "err", err)
 			return k
 		}
 	}
 	return n - 1
 }
 
-// probeHopHTTP sends one probe request through hop k's own target: through
-// hops 0..k and out of hop k.
-func (d *Daemon) probeHopHTTP(ctx context.Context, k int) error {
+// probeHopHTTP sends one probe request through a chain's hop k's own target:
+// through hops 0..k and out of hop k.
+func (d *Daemon) probeHopHTTP(ctx context.Context, chain string, k int) error {
 	pc := d.config().Probe
-	client := &http.Client{
-		Timeout: pc.Timeout,
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
-				host, port, err := net.SplitHostPort(addr)
-				if err != nil {
-					return nil, err
-				}
-				p, _ := strconv.Atoi(port)
-				return d.rt.DialVia(ctx, hopTarget(k), router.Addr{Host: host, Port: uint16(p)})
-			},
-			DisableKeepAlives: true,
-		},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
+	client := probeClient(pc.Timeout, func(ctx context.Context, dst router.Addr) (net.Conn, error) {
+		return d.rt.DialVia(ctx, router.Probe, hopTarget(chain, k), dst)
+	})
+	client.Transport.(*http.Transport).DisableKeepAlives = true
 	if !d.doProbe(ctx, client, pickDestination(pc.Destinations)) {
 		return fmt.Errorf("no response through hop %d", k)
 	}

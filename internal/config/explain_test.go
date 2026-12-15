@@ -60,11 +60,11 @@ func TestDocsCoverConfig(t *testing.T) {
 }
 
 func TestExplain(t *testing.T) {
-	doc, kids, err := Explain("listeners.tun", false)
-	if err != nil || doc.Path != "listeners.tun" || len(kids) != 5 {
-		t.Fatalf("listeners.tun: doc=%v kids=%d err=%v", doc, len(kids), err)
+	doc, kids, err := Explain("listeners", false)
+	if err != nil || doc.Path != "listeners" || len(kids) != 8 {
+		t.Fatalf("listeners: doc=%v kids=%d err=%v", doc, len(kids), err)
 	}
-	if _, rec, _ := Explain("listeners.bridge", true); len(rec) <= 6 {
+	if _, rec, _ := Explain("bridge", true); len(rec) <= 6 {
 		t.Errorf("recursive should include dhcp descendants, got %d", len(rec))
 	}
 	if d, kids, _ := Explain("subscriptions[].filter", false); d == nil || len(kids) != 6 {
@@ -76,13 +76,13 @@ func TestExplain(t *testing.T) {
 	if d, kids, err := Explain("spec", false); err != nil || d == nil || d.Path != "spec" || len(kids) < 10 {
 		t.Errorf("spec: doc=%v kids=%d err=%v", d, len(kids), err)
 	}
-	if d, _, err := Explain("spec.listeners.tun", false); err != nil || d.Path != "listeners.tun" {
-		t.Errorf("spec.listeners.tun: doc=%v err=%v", d, err)
+	if d, _, err := Explain("spec.listeners.route", false); err != nil || d.Path != "listeners.route" {
+		t.Errorf("spec.listeners.route: doc=%v err=%v", d, err)
 	}
 	if d, kids, err := Explain("metadata", false); err != nil || d.Path != "metadata" || len(kids) != 1 {
 		t.Errorf("metadata: doc=%v kids=%d err=%v", d, len(kids), err)
 	}
-	if _, _, err := Explain("tun", false); err == nil || !strings.Contains(err.Error(), "listeners.tun") {
-		t.Errorf("want suggestion for tun, got %v", err)
+	if _, _, err := Explain("route", false); err == nil || !strings.Contains(err.Error(), "listeners.route") {
+		t.Errorf("want suggestion for route, got %v", err)
 	}
 }

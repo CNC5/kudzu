@@ -36,7 +36,16 @@ func vless(host string) string {
 // fake units: a link whose host starts with "dead" fails to start.
 func chainDaemon(t *testing.T, pools map[string][]string, chain ...string) (*Daemon, *[]*fakeUnit) {
 	t.Helper()
-	cfg := &config.Config{CacheFile: filepath.Join(t.TempDir(), "cache.json"), Chain: chain, Pools: map[string]config.PoolConfig{}}
+	return chainsDaemon(t, pools, map[string][]string{"main": chain})
+}
+
+// chainsDaemon is chainDaemon with several named chains.
+func chainsDaemon(t *testing.T, pools map[string][]string, chains map[string][]string) (*Daemon, *[]*fakeUnit) {
+	t.Helper()
+	cfg := &config.Config{
+		CacheFile: filepath.Join(t.TempDir(), "cache.json"), Chains: chains, Pools: map[string]config.PoolConfig{},
+		Listeners: []config.ListenerConfig{{Name: "socks", Type: config.ListenerSOCKS, Listen: "127.0.0.1:0", Route: "main"}},
+	}
 	for name, hosts := range pools {
 		var links []string
 		for _, h := range hosts {
@@ -70,9 +79,19 @@ func chainDaemon(t *testing.T, pools map[string][]string, chain ...string) (*Dae
 	return d, &started
 }
 
-func (d *Daemon) running() []string {
+// start runs the configured chains.
+func (d *Daemon) start(ctx context.Context) {
+	_, chains := d.config().ResolvedChains()
+	d.applyChains(ctx, chains, nil, true)
+}
+
+func (d *Daemon) main() *chainRun { return d.chains["main"] }
+
+func (d *Daemon) running() []string { return d.runningIn("main") }
+
+func (d *Daemon) runningIn(chain string) []string {
 	var out []string
-	for _, h := range d.hops {
+	for _, h := range d.chains[chain].hops {
 		if h.cand == nil {
 			out = append(out, "-")
 			continue
@@ -84,7 +103,7 @@ func (d *Daemon) running() []string {
 
 func TestChainStartsEntryDirectAndLaterHopsViaRelay(t *testing.T) {
 	d, started := chainDaemon(t, map[string][]string{"entry": {"e1", "e2"}, "exit": {"x1", "x2"}}, "entry", "exit")
-	d.applyChain(context.Background(), 0)
+	d.start(context.Background())
 	if got := strings.Join(d.running(), ","); got != "e1,x1" {
 		t.Fatalf("running %s", got)
 	}
@@ -95,7 +114,7 @@ func TestChainStartsEntryDirectAndLaterHopsViaRelay(t *testing.T) {
 	if !strings.HasPrefix(us[1].server, "127.0.0.1:") {
 		t.Fatalf("exit dials %s, want its relay", us[1].server)
 	}
-	if !d.chainUp.Load() {
+	if !d.main().routeUp(-1) {
 		t.Fatal("chain not up")
 	}
 	// The exit target is the last hop's.
@@ -108,20 +127,20 @@ func TestChainStartsEntryDirectAndLaterHopsViaRelay(t *testing.T) {
 // its relay reaches the new entry through the hop-0 target.
 func TestFailHopReplacesOnlyThatHop(t *testing.T) {
 	d, _ := chainDaemon(t, map[string][]string{"entry": {"e1", "e2"}, "exit": {"x1", "x2"}}, "entry", "exit")
-	d.applyChain(context.Background(), 0)
-	exit := d.hops[1].unit
-	d.failHop(context.Background(), 0)
+	d.start(context.Background())
+	exit := d.main().hops[1].unit
+	d.failHop(context.Background(), d.main(), 0)
 	if got := strings.Join(d.running(), ","); got != "e2,x1" {
 		t.Fatalf("running %s", got)
 	}
-	if d.hops[1].unit != exit {
+	if d.main().hops[1].unit != exit {
 		t.Fatal("exit unit was restarted")
 	}
 }
 
 func TestStartFailureTriesNextLink(t *testing.T) {
 	d, _ := chainDaemon(t, map[string][]string{"p": {"dead1", "ok1"}}, "p")
-	d.applyChain(context.Background(), 0)
+	d.start(context.Background())
 	if got := strings.Join(d.running(), ","); got != "ok1" {
 		t.Fatalf("running %s", got)
 	}
@@ -131,11 +150,11 @@ func TestStartFailureTriesNextLink(t *testing.T) {
 // for a refresh of that pool.
 func TestPoolExhaustedFailsClosedAndRefreshes(t *testing.T) {
 	d, _ := chainDaemon(t, map[string][]string{"p": {"dead1", "dead2"}}, "p")
-	d.applyChain(context.Background(), 0)
+	d.start(context.Background())
 	if got := strings.Join(d.running(), ","); got != "-" {
 		t.Fatalf("running %s", got)
 	}
-	if d.chainUp.Load() {
+	if d.main().routeUp(-1) || d.main().routeUp(0) {
 		t.Fatal("chain reported up")
 	}
 	select {
@@ -151,9 +170,9 @@ func TestPoolExhaustedFailsClosedAndRefreshes(t *testing.T) {
 // Failing over past the last link wraps and refreshes the pool.
 func TestFailHopWrapsAndRefreshes(t *testing.T) {
 	d, _ := chainDaemon(t, map[string][]string{"p": {"a", "b"}}, "p")
-	d.applyChain(context.Background(), 0)
-	d.failHop(context.Background(), 0)
-	d.failHop(context.Background(), 0)
+	d.start(context.Background())
+	d.failHop(context.Background(), d.main(), 0)
+	d.failHop(context.Background(), d.main(), 0)
 	if got := strings.Join(d.running(), ","); got != "a" {
 		t.Fatalf("running %s", got)
 	}
@@ -165,7 +184,7 @@ func TestFailHopWrapsAndRefreshes(t *testing.T) {
 // The same pool on adjacent hops never chains a link to itself.
 func TestAdjacentHopsAvoidSameLink(t *testing.T) {
 	d, _ := chainDaemon(t, map[string][]string{"p": {"a", "b"}}, "p", "p")
-	d.applyChain(context.Background(), 0)
+	d.start(context.Background())
 	if got := strings.Join(d.running(), ","); got != "a,b" {
 		t.Fatalf("running %s", got)
 	}
@@ -181,13 +200,13 @@ func TestLocalizeBlamesFirstFailingPrefix(t *testing.T) {
 		{map[int]bool{0: true, 1: true}, 0}, // the entry breaks everything after it
 		{map[int]bool{1: true}, 1},
 	} {
-		d.probeHop = func(_ context.Context, k int) error {
+		d.probeHop = func(_ context.Context, _ string, k int) error {
 			if tc.failing[k] {
 				return errors.New("no response")
 			}
 			return nil
 		}
-		if got := d.localize(context.Background(), 3); got != tc.want {
+		if got := d.localize(context.Background(), "main", 3); got != tc.want {
 			t.Errorf("failing %v: blamed hop %d, want %d", tc.failing, got, tc.want)
 		}
 	}
@@ -198,48 +217,127 @@ func TestRepeatedDeathsFailOver(t *testing.T) {
 	d, _ := chainDaemon(t, map[string][]string{"p": {"a", "b"}}, "p")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	d.applyChain(ctx, 0)
+	d.start(ctx)
 	for i := 0; i < deathLimit-1; i++ {
-		d.onDeath(ctx, hopDeath{i: 0, unit: d.hops[0].unit})
+		d.onDeath(ctx, hopDeath{hopRef: hopRef{"main", 0}, unit: d.main().hops[0].unit})
 		if got := strings.Join(d.running(), ","); got != "a" {
 			t.Fatalf("death %d: running %s", i+1, got)
 		}
 	}
-	d.onDeath(ctx, hopDeath{i: 0, unit: d.hops[0].unit})
+	d.onDeath(ctx, hopDeath{hopRef: hopRef{"main", 0}, unit: d.main().hops[0].unit})
 	if got := strings.Join(d.running(), ","); got != "b" {
 		t.Fatalf("after %d deaths running %s", deathLimit, got)
 	}
 	// A retired unit's exit is not a death.
-	old := d.hops[0].unit
-	d.failHop(ctx, 0)
-	d.onDeath(ctx, hopDeath{i: 0, unit: old})
-	if len(d.hops[0].deaths) != 0 {
+	old := d.main().hops[0].unit
+	d.failHop(ctx, d.main(), 0)
+	d.onDeath(ctx, hopDeath{hopRef: hopRef{"main", 0}, unit: old})
+	if len(d.main().hops[0].deaths) != 0 {
 		t.Fatal("retired unit counted as a death")
 	}
 }
 
 // Reloading with a longer chain keeps the hops that did not change.
 func TestReloadExtendsChainFromFirstChange(t *testing.T) {
-	d, _ := chainDaemon(t, map[string][]string{"entry": {"e1"}, "exit": {"x1"}}, "entry")
+	d, _ := chainDaemon(t, map[string][]string{"entry": {"e1"}}, "entry")
 	ctx := context.Background()
-	d.applyChain(ctx, 0)
-	entry := d.hops[0].unit
+	d.start(ctx)
+	entry := d.main().hops[0].unit
 
 	c := *d.config()
-	c.Pools = map[string]config.PoolConfig{"entry": c.Pools["entry"], "exit": c.Pools["exit"]}
-	c.Chain = []string{"entry", "exit"}
+	c.Pools = map[string]config.PoolConfig{"entry": c.Pools["entry"], "exit": {Links: []string{vless("x1")}}}
+	c.Chains = map[string][]string{"main": {"entry", "exit"}}
 	d.applyReload(ctx, &c)
 	if got := strings.Join(d.running(), ","); got != "e1,x1" {
 		t.Fatalf("running %s", got)
 	}
-	if d.hops[0].unit != entry {
+	if d.main().hops[0].unit != entry {
 		t.Fatal("unchanged entry was restarted")
 	}
 
 	c2 := c
-	c2.Chain = []string{"exit"}
+	c2.Chains = map[string][]string{"main": {"exit"}}
 	d.applyReload(ctx, &c2)
 	if got := strings.Join(d.running(), ","); got != "x1" {
 		t.Fatalf("running %s", got)
+	}
+}
+
+// Chains run apart: failing one over leaves the other alone, each has its
+// own targets, and a chain dropped on reload stops with its targets unset.
+func TestChainsRunApart(t *testing.T) {
+	d, _ := chainsDaemon(t, map[string][]string{"entry": {"e1", "e2"}, "exit": {"x1", "x2"}},
+		map[string][]string{"main": {"entry", "exit"}, "short": {"exit"}})
+	ctx := context.Background()
+	d.start(ctx)
+	if got := strings.Join(d.running(), ",") + "|" + strings.Join(d.runningIn("short"), ","); got != "e1,x1|x1" {
+		t.Fatalf("running %s", got)
+	}
+	short := d.chains["short"].hops[0].unit
+	d.failHop(ctx, d.main(), 1)
+	if d.chains["short"].hops[0].unit != short {
+		t.Fatal("failing main over touched short")
+	}
+	if got := strings.Join(d.running(), ","); got != "e1,x2" {
+		t.Fatalf("main running %s", got)
+	}
+	for _, target := range []string{"main/hop-0", "main/hop-1", "main/exit", "short/hop-0", "short/exit"} {
+		if !d.rt.Active(target) {
+			t.Errorf("target %s unset", target)
+		}
+	}
+
+	c := *d.config()
+	c.Chains = map[string][]string{"main": {"entry", "exit"}}
+	d.applyReload(ctx, &c)
+	if d.chains["short"] != nil {
+		t.Fatal("dropped chain still runs")
+	}
+	if d.rt.Active("short/exit") || d.rt.Active("short/hop-0") {
+		t.Fatal("dropped chain's targets still set")
+	}
+}
+
+// A route leaving after hop k is up once hops 0..k run, whatever the rest.
+func TestRouteUpCountsLeadingHops(t *testing.T) {
+	d, _ := chainDaemon(t, map[string][]string{"entry": {"e1"}, "exit": {"x1"}}, "entry", "exit")
+	d.start(context.Background())
+	cr := d.main()
+	if !cr.routeUp(0) || !cr.routeUp(1) || !cr.routeUp(-1) {
+		t.Fatalf("upHops %d", cr.upHops.Load())
+	}
+	cr.hops[1].unit = nil
+	d.publishStatus()
+	if !cr.routeUp(0) || cr.routeUp(1) || cr.routeUp(-1) {
+		t.Fatalf("exit down: upHops %d", cr.upHops.Load())
+	}
+	cr.hops[0].unit = nil
+	cr.hops[1].unit = &fakeUnit{done: make(chan struct{})}
+	d.publishStatus()
+	if cr.routeUp(0) || cr.routeUp(-1) {
+		t.Fatalf("entry down: upHops %d", cr.upHops.Load())
+	}
+}
+
+// A route leaving after hop k blames only hops 0..k: the hops past it carry
+// none of its traffic.
+func TestRouteFailoverLocalizesWithinItsPrefix(t *testing.T) {
+	d, _ := chainDaemon(t, map[string][]string{"a": {"a1", "a2"}, "b": {"b1"}, "c": {"c1"}}, "a", "b", "c")
+	ctx := context.Background()
+	d.start(ctx)
+	var probed []int
+	d.probeHop = func(_ context.Context, _ string, k int) error {
+		probed = append(probed, k)
+		return nil
+	}
+	out := make(chan localized, 1)
+	d.failover(ctx, failReq{chain: "main", upTo: 1}, out)
+	if l := <-out; l.hop != 1 || fmt.Sprint(probed) != "[0]" {
+		t.Fatalf("blamed hop %d after probing %v", l.hop, probed)
+	}
+	d.main().localizing = false
+	d.failover(ctx, failReq{chain: "main", upTo: 0}, out)
+	if got := strings.Join(d.running(), ","); got != "a2,b1,c1" {
+		t.Fatalf("a hop-0 route fails hop 0 over at once; running %s", got)
 	}
 }

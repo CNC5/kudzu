@@ -12,7 +12,8 @@ metadata:
 spec:
   # where users connect
   listeners:
-    http:
+    - name: http
+      type: http
       listen: 127.0.0.1:8080 # local only
   subscriptions:
     - name: a
@@ -39,14 +40,14 @@ func TestEditableKeepsWhatItDoesNotTouch(t *testing.T) {
 	subs = append(subs, SubscriptionConfig{Name: "b", URL: "https://b/sub"})
 	must(t, ed.Set("subscriptions", subs))
 	must(t, ed.Set("pools", map[string]PoolConfig{"p": {Subscriptions: []string{"a", "b"}}}))
-	must(t, ed.Set("chain", []string{"p"}))
+	must(t, ed.Set("chains", map[string][]string{"main": {"p"}}))
 	must(t, ed.Set("refreshInterval", ""))
 	out, err := ed.Marshal()
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := string(out)
-	for _, want := range []string{"# where users connect", "# local only", "kind: Core", "name: mycore", "url: https://b/sub", "chain:\n    - p"} {
+	for _, want := range []string{"# where users connect", "# local only", "kind: Core", "name: mycore", "url: https://b/sub", "chains:\n    main:\n      - p"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("missing %q in:\n%s", want, s)
 		}
@@ -62,7 +63,7 @@ func TestEditableKeepsWhatItDoesNotTouch(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Name != "node" || len(cfg.Chain) != 1 || len(cfg.Pools["p"].Subscriptions) != 2 {
+	if cfg.Name != "node" || len(cfg.Chains["main"]) != 1 || len(cfg.Pools["p"].Subscriptions) != 2 {
 		t.Fatalf("parsed: %+v", cfg)
 	}
 }

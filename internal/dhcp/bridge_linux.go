@@ -26,7 +26,7 @@ func EnsureBridge(ctx context.Context, b *config.BridgeConfig) (created bool, er
 	}
 	if !linkExists(ctx, b.Name) {
 		if !b.Create {
-			return false, fmt.Errorf("bridge %s does not exist (set listeners.bridge.create: true to let kudzu create it)", b.Name)
+			return false, fmt.Errorf("bridge %s does not exist (set bridge.create: true to let kudzu create it)", b.Name)
 		}
 		if err := netutil.IP(ctx, "link", "add", "name", b.Name, "type", "bridge"); err != nil {
 			return false, err

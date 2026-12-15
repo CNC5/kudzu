@@ -20,9 +20,9 @@ type API interface {
 	Status(ctx context.Context) (*control.Status, error)
 	Pools(ctx context.Context) ([]control.PoolStatus, error)
 	Logs(ctx context.Context, after uint64) ([]control.LogRecord, error)
-	Failover(ctx context.Context, hop int) (control.ActionResult, error)
-	Restart(ctx context.Context, hop int) (control.ActionResult, error)
-	Select(ctx context.Context, hop, index int) (control.ActionResult, error)
+	Failover(ctx context.Context, chain string, hop int) (control.ActionResult, error)
+	Restart(ctx context.Context, chain string, hop int) (control.ActionResult, error)
+	Select(ctx context.Context, chain string, hop, index int) (control.ActionResult, error)
 	Refresh(ctx context.Context, pool string) (control.ActionResult, error)
 	Config(ctx context.Context) (*control.ConfigDoc, error)
 	PutConfig(ctx context.Context, content, baseHash string) (control.ActionResult, error)
@@ -100,7 +100,8 @@ type Model struct {
 	prevAt   time.Time
 	rates    rates
 	userHist []float64 // user bytes/s (up+down), oldest first
-	hopHist  [][]float64
+	// hopHist is each hop's bytes/s (up+down), keyed by hopRef.key.
+	hopHist map[string][]float64
 
 	pools    []control.PoolStatus
 	poolsErr error
@@ -114,10 +115,43 @@ type Model struct {
 	prompt *prompt
 }
 
-// rates are bytes per second from the last two status samples.
+// rates are bytes per second from the last two status samples; hop rates
+// are keyed by hopRef.key.
 type rates struct {
 	userUp, userDown float64
-	hopUp, hopDown   []float64
+	hopUp, hopDown   map[string]float64
+}
+
+// hopRef is one hop of one chain.
+type hopRef struct {
+	chain string
+	i     int
+}
+
+func (r hopRef) key() string { return fmt.Sprintf("%s/%d", r.chain, r.i) }
+
+func (r hopRef) String() string { return fmt.Sprintf("%s hop %d", r.chain, r.i) }
+
+// hopsOf lists every hop of every chain, chain by chain.
+func hopsOf(s *control.Status) []hopRef {
+	if s == nil {
+		return nil
+	}
+	var out []hopRef
+	for _, c := range s.Chains {
+		for i := range c.Hops {
+			out = append(out, hopRef{c.Name, i})
+		}
+	}
+	return out
+}
+
+// hopStatus returns the status of hop r.
+func hopStatus(s *control.Status, r hopRef) (control.HopStatus, bool) {
+	if c := s.Chain(r.chain); c != nil && r.i < len(c.Hops) {
+		return c.Hops[r.i], true
+	}
+	return control.HopStatus{}, false
 }
 
 // New returns the root model over api.
@@ -247,7 +281,7 @@ func (m *Model) onStatus(msg statusMsg) {
 	}
 	m.statusErr = nil
 	s := msg.s
-	if m.prev != nil && len(m.prev.Hops) == len(s.Hops) {
+	if m.prev != nil {
 		dt := msg.at.Sub(m.prevAt).Seconds()
 		if dt > 0 {
 			rate := func(now, then int64) float64 {
@@ -259,29 +293,31 @@ func (m *Model) onStatus(msg statusMsg) {
 			r := rates{
 				userUp:   rate(s.Traffic.UserUp, m.prev.Traffic.UserUp),
 				userDown: rate(s.Traffic.UserDown, m.prev.Traffic.UserDown),
-				hopUp:    make([]float64, len(s.Hops)),
-				hopDown:  make([]float64, len(s.Hops)),
+				hopUp:    map[string]float64{},
+				hopDown:  map[string]float64{},
 			}
-			for i, h := range s.Hops {
-				r.hopUp[i] = rate(h.Bytes.Up, m.prev.Hops[i].Bytes.Up)
-				r.hopDown[i] = rate(h.Bytes.Down, m.prev.Hops[i].Bytes.Down)
+			hist := map[string][]float64{}
+			for _, ref := range hopsOf(s) {
+				h, _ := hopStatus(s, ref)
+				was, ok := hopStatus(m.prev, ref)
+				if !ok {
+					continue
+				}
+				k := ref.key()
+				r.hopUp[k] = rate(h.Bytes.Up, was.Bytes.Up)
+				r.hopDown[k] = rate(h.Bytes.Down, was.Bytes.Down)
+				hist[k] = push(m.hopHist[k], r.hopUp[k]+r.hopDown[k])
 			}
 			m.rates = r
 			m.userHist = push(m.userHist, r.userUp+r.userDown)
-			m.hopHist = m.hopHist[:min(len(m.hopHist), len(s.Hops))]
-			for i := range s.Hops {
-				if i == len(m.hopHist) {
-					m.hopHist = append(m.hopHist, nil)
-				}
-				m.hopHist[i] = push(m.hopHist[i], r.hopUp[i]+r.hopDown[i])
-			}
+			m.hopHist = hist
 		}
 	} else {
 		m.rates = rates{}
 		m.hopHist = nil
 	}
 	m.prev, m.prevAt, m.status = s, msg.at, s
-	m.ov.clamp(len(s.Hops))
+	m.ov.clamp(len(hopsOf(s)))
 }
 
 func push(h []float64, v float64) []float64 {
@@ -414,21 +450,28 @@ func (m *Model) header() string {
 }
 
 func chainHealth(s *control.Status) string {
-	up := 0
-	for _, h := range s.Hops {
-		if h.Up {
-			up++
+	up, hops := 0, 0
+	for _, c := range s.Chains {
+		for _, h := range c.Hops {
+			hops++
+			if h.Up {
+				up++
+			}
 		}
 	}
-	switch {
-	case len(s.Hops) == 0:
-		return errStyle.Render("no chain")
-	case up == len(s.Hops):
-		return okStyle.Render(fmt.Sprintf("chain up (%d hop%s)", up, plural(up)))
-	case up == 0:
-		return errStyle.Render("chain down")
+	what := "chain"
+	if len(s.Chains) > 1 {
+		what = fmt.Sprintf("%d chains", len(s.Chains))
 	}
-	return warnStyle.Render(fmt.Sprintf("chain degraded (%d/%d hops up)", up, len(s.Hops)))
+	switch {
+	case hops == 0:
+		return errStyle.Render("no chain")
+	case up == hops:
+		return okStyle.Render(fmt.Sprintf("%s up (%d hop%s)", what, up, plural(up)))
+	case up == 0:
+		return errStyle.Render(what + " down")
+	}
+	return warnStyle.Render(fmt.Sprintf("%s degraded (%d/%d hops up)", what, up, hops))
 }
 
 func plural(n int) string {

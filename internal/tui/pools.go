@@ -25,15 +25,12 @@ func (p *poolsView) clamp(pools []control.PoolStatus) {
 	p.link = min(max(p.link, 0), max(n-1, 0))
 }
 
-// hopsOn returns the hops running pool name.
-func hopsOn(s *control.Status, name string) []int {
-	var out []int
-	if s == nil {
-		return nil
-	}
-	for i, h := range s.Hops {
-		if h.Pool == name {
-			out = append(out, i)
+// hopsOn returns the hops, in every chain, running pool name.
+func hopsOn(s *control.Status, name string) []hopRef {
+	var out []hopRef
+	for _, r := range hopsOf(s) {
+		if h, _ := hopStatus(s, r); h.Pool == name {
+			out = append(out, r)
 		}
 	}
 	return out
@@ -81,26 +78,29 @@ func (p *poolsView) use(m *Model) tea.Cmd {
 	}
 	l := pool.Links[p.link]
 	hops := hopsOn(m.status, pool.Name)
-	sel := func(hop int) tea.Cmd {
-		return m.action(fmt.Sprintf("hop %d → %s", hop, l.Name), func(ctx context.Context) (control.ActionResult, error) {
-			return m.api.Select(ctx, hop, l.Index)
+	sel := func(hop hopRef) tea.Cmd {
+		return m.action(fmt.Sprintf("%s → %s", hop, l.Name), func(ctx context.Context) (control.ActionResult, error) {
+			return m.api.Select(ctx, hop.chain, hop.i, l.Index)
 		})
 	}
 	switch len(hops) {
 	case 0:
-		m.note("pool "+pool.Name+" is not in the chain", true)
+		m.note("pool "+pool.Name+" is in no running chain", true)
 		return nil
 	case 1:
-		m.confirm(fmt.Sprintf("switch hop %d to %q?", hops[0], l.Name), sel(hops[0]))
+		m.confirm(fmt.Sprintf("switch %s to %q?", hops[0], l.Name), sel(hops[0]))
 		return nil
 	}
 	keys := map[string]tea.Cmd{}
 	var names []string
-	for _, h := range hops {
-		keys[fmt.Sprint(h)] = sel(h)
-		names = append(names, fmt.Sprint(h))
+	for n, h := range hops {
+		if n >= 9 {
+			break
+		}
+		keys[fmt.Sprint(n+1)] = sel(h)
+		names = append(names, fmt.Sprintf("%d=%s", n+1, h))
 	}
-	m.prompt = &prompt{text: fmt.Sprintf("put %q on which hop? [%s]", l.Name, strings.Join(names, "/")), keys: keys}
+	m.prompt = &prompt{text: fmt.Sprintf("put %q on which hop? [%s]", l.Name, strings.Join(names, ", ")), keys: keys}
 	return nil
 }
 
@@ -133,9 +133,9 @@ func (p *poolsView) view(m *Model) string {
 	// Which hop runs which index of this pool.
 	running := map[int][]string{}
 	if m.status != nil {
-		for i, hs := range m.status.Hops {
-			if hs.Pool == pool.Name && hs.Up {
-				running[hs.Index] = append(running[hs.Index], fmt.Sprintf("hop %d", i))
+		for _, r := range hopsOn(m.status, pool.Name) {
+			if hs, _ := hopStatus(m.status, r); hs.Up {
+				running[hs.Index] = append(running[hs.Index], r.String())
 			}
 		}
 	}

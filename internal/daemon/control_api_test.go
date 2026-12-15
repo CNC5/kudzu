@@ -20,7 +20,7 @@ import (
 func TestControlSelectAndFailover(t *testing.T) {
 	d, _ := chainDaemon(t, map[string][]string{"entry": {"e1", "e2", "e3"}, "exit": {"x1", "x2"}}, "entry", "exit")
 	ctx := context.Background()
-	d.applyChain(ctx, 0)
+	d.start(ctx)
 
 	if rep := d.control(ctx, ctlReq{op: "select", hop: 0, index: 2}); rep.err != nil || d.running()[0] != "e3" {
 		t.Fatalf("select: %v, running %v", rep.err, d.running())
@@ -33,6 +33,12 @@ func TestControlSelectAndFailover(t *testing.T) {
 	}
 	if rep := d.control(ctx, ctlReq{op: "failover", hop: 5}); rep.err == nil {
 		t.Fatal("failover of a missing hop accepted")
+	}
+	if rep := d.control(ctx, ctlReq{op: "failover", chain: "nope", hop: 0}); rep.err == nil {
+		t.Fatal("failover in a missing chain accepted")
+	}
+	if rep := d.control(ctx, ctlReq{op: "restart", chain: "main", hop: 0}); rep.err != nil || d.running()[0] != "e3" {
+		t.Fatalf("restart: %v, running %v", rep.err, d.running())
 	}
 	if rep := d.control(ctx, ctlReq{op: "refresh", pool: "nope"}); rep.err == nil {
 		t.Fatal("refresh of a missing pool accepted")
@@ -57,7 +63,7 @@ func asPeer(r *http.Request, uid int) *http.Request {
 // user; status stays readable.
 func TestControlOwnerGate(t *testing.T) {
 	d, _ := chainDaemon(t, map[string][]string{"p": {"a1"}}, "p")
-	d.applyChain(context.Background(), 0)
+	d.start(context.Background())
 	mux := d.controlMux()
 	stranger := os.Geteuid() + 4242
 	for _, tc := range []struct {

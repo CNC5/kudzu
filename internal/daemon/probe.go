@@ -22,8 +22,33 @@ type probeState struct {
 	Streak int
 }
 
-func (d *Daemon) publishProbe(dest string, ok bool, at time.Time, streak int) {
-	d.probe.Store(&probeState{Dest: dest, OK: ok, At: at, Streak: streak})
+// startProbe runs a chain's liveness probe until the chain is removed.
+func (d *Daemon) startProbe(ctx context.Context, cr *chainRun) {
+	pctx, cancel := context.WithCancel(ctx)
+	cr.stopProbe = cancel
+	go d.livenessProbe(pctx, cr, func() { d.triggerFailover(failReq{chain: cr.name, upTo: -1}) })
+}
+
+// probeClient is an HTTP client whose connections dial through the router.
+func probeClient(timeout time.Duration, dial func(context.Context, router.Addr) (net.Conn, error)) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+				host, port, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
+				}
+				p, _ := strconv.Atoi(port)
+				return dial(ctx, router.Addr{Host: host, Port: uint16(p)})
+			},
+		},
+		// Don't chase redirects; the first response already proves the tunnel and
+		// far side are reachable.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 // probeDestinations is the default pool of high-traffic HTTPS homepages the probe
@@ -49,38 +74,26 @@ var probeUserAgents = []string{
 	"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:125.0) Gecko/20100101 Firefox/125.0",
 }
 
-// livenessProbe actively verifies the chain is alive by driving synthetic
+// livenessProbe actively verifies a chain is alive by driving synthetic
 // browser-like traffic through it end to end. Timing mimics real web
 // browsing (a two-timescale ON/OFF process) rather than a fixed beacon: short
 // bursts of requests separated by long, heavy-tailed think-time gaps. It stays
 // silent while genuine user traffic is flowing and triggers failover after
 // FailureThreshold consecutive failed requests.
-func (d *Daemon) livenessProbe(ctx context.Context, triggerFailover func()) {
+func (d *Daemon) livenessProbe(ctx context.Context, cr *chainRun, triggerFailover func()) {
 	pc := d.config().Probe
-	client := &http.Client{
-		Timeout: pc.Timeout,
-		Transport: &http.Transport{
-			// In-process through the router, counted as probe traffic so it
-			// never looks like user activity.
-			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
-				host, port, err := net.SplitHostPort(addr)
-				if err != nil {
-					return nil, err
-				}
-				p, _ := strconv.Atoi(port)
-				return d.rt.Dial(ctx, router.Probe, router.Addr{Host: host, Port: uint16(p)})
-			},
-		},
-		// Don't chase redirects; the first response already proves the tunnel and
-		// far side are reachable.
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	// In-process through the router to the chain's exit, counted as probe
+	// traffic so it never looks like user activity.
+	client := probeClient(pc.Timeout, func(ctx context.Context, dst router.Addr) (net.Conn, error) {
+		return d.rt.Dial(ctx, router.Probe, exitTarget(cr.name), dst)
+	})
+	publish := func(dest string, ok bool, at time.Time, streak int) {
+		cr.probe.Store(&probeState{Dest: dest, OK: ok, At: at, Streak: streak})
 	}
 
 	var (
 		failStreak int
-		prevGen    = d.exitGen.Load()
+		prevGen    = cr.gen.Load()
 	)
 
 	sleep := func(dur time.Duration) bool {
@@ -113,20 +126,20 @@ func (d *Daemon) livenessProbe(ctx context.Context, triggerFailover func()) {
 
 		// Reset the failure streak when the chain changed under us so a fresh
 		// link starts clean after a failover or reload.
-		if g := d.exitGen.Load(); g != prevGen {
+		if g := cr.gen.Load(); g != prevGen {
 			prevGen = g
 			failStreak = 0
 		}
 
 		// Nothing to probe while a hop is down; the main loop is already
 		// working on it.
-		if !d.chainUp.Load() {
+		if !cr.routeUp(-1) {
 			continue
 		}
 
 		// Traffic-awareness: skip the burst if real user traffic was seen recently.
 		// The tunnel already looks like browsing, and probing would only add noise.
-		if last := d.lastInboundActivity.Load(); last != 0 &&
+		if last := cr.lastActivity.Load(); last != 0 &&
 			time.Since(time.Unix(0, last)) < pc.IdleGrace {
 			continue
 		}
@@ -149,15 +162,15 @@ func (d *Daemon) livenessProbe(ctx context.Context, triggerFailover func()) {
 			now := time.Now()
 			if ok {
 				failStreak = 0
-				d.publishProbe(dest, true, now, 0)
+				publish(dest, true, now, 0)
 				continue
 			}
 
 			failStreak++
-			d.publishProbe(dest, false, now, failStreak)
+			publish(dest, false, now, failStreak)
 			if failStreak >= pc.FailureThreshold {
 				slog.Warn("liveness probe failing, triggering failover",
-					"streak", failStreak, "dest", dest)
+					"chain", cr.name, "streak", failStreak, "dest", dest)
 				failStreak = 0
 				triggerFailover()
 				break // stop the burst; a restart is coming

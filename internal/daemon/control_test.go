@@ -11,9 +11,9 @@ import (
 
 func TestHandleStatus(t *testing.T) {
 	cfg := &config.Config{
-		Listeners: config.ListenersConfig{
-			HTTP:  &config.ListenerConfig{Listen: "127.0.0.1:8080"},
-			SOCKS: &config.ListenerConfig{Listen: "0.0.0.0:1080"},
+		Listeners: []config.ListenerConfig{
+			{Name: "http", Type: config.ListenerHTTP, Listen: "127.0.0.1:8080", Route: "default"},
+			{Name: "socks", Type: config.ListenerSOCKS, Listen: "0.0.0.0:1080", Route: "default/0"},
 		},
 		Subscriptions: []config.SubscriptionConfig{{URL: "https://x/sub"}},
 		Links:         []string{"vless://a@h:443"},
@@ -21,7 +21,8 @@ func TestHandleStatus(t *testing.T) {
 	d := New(cfg, "", "", nil)
 	d.startTime = time.Now().Add(-90 * time.Second)
 	d.pools = map[string]*pool{"default": {name: "default", cands: make([]candidate, 3)}}
-	d.hops = []*hop{{i: 0, pool: "default", idx: 1}}
+	d.chains["default"] = &chainRun{name: "default", pools: []string{"default"}, hops: []*hop{{i: 0, pool: "default", idx: 1}}}
+	d.publishChains()
 	d.publishStatus()
 
 	rec := httptest.NewRecorder()
@@ -34,8 +35,11 @@ func TestHandleStatus(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &s); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if len(s.Hops) != 1 || s.Hops[0].Size != 3 || s.Hops[0].Index != 1 || s.Hops[0].Up {
-		t.Errorf("unexpected hops: %+v", s.Hops)
+	if c := s.Chain("default"); c == nil || len(c.Hops) != 1 || c.Hops[0].Size != 3 || c.Hops[0].Index != 1 || c.Hops[0].Up || c.Up {
+		t.Errorf("unexpected chains: %+v", s.Chains)
+	}
+	if len(s.Listeners) != 2 || s.Listeners[1].Route != "default/0" || s.Listeners[1].Addr != "0.0.0.0:1080" || s.Listeners[0].Running {
+		t.Errorf("unexpected listeners: %+v", s.Listeners)
 	}
 	if s.Subscriptions != 1 || s.Links != 1 {
 		t.Errorf("unexpected counts: subs=%d links=%d", s.Subscriptions, s.Links)

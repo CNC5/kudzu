@@ -235,7 +235,7 @@ func leasesView(m *Model) string {
 		return ""
 	}
 	if s.Bridge == "" {
-		return dimStyle.Render("\n  no bridge configured (listeners.bridge): no DHCP leases")
+		return dimStyle.Render("\n  no bridge configured (bridge): no DHCP leases")
 	}
 	var b strings.Builder
 	b.WriteString("\n  " + control.BridgeLine(s) + "\n\n")

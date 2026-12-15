@@ -40,14 +40,14 @@ const (
 	paneSubs pane = iota
 	paneLinks
 	panePools
-	paneChain
+	paneChains
 	numPanes
 )
 
-var paneNames = [numPanes]string{"Subscriptions", "Links", "Pools", "Chain"}
+var paneNames = [numPanes]string{"Subscriptions", "Links", "Pools", "Chains"}
 
 // configEditor is the Config tab. It edits the four spec keys that make the
-// chain (subscriptions, links, pools, chain) as typed values and writes only
+// chains (subscriptions, links, pools, chains) as typed values and writes only
 // the keys that changed back into the file as read, so every other key,
 // comment and inline Core document stays as it was. Anything else is edited
 // as text in $EDITOR.
@@ -66,7 +66,7 @@ type configEditor struct {
 	subs    []config.SubscriptionConfig
 	links   []string
 	pools   map[string]config.PoolConfig
-	chain   []string
+	chains  map[string][]string
 	changed map[string]bool
 
 	content string // what a write sends
@@ -101,17 +101,21 @@ func (c *configEditor) open(text string) error {
 		return err
 	}
 	var subs []config.SubscriptionConfig
-	var links, chain []string
+	var links []string
 	var pools map[string]config.PoolConfig
-	for key, v := range map[string]any{"subscriptions": &subs, "links": &links, "pools": &pools, "chain": &chain} {
+	var chains map[string][]string
+	for key, v := range map[string]any{"subscriptions": &subs, "links": &links, "pools": &pools, "chains": &chains} {
 		if _, err := ed.Get(key, v); err != nil {
 			return fmt.Errorf("spec.%s: %w", key, err)
 		}
 	}
 	c.base, c.raw, c.rawErr = text, "", nil
-	c.subs, c.links, c.pools, c.chain = subs, links, pools, chain
+	c.subs, c.links, c.pools, c.chains = subs, links, pools, chains
 	if c.pools == nil {
 		c.pools = map[string]config.PoolConfig{}
+	}
+	if c.chains == nil {
+		c.chains = map[string][]string{}
 	}
 	c.changed = map[string]bool{}
 	c.render()
@@ -140,7 +144,7 @@ func (c *configEditor) render() {
 		c.content, c.verr = c.base, err
 		return
 	}
-	set := map[string]any{"links": c.links, "pools": c.pools, "chain": c.chain}
+	set := map[string]any{"links": c.links, "pools": c.pools, "chains": c.chains}
 	subs := make([]subYAML, len(c.subs))
 	for i, s := range c.subs {
 		subs[i] = subYAML{URL: s.URL, Name: s.Name, UserAgent: s.UserAgent, Headers: s.Headers, Filter: s.Filter}
@@ -253,8 +257,6 @@ func (c *configEditor) hints() string {
 	}
 	h := "←/→ section · ↑/↓ select · a add · e edit · d delete"
 	switch c.pane {
-	case paneChain:
-		h += " · K/J move"
 	case panePools:
 		if len(c.pools) == 0 {
 			h += " · c create pools"
@@ -318,10 +320,6 @@ func (c *configEditor) key(m *Model, k tea.KeyMsg) tea.Cmd {
 		c.editItem(m)
 	case "d", "delete":
 		c.del(m)
-	case "K":
-		c.move(-1)
-	case "J":
-		c.move(1)
 	case "c":
 		if c.pane == panePools && len(c.pools) == 0 {
 			c.toPools(m)
@@ -391,13 +389,67 @@ func (c *configEditor) size(p pane) int {
 	case panePools:
 		return len(c.pools)
 	}
-	return len(c.chain)
+	return len(c.chains)
 }
 
 func (c *configEditor) clamp() {
 	for p := range numPanes {
 		c.cur[p] = min(max(c.cur[p], 0), max(c.size(p)-1, 0))
 	}
+}
+
+func (c *configEditor) chainNames() []string {
+	names := make([]string, 0, len(c.chains))
+	for n := range c.chains {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// inAChain reports whether some chain runs pool name.
+func (c *configEditor) inAChain(name string) bool {
+	for _, pools := range c.chains {
+		if slices.Contains(pools, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// chainForm adds (name "") or edits a chain: its name and its pools in hop
+// order.
+func (c *configEditor) chainForm(title, name string) {
+	c.form = newForm(title, []field{
+		{"name", name, "e.g. main"},
+		{"pools", strings.Join(c.chains[name], ", "), "pools in hop order, entry first: " + strings.Join(c.poolNames(), ", ")},
+	}, func(v []string) error {
+		if v[0] == "" {
+			return errors.New("name: required")
+		}
+		if _, taken := c.chains[v[0]]; taken && v[0] != name {
+			return fmt.Errorf("name: chain %q exists", v[0])
+		}
+		pools := splitList(v[1])
+		if len(pools) == 0 {
+			return errors.New("pools: a chain needs at least one")
+		}
+		if len(pools) > config.MaxHops {
+			return fmt.Errorf("pools: a chain has at most %d hops", config.MaxHops)
+		}
+		for _, p := range pools {
+			if _, ok := c.pools[p]; !ok {
+				return fmt.Errorf("pools: no pool %q (have: %s)", p, strings.Join(c.poolNames(), ", "))
+			}
+		}
+		if name != "" && name != v[0] {
+			delete(c.chains, name)
+		}
+		c.chains[v[0]] = pools
+		c.cur[paneChains] = slices.Index(c.chainNames(), v[0])
+		c.touch("chains")
+		return nil
+	})
 }
 
 func (c *configEditor) poolNames() []string {
@@ -560,10 +612,12 @@ func (c *configEditor) poolForm(title, name string) {
 		keys := []string{"pools"}
 		if name != "" && name != v[0] {
 			delete(c.pools, name)
-			for i, ch := range c.chain {
-				if ch == name {
-					c.chain[i] = v[0]
-					keys = append(keys, "chain")
+			for _, pools := range c.chains {
+				for i, p := range pools {
+					if p == name {
+						pools[i] = v[0]
+						keys = append(keys, "chains")
+					}
 				}
 			}
 		}
@@ -601,25 +655,12 @@ func (c *configEditor) add(m *Model) {
 			return
 		}
 		c.poolForm("new pool", "")
-	case paneChain:
+	case paneChains:
 		if len(c.pools) == 0 {
-			m.note("without pools the chain is the default pool alone; create pools first", true)
+			m.note("without pools the one chain is the default pool alone; create pools first", true)
 			return
 		}
-		if len(c.chain) >= config.MaxHops {
-			m.note(fmt.Sprintf("a chain has at most %d hops", config.MaxHops), true)
-			return
-		}
-		at := min(c.cur[paneChain]+1, len(c.chain))
-		c.form = newForm("add a hop", []field{{"pool", "", strings.Join(c.poolNames(), ", ")}}, func(v []string) error {
-			if _, ok := c.pools[v[0]]; !ok {
-				return fmt.Errorf("no pool %q (have: %s)", v[0], strings.Join(c.poolNames(), ", "))
-			}
-			c.chain = slices.Insert(c.chain, at, v[0])
-			c.cur[paneChain] = at
-			c.touch("chain")
-			return nil
-		})
+		c.chainForm("new chain", "")
 	}
 }
 
@@ -643,15 +684,9 @@ func (c *configEditor) editItem(m *Model) {
 	case panePools:
 		name := c.poolNames()[i]
 		c.poolForm("edit pool "+name, name)
-	case paneChain:
-		c.form = newForm(fmt.Sprintf("hop %d", i), []field{{"pool", c.chain[i], strings.Join(c.poolNames(), ", ")}}, func(v []string) error {
-			if _, ok := c.pools[v[0]]; !ok {
-				return fmt.Errorf("no pool %q", v[0])
-			}
-			c.chain[i] = v[0]
-			c.touch("chain")
-			return nil
-		})
+	case paneChains:
+		name := c.chainNames()[i]
+		c.chainForm("edit chain "+name, name)
 	}
 }
 
@@ -685,14 +720,22 @@ func (c *configEditor) del(m *Model) {
 		what = "pool " + name + " (and its hops)"
 		do = func() {
 			delete(c.pools, name)
-			c.chain = slices.DeleteFunc(c.chain, func(s string) bool { return s == name })
-			c.touch("pools", "chain")
+			for cn, pools := range c.chains {
+				pools = slices.DeleteFunc(pools, func(s string) bool { return s == name })
+				if len(pools) == 0 {
+					delete(c.chains, cn)
+				} else {
+					c.chains[cn] = pools
+				}
+			}
+			c.touch("pools", "chains")
 		}
-	case paneChain:
-		what = fmt.Sprintf("hop %d (%s)", i, c.chain[i])
+	case paneChains:
+		name := c.chainNames()[i]
+		what = "chain " + name
 		do = func() {
-			c.chain = slices.Delete(c.chain, i, i+1)
-			c.touch("chain")
+			delete(c.chains, name)
+			c.touch("chains")
 		}
 	}
 	m.prompt = &prompt{text: "delete " + what + "? [y/N]", keys: map[string]tea.Cmd{"y": func() tea.Msg {
@@ -711,23 +754,9 @@ func orURL(s config.SubscriptionConfig) string {
 	return s.URL
 }
 
-func (c *configEditor) move(d int) {
-	if c.pane != paneChain {
-		return
-	}
-	i := c.cur[paneChain]
-	j := i + d
-	if j < 0 || j >= len(c.chain) {
-		return
-	}
-	c.chain[i], c.chain[j] = c.chain[j], c.chain[i]
-	c.cur[paneChain] = j
-	c.touch("chain")
-}
-
 // toPools turns the implicit default pool into an explicit one, so pools
 // can be added: every subscription gets a name, the top-level links move
-// into the pool, and the chain is that pool alone.
+// into the pool, and the one chain, default, is that pool alone.
 func (c *configEditor) toPools(m *Model) {
 	taken := map[string]bool{}
 	for _, s := range c.subs {
@@ -747,8 +776,8 @@ func (c *configEditor) toPools(m *Model) {
 	}
 	c.pools = map[string]config.PoolConfig{config.DefaultPool: {Subscriptions: names, Links: c.links}}
 	c.links = nil
-	c.chain = []string{config.DefaultPool}
-	c.touch("subscriptions", "links", "pools", "chain")
+	c.chains = map[string][]string{config.DefaultChain: {config.DefaultPool}}
+	c.touch("subscriptions", "links", "pools", "chains")
 	m.note("made pool "+config.DefaultPool+" explicit; add pools and hops, then w", false)
 }
 
@@ -820,26 +849,17 @@ func (c *configEditor) view(m *Model) string {
 			if p.Filter != nil {
 				row += dimStyle.Render("  filter " + filterText(p.Filter))
 			}
-			if !slices.Contains(c.chain, n) {
-				row += warnStyle.Render("  (not in the chain)")
+			if !c.inAChain(n) {
+				row += warnStyle.Render("  (in no chain)")
 			}
 			rows = append(rows, row)
 		}
-	case paneChain:
+	case paneChains:
 		if len(c.pools) == 0 {
-			b.WriteString(dimStyle.Render("  the chain is ["+config.DefaultPool+"]") + "\n")
+			b.WriteString(dimStyle.Render("  the one chain is "+config.DefaultChain+": ["+config.DefaultPool+"]") + "\n")
 		}
-		for i, n := range c.chain {
-			role := "    "
-			switch {
-			case len(c.chain) == 1:
-				role = "only"
-			case i == 0:
-				role = "entry"
-			case i == len(c.chain)-1:
-				role = "exit"
-			}
-			rows = append(rows, fmt.Sprintf("hop %d  %s  %s", i, pad(role, 5), n))
+		for _, n := range c.chainNames() {
+			rows = append(rows, pad(n, 16)+" "+strings.Join(c.chains[n], " ─▶ "))
 		}
 	}
 	if len(rows) == 0 {

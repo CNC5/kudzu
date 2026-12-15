@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -18,8 +19,8 @@ type fakeAPI struct {
 	pools    []control.PoolStatus
 	logs     []control.LogRecord
 	doc      control.ConfigDoc
-	selected [][2]int
-	failed   []int
+	selected []string
+	failed   []string
 	put      string
 }
 
@@ -36,15 +37,15 @@ func (f *fakeAPI) Logs(_ context.Context, after uint64) ([]control.LogRecord, er
 	}
 	return out, nil
 }
-func (f *fakeAPI) Failover(_ context.Context, hop int) (control.ActionResult, error) {
-	f.failed = append(f.failed, hop)
+func (f *fakeAPI) Failover(_ context.Context, chain string, hop int) (control.ActionResult, error) {
+	f.failed = append(f.failed, fmt.Sprintf("%s/%d", chain, hop))
 	return control.ActionResult{}, nil
 }
-func (f *fakeAPI) Restart(context.Context, int) (control.ActionResult, error) {
+func (f *fakeAPI) Restart(context.Context, string, int) (control.ActionResult, error) {
 	return control.ActionResult{}, nil
 }
-func (f *fakeAPI) Select(_ context.Context, hop, index int) (control.ActionResult, error) {
-	f.selected = append(f.selected, [2]int{hop, index})
+func (f *fakeAPI) Select(_ context.Context, chain string, hop, index int) (control.ActionResult, error) {
+	f.selected = append(f.selected, fmt.Sprintf("%s/%d=%d", chain, hop, index))
 	return control.ActionResult{Note: "ok"}, nil
 }
 func (f *fakeAPI) Refresh(context.Context, string) (control.ActionResult, error) {
@@ -61,9 +62,12 @@ func (f *fakeAPI) PutConfig(_ context.Context, content, base string) (control.Ac
 
 func newFake() *fakeAPI {
 	f := &fakeAPI{
-		status: control.Status{Name: "node", Uptime: "1m", Hops: []control.HopStatus{
+		status: control.Status{Name: "node", Uptime: "1m", Chains: []control.ChainStatus{{Name: "main", Up: true, Hops: []control.HopStatus{
 			{Pool: "entry", Index: 0, Size: 2, Link: "e1", Core: "xray", Up: true},
 			{Pool: "exit", Index: 1, Size: 2, Link: "x2", Core: "xray", Up: true},
+		}}}, Listeners: []control.ListenerStatus{
+			{Name: "socks", Type: "socks", Addr: "127.0.0.1:1080", Route: "main", Running: true},
+			{Name: "fast", Type: "socks", Addr: "127.0.0.1:1081", Route: "main/0", Running: true},
 		}},
 		pools: []control.PoolStatus{
 			{Name: "entry", Links: []control.LinkInfo{{Index: 0, Name: "e1", Type: "vless"}, {Index: 1, Name: "e2", Type: "vless"}}},
@@ -151,17 +155,18 @@ func TestOverviewShowsChainAndRates(t *testing.T) {
 	m.Update(statusMsg{s: &f.status, at: now})
 	s2 := f.status
 	s2.Traffic.UserDown = 2048
-	s2.Hops = append([]control.HopStatus(nil), f.status.Hops...)
-	s2.Hops[1].Bytes.Down = 2048
+	s2.Chains = []control.ChainStatus{f.status.Chains[0]}
+	s2.Chains[0].Hops = append([]control.HopStatus(nil), f.status.Chains[0].Hops...)
+	s2.Chains[0].Hops[1].Bytes.Down = 2048
 	m.Update(statusMsg{s: &s2, at: now.Add(time.Second)})
 	v := m.View()
-	for _, want := range []string{"chain up (2 hops)", "hop 0", "hop 1", "e1", "x2", "↓ 2.0 KiB/s"} {
+	for _, want := range []string{"chain up (2 hops)", "chain main", "hop 0", "hop 1", "e1", "x2", "↓ 2.0 KiB/s", "127.0.0.1:1081 -> main/0"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("overview lacks %q:\n%s", want, v)
 		}
 	}
 	keys(m, "right", "f", "y")
-	if len(f.failed) != 1 || f.failed[0] != 1 {
+	if len(f.failed) != 1 || f.failed[0] != "main/1" {
 		t.Fatalf("failover: %v", f.failed)
 	}
 	keys(m, "f", "n")
@@ -174,15 +179,40 @@ func TestPoolsSelectsLink(t *testing.T) {
 	f := newFake()
 	m := start(f)
 	keys(m, "2", "right", "enter")
-	if m.prompt == nil || !strings.Contains(m.prompt.text, `hop 1 to "x1"`) {
+	if m.prompt == nil || !strings.Contains(m.prompt.text, `main hop 1 to "x1"`) {
 		t.Fatalf("prompt: %+v", m.prompt)
 	}
 	keys(m, "y")
-	if len(f.selected) != 1 || f.selected[0] != [2]int{1, 0} {
+	if len(f.selected) != 1 || f.selected[0] != "main/1=0" {
 		t.Fatalf("selected %v", f.selected)
 	}
-	if !strings.Contains(m.View(), "hop 1 → x1: ok") {
+	if !strings.Contains(m.View(), "main hop 1 → x1: ok") {
 		t.Errorf("no outcome in the footer:\n%s", m.View())
+	}
+}
+
+// With a pool in two chains, the overview walks every chain's hops and a
+// link goes on the hop picked from a prompt.
+func TestSeveralChains(t *testing.T) {
+	f := newFake()
+	f.status.Chains = append(f.status.Chains, control.ChainStatus{Name: "short", Hops: []control.HopStatus{
+		{Pool: "exit", Index: 0, Size: 2, Link: "x1", Core: "xray", Up: true},
+	}})
+	m := start(f)
+	if v := m.View(); !strings.Contains(v, "chain short") || !strings.Contains(v, "2 chains up (3 hops)") {
+		t.Fatalf("overview:\n%s", v)
+	}
+	keys(m, "right", "right", "f", "y")
+	if len(f.failed) != 1 || f.failed[0] != "short/0" {
+		t.Fatalf("failover: %v", f.failed)
+	}
+	keys(m, "2", "right", "down", "enter")
+	if m.prompt == nil || !strings.Contains(m.prompt.text, "1=main hop 1, 2=short hop 0") {
+		t.Fatalf("prompt: %+v", m.prompt)
+	}
+	keys(m, "2")
+	if len(f.selected) != 1 || f.selected[0] != "short/0=1" {
+		t.Fatalf("selected %v", f.selected)
 	}
 }
 
@@ -223,12 +253,12 @@ func TestConfigEditorBuildsAChain(t *testing.T) {
 	if m.cfg.form != nil {
 		t.Fatalf("pool form still open: %s", m.cfg.form.err)
 	}
-	// Chain section: append the exit pool after default.
-	keys(m, "right", "a")
-	typeText(m, "exit")
+	// Chains section: append the exit pool to the default chain.
+	keys(m, "right", "e", "tab")
+	typeText(m, ", exit")
 	keys(m, "enter")
-	if got := strings.Join(m.cfg.chain, ","); got != "default,exit" {
-		t.Fatalf("chain %s", got)
+	if got := strings.Join(m.cfg.chains["default"], ","); got != "default,exit" {
+		t.Fatalf("chain %s (form %v)", got, m.cfg.form)
 	}
 	if m.cfg.verr != nil {
 		t.Fatalf("invalid: %v\n%s", m.cfg.verr, m.cfg.content)
@@ -245,7 +275,7 @@ func TestConfigEditorBuildsAChain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(cfg.Chain, ",") != "default,exit" || cfg.Subscriptions[0].Name != "sub-1" || cfg.Pools["exit"].Links[0] == "" {
+	if strings.Join(cfg.Chains["default"], ",") != "default,exit" || cfg.Subscriptions[0].Name != "sub-1" || cfg.Pools["exit"].Links[0] == "" {
 		t.Fatalf("written: %+v", cfg)
 	}
 	for _, want := range []string{"# keep me", "logLevel: info"} {

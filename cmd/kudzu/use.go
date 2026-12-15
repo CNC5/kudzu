@@ -160,16 +160,17 @@ func defaultSubscription(url string) config.SubscriptionConfig {
 // carries every config field with omitempty on optionals so merged output stays
 // clean, and round-trips refreshInterval as a string to sidestep time.Duration
 // YAML handling. Blocks `use` never edits (probe) are kept as raw YAML nodes so
-// a merge writes them back exactly as the user wrote them (pools and chain
+// a merge writes them back exactly as the user wrote them (pools and chains
 // too: `use` refuses to merge into a config that has pools, see
 // refuseWithPools).
 type useConfigFile struct {
 	Cores                yaml.Node                   `yaml:"cores,omitempty"`
 	Listeners            yaml.Node                   `yaml:"listeners,omitempty"`
+	Bridge               yaml.Node                   `yaml:"bridge,omitempty"`
 	Subscriptions        []config.SubscriptionConfig `yaml:"subscriptions,omitempty"`
 	Links                []string                    `yaml:"links,omitempty"`
 	Pools                yaml.Node                   `yaml:"pools,omitempty"`
-	Chain                yaml.Node                   `yaml:"chain,omitempty"`
+	Chains               yaml.Node                   `yaml:"chains,omitempty"`
 	RefreshInterval      string                      `yaml:"refreshInterval,omitempty"`
 	CacheFile            string                      `yaml:"cacheFile,omitempty"`
 	StallDetectionWindow int                         `yaml:"stallDetectionWindow,omitempty"`
@@ -191,9 +192,9 @@ func (cfg *useConfigFile) backfillDefaults(outPath string) {
 	dir := filepath.Dir(outPath)
 	// An existing listeners block is left alone.
 	if cfg.Listeners.IsZero() {
-		_ = cfg.Listeners.Encode(config.ListenersConfig{
-			HTTP:  &config.ListenerConfig{Listen: "127.0.0.1:8080"},
-			SOCKS: &config.ListenerConfig{Listen: "0.0.0.0:1080"},
+		_ = cfg.Listeners.Encode([]config.ListenerConfig{
+			{Name: config.ListenerHTTP, Type: config.ListenerHTTP, Listen: "127.0.0.1:8080"},
+			{Name: config.ListenerSOCKS, Type: config.ListenerSOCKS, Listen: "0.0.0.0:1080"},
 		})
 	}
 	if cfg.RefreshInterval == "" {

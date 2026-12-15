@@ -7,26 +7,43 @@ import "time"
 // Status is a point-in-time snapshot of the daemon's state, served at /status.
 type Status struct {
 	// Name is the NodeConfig's metadata.name.
-	Name           string      `json:"name"`
-	Hops           []HopStatus `json:"hops"`
-	Subscriptions  int         `json:"subscriptions"`
-	Links          int         `json:"links"`
-	ListenHTTP     string      `json:"listen_http"`
-	ListenSOCKS5   string      `json:"listen_socks5"`
-	ListenTUN      string      `json:"listen_tun"`
+	Name      string           `json:"name"`
+	Chains    []ChainStatus    `json:"chains"`
+	Listeners []ListenerStatus `json:"listeners"`
+	// Subscriptions and Links count the config's subscriptions and
+	// standalone links.
+	Subscriptions int `json:"subscriptions"`
+	Links         int `json:"links"`
+	// Bridge is the bridge device ("" when off) and BridgeTun the tun
+	// listener it is sealed into.
 	Bridge         string      `json:"bridge"`
+	BridgeTun      string      `json:"bridge_tun,omitempty"`
 	BridgeAttached bool        `json:"bridge_attached"`
 	DHCPLeases     []DHCPLease `json:"dhcp_leases,omitempty"`
 	StartTime      time.Time   `json:"start_time"`
 	LastRefresh    time.Time   `json:"last_refresh"`
 	Uptime         string      `json:"uptime"`
 	Traffic        Traffic     `json:"traffic"`
+	ProbeEnabled   bool        `json:"probe_enabled"`
+}
 
-	ProbeEnabled    bool      `json:"probe_enabled"`
-	LastProbeTime   time.Time `json:"last_probe_time"`
-	LastProbeOK     bool      `json:"last_probe_ok"`
-	LastProbeDest   string    `json:"last_probe_dest"`
-	ProbeFailStreak int       `json:"probe_fail_streak"`
+// ChainStatus is one named chain: its hops entry first, its probe, and the
+// user flows through its exit that got a byte back (OK) or none (Dead).
+type ChainStatus struct {
+	Name  string      `json:"name"`
+	Up    bool        `json:"up"`
+	Hops  []HopStatus `json:"hops"`
+	Probe ProbeStatus `json:"probe"`
+	OK    int64       `json:"ok"`
+	Dead  int64       `json:"dead"`
+}
+
+// ProbeStatus is a chain's last liveness probe.
+type ProbeStatus struct {
+	Time       time.Time `json:"time"`
+	OK         bool      `json:"ok"`
+	Dest       string    `json:"dest,omitempty"`
+	FailStreak int       `json:"fail_streak"`
 }
 
 // HopStatus is one chain hop: its pool, the link it runs (Index of Size) and
@@ -38,21 +55,45 @@ type HopStatus struct {
 	Link  string `json:"link,omitempty"`
 	Core  string `json:"core,omitempty"`
 	Up    bool   `json:"up"`
-	Bytes struct {
-		Up   int64 `json:"up"`
-		Down int64 `json:"down"`
-	} `json:"bytes"`
+	Bytes Bytes  `json:"bytes"`
 }
 
-// Traffic is the router's cumulative counts: user and probe bytes, and the
-// user flows through the exit that got a byte back (OK) or none (Dead).
+// Bytes is an up/down byte pair.
+type Bytes struct {
+	Up   int64 `json:"up"`
+	Down int64 `json:"down"`
+}
+
+// ListenerStatus is one user listener: Addr is its listen address or tun
+// device, Route where its traffic leaves, Running whether it is serving.
+// Bytes are the user bytes through its route's target, so listeners sharing
+// a route share them.
+type ListenerStatus struct {
+	Name    string `json:"name"`
+	Type    string `json:"type"`
+	Addr    string `json:"addr"`
+	Route   string `json:"route"`
+	Running bool   `json:"running"`
+	Bytes   Bytes  `json:"bytes"`
+}
+
+// Traffic is the router's cumulative user and probe bytes, direct ones
+// included.
 type Traffic struct {
 	UserUp    int64 `json:"user_up"`
 	UserDown  int64 `json:"user_down"`
 	ProbeUp   int64 `json:"probe_up"`
 	ProbeDown int64 `json:"probe_down"`
-	ExitOK    int64 `json:"exit_ok"`
-	ExitDead  int64 `json:"exit_dead"`
+}
+
+// Chain returns the named chain, or nil.
+func (s *Status) Chain(name string) *ChainStatus {
+	for i := range s.Chains {
+		if s.Chains[i].Name == name {
+			return &s.Chains[i]
+		}
+	}
+	return nil
 }
 
 // DHCPLease is a lease of the bridge's DHCP server.
@@ -100,10 +141,11 @@ type ConfigDoc struct {
 	Hash    string `json:"hash"`
 }
 
-// SelectRequest pins hop Hop to link Index of its pool.
+// SelectRequest pins hop Hop of chain Chain to link Index of its pool.
 type SelectRequest struct {
-	Hop   int `json:"hop"`
-	Index int `json:"index"`
+	Chain string `json:"chain"`
+	Hop   int    `json:"hop"`
+	Index int    `json:"index"`
 }
 
 // PutConfigRequest replaces the config file with Content, provided it still

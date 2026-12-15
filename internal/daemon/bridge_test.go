@@ -62,7 +62,8 @@ func bridgeDaemon(t *testing.T, failNft bool) (*Daemon, *eventLog) {
 	cfg := &config.Config{
 		Links:     []string{"x"},
 		DataDir:   t.TempDir(),
-		Listeners: config.ListenersConfig{TUN: &config.TUNConfig{}, Bridge: &config.BridgeConfig{Name: "br-kz", Address: "10.77.0.1/24"}},
+		Listeners: []config.ListenerConfig{{Type: config.ListenerTUN}},
+		Bridge:    &config.BridgeConfig{Name: "br-kz", Address: "10.77.0.1/24"},
 	}
 	cfg.Defaults()
 	if err := cfg.Validate(); err != nil {
@@ -124,7 +125,7 @@ func TestStopAndRemovalNeverUnseal(t *testing.T) {
 	d, log = bridgeDaemon(t, false)
 	d.reconcileBridge(context.Background())
 	cfg := *d.config()
-	cfg.Listeners.Bridge = nil
+	cfg.Bridge = nil
 	d.cfg.Store(&cfg)
 	d.reconcileBridge(context.Background())
 	if d.bridge != nil {

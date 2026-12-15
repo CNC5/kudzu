@@ -34,24 +34,32 @@ func BridgeLine(s *Status) string {
 	}
 	state := "sealed, tunnel down (no connectivity)"
 	if s.BridgeAttached {
-		state = "sealed into " + OrOff(s.ListenTUN)
+		state = "sealed into " + OrOff(s.BridgeTun)
 	}
 	return fmt.Sprintf("%s %s (%d dhcp leases)", s.Bridge, state, len(s.DHCPLeases))
 }
 
-// ProbeLine renders the active liveness probe state.
-func ProbeLine(s *Status) string {
-	if !s.ProbeEnabled {
+// ProbeLine renders a chain's liveness probe state.
+func ProbeLine(enabled bool, p ProbeStatus) string {
+	if !enabled {
 		return "disabled"
 	}
-	if s.LastProbeTime.IsZero() {
+	if p.Time.IsZero() {
 		return "pending"
 	}
-	age := fmt.Sprintf(" (%s ago)", time.Since(s.LastProbeTime).Round(time.Second))
-	if s.LastProbeOK {
-		return fmt.Sprintf("ok via %s%s", s.LastProbeDest, age)
+	age := fmt.Sprintf(" (%s ago)", time.Since(p.Time).Round(time.Second))
+	if p.OK {
+		return fmt.Sprintf("ok via %s%s", p.Dest, age)
 	}
-	return fmt.Sprintf("failing %d via %s%s", s.ProbeFailStreak, s.LastProbeDest, age)
+	return fmt.Sprintf("failing %d via %s%s", p.FailStreak, p.Dest, age)
+}
+
+// ListenerLine renders one listener: its address, route and bytes.
+func ListenerLine(l ListenerStatus) string {
+	if !l.Running {
+		return fmt.Sprintf("%s %s -> %s (not running)", l.Type, l.Addr, l.Route)
+	}
+	return fmt.Sprintf("%s %s -> %s, %s up / %s down", l.Type, l.Addr, l.Route, BytesHuman(l.Bytes.Up), BytesHuman(l.Bytes.Down))
 }
 
 // HopLine renders one hop: its link, position in the pool, core and bytes.

@@ -130,7 +130,7 @@ func runTest(rawLinks []string, configPath, testURL string, timeout time.Duratio
 		}
 		if i > 0 {
 			host, port := placed.Server()
-			rp, err := r.Relay(fmt.Sprintf("relay-%d", i), fmt.Sprintf("hop-%d", i-1), router.Addr{Host: host, Port: port})
+			rp, err := r.Relay(fmt.Sprintf("relay-%d", i), fmt.Sprintf("test/hop-%d", i-1), router.Addr{Host: host, Port: port})
 			if err != nil {
 				return fail("hop %d relay: %v", i, err)
 			}
@@ -153,11 +153,11 @@ func runTest(rawLinks []string, configPath, testURL string, timeout time.Duratio
 		}
 		defer u.Stop()
 		fmt.Printf("        %s ready in %s\n", core, ms(time.Since(start)))
-		if err := r.Flip(fmt.Sprintf("hop-%d", i), u.Target()); err != nil {
+		if err := r.Flip(fmt.Sprintf("test/hop-%d", i), u.Target()); err != nil {
 			return fail("hop %d: %v", i, err)
 		}
 		if i == len(chain)-1 {
-			r.Flip(router.Exit, u.Target())
+			r.Flip(testExit, u.Target())
 		}
 	}
 	fmt.Printf("url     %s\n", testURL)
@@ -210,6 +210,9 @@ type testResult struct {
 // requestThrough GETs target through the chain's exit, whatever the
 // destination (a private one too). Any HTTP response counts as success,
 // matching the daemon's liveness probe.
+// testExit is the router target of the test chain's last hop.
+const testExit = "test/exit"
+
 func requestThrough(ctx context.Context, r *router.Router, target string, timeout time.Duration) (*testResult, error) {
 	client := &http.Client{
 		Timeout: timeout,
@@ -220,7 +223,7 @@ func requestThrough(ctx context.Context, r *router.Router, target string, timeou
 					return nil, err
 				}
 				p, _ := strconv.Atoi(port)
-				return r.DialVia(ctx, router.Exit, router.Addr{Host: host, Port: uint16(p)})
+				return r.DialVia(ctx, router.User, testExit, router.Addr{Host: host, Port: uint16(p)})
 			},
 			DisableKeepAlives: true,
 		},

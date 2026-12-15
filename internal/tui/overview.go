@@ -12,9 +12,10 @@ import (
 	"kudzu/internal/control"
 )
 
-// overview is the Overview tab: the chain, its traffic and the node's state.
+// overview is the Overview tab: the chains, their traffic, the listeners and
+// the node's state.
 type overview struct {
-	hop int // selected hop
+	hop int // selected hop, an index into hopsOf
 }
 
 func (o *overview) clamp(n int) {
@@ -34,16 +35,18 @@ func (o *overview) key(m *Model, k tea.KeyMsg) tea.Cmd {
 	case "a":
 		return m.action("refresh all pools", func(ctx context.Context) (control.ActionResult, error) { return m.api.Refresh(ctx, "") })
 	}
-	o.clamp(len(s.Hops))
-	if len(s.Hops) == 0 {
+	refs := hopsOf(s)
+	o.clamp(len(refs))
+	if len(refs) == 0 {
 		return nil
 	}
-	i, h := o.hop, s.Hops[o.hop]
+	ref := refs[o.hop]
+	h, _ := hopStatus(s, ref)
 	switch k.String() {
 	case "f":
-		m.confirm(fmt.Sprintf("fail hop %d over to the next link of pool %s?", i, h.Pool), m.action(fmt.Sprintf("fail over hop %d", i), func(ctx context.Context) (control.ActionResult, error) { return m.api.Failover(ctx, i) }))
+		m.confirm(fmt.Sprintf("fail %s over to the next link of pool %s?", ref, h.Pool), m.action("fail over "+ref.String(), func(ctx context.Context) (control.ActionResult, error) { return m.api.Failover(ctx, ref.chain, ref.i) }))
 	case "R":
-		m.confirm(fmt.Sprintf("restart hop %d on its current link?", i), m.action(fmt.Sprintf("restart hop %d", i), func(ctx context.Context) (control.ActionResult, error) { return m.api.Restart(ctx, i) }))
+		m.confirm(fmt.Sprintf("restart %s on its current link?", ref), m.action("restart "+ref.String(), func(ctx context.Context) (control.ActionResult, error) { return m.api.Restart(ctx, ref.chain, ref.i) }))
 	case "r":
 		return m.action("refresh pool "+h.Pool, func(ctx context.Context) (control.ActionResult, error) { return m.api.Refresh(ctx, h.Pool) })
 	}
@@ -56,29 +59,44 @@ func (o *overview) view(m *Model) string {
 		return dimStyle.Render("\n  waiting for the daemon…")
 	}
 	var b strings.Builder
-	b.WriteString("\n")
-	b.WriteString(o.chain(m))
-	b.WriteString("\n\n")
-
 	spark := max(min(m.width-40, history), 10)
 	row := func(k, v string) { fmt.Fprintf(&b, "  %s %s\n", dimStyle.Render(pad(k, 14)), v) }
+
+	if len(s.Chains) == 0 {
+		b.WriteString("\n  " + errStyle.Render("no chains: user traffic fails closed") + "\n")
+	}
+	refs := hopsOf(s)
+	var sel hopRef
+	if o.hop < len(refs) {
+		sel = refs[o.hop]
+	}
+	for _, c := range s.Chains {
+		b.WriteString("\n")
+		probe := control.ProbeLine(s.ProbeEnabled, c.Probe)
+		switch {
+		case !s.ProbeEnabled || c.Probe.Time.IsZero():
+			probe = dimStyle.Render(probe)
+		case c.Probe.OK:
+			probe = okStyle.Render(probe)
+		default:
+			probe = errStyle.Render(probe)
+		}
+		fmt.Fprintf(&b, "  %s %s\n", titleStyle.Render("chain "+c.Name), dimStyle.Render(fmt.Sprintf("· %d answered · %d dead · probe ", c.OK, c.Dead))+probe)
+		b.WriteString(o.chain(m, c, sel))
+		b.WriteString("\n")
+	}
+	b.WriteString("\n")
+
 	row("traffic", fmt.Sprintf("↑ %s  ↓ %s  %s", rateHuman(m.rates.userUp), rateHuman(m.rates.userDown), accentStyle.Render(sparkline(m.userHist, spark))))
 	row("totals", fmt.Sprintf("user %s ↑ %s ↓ · probe %s ↑ %s ↓", control.BytesHuman(s.Traffic.UserUp), control.BytesHuman(s.Traffic.UserDown), control.BytesHuman(s.Traffic.ProbeUp), control.BytesHuman(s.Traffic.ProbeDown)))
-	row("exit flows", fmt.Sprintf("%d answered · %d dead", s.Traffic.ExitOK, s.Traffic.ExitDead))
-	probe := control.ProbeLine(s)
-	switch {
-	case !s.ProbeEnabled || s.LastProbeTime.IsZero():
-		probe = dimStyle.Render(probe)
-	case s.LastProbeOK:
-		probe = okStyle.Render(probe)
-	default:
-		probe = errStyle.Render(probe)
-	}
-	row("probe", probe)
 	b.WriteString("\n")
-	row("http", control.OrOff(s.ListenHTTP))
-	row("socks", control.OrOff(s.ListenSOCKS5))
-	row("tun", control.OrOff(s.ListenTUN))
+	for _, l := range s.Listeners {
+		line := control.ListenerLine(l)
+		if !l.Running {
+			line = errStyle.Render(line)
+		}
+		row(l.Name, line)
+	}
 	row("bridge", control.BridgeLine(s))
 	row("subscriptions", fmt.Sprintf("%d · standalone links %d", s.Subscriptions, s.Links))
 	lr := "never"
@@ -87,35 +105,27 @@ func (o *overview) view(m *Model) string {
 	}
 	row("last refresh", lr)
 
-	if len(s.Hops) > 0 {
-		i := o.hop
-		h := s.Hops[i]
+	if h, ok := hopStatus(s, sel); ok {
+		k := sel.key()
 		b.WriteString("\n")
-		fmt.Fprintf(&b, "  %s\n", titleStyle.Render(fmt.Sprintf("hop %d", i)))
+		fmt.Fprintf(&b, "  %s\n", titleStyle.Render(sel.String()))
 		row("state", control.HopLine(h))
-		if i < len(m.hopHist) {
-			row("rate", fmt.Sprintf("↑ %s  ↓ %s  %s", rateHuman(at(m.rates.hopUp, i)), rateHuman(at(m.rates.hopDown, i)), accentStyle.Render(sparkline(m.hopHist[i], spark))))
+		if hist, ok := m.hopHist[k]; ok {
+			row("rate", fmt.Sprintf("↑ %s  ↓ %s  %s", rateHuman(m.rates.hopUp[k]), rateHuman(m.rates.hopDown[k]), accentStyle.Render(sparkline(hist, spark))))
 		}
 	}
 	return b.String()
 }
 
-func at(v []float64, i int) float64 {
-	if i < len(v) {
-		return v[i]
+// chain draws you → hop boxes → internet for one chain, across when the
+// terminal is wide enough, else down.
+func (o *overview) chain(m *Model, c control.ChainStatus, sel hopRef) string {
+	if len(c.Hops) == 0 {
+		return "  " + errStyle.Render("no hops: the chain is empty, its routes fail closed")
 	}
-	return 0
-}
-
-// chain draws you → hop boxes → internet, across when the terminal is wide
-// enough, else down.
-func (o *overview) chain(m *Model) string {
-	s := m.status
-	if len(s.Hops) == 0 {
-		return "  " + errStyle.Render("no hops: the chain is empty, user traffic fails closed")
-	}
-	boxes := make([]string, len(s.Hops))
-	for i, h := range s.Hops {
+	boxes := make([]string, len(c.Hops))
+	for i, h := range c.Hops {
+		k := hopRef{c.Name, i}.key()
 		st := boxStyle
 		state := okStyle.Render("● up")
 		if !h.Up {
@@ -124,7 +134,7 @@ func (o *overview) chain(m *Model) string {
 		} else {
 			st = st.BorderForeground(lipgloss.Color("42"))
 		}
-		if i == o.hop {
+		if sel.chain == c.Name && sel.i == i {
 			st = st.BorderStyle(lipgloss.DoubleBorder())
 		}
 		link := h.Link
@@ -135,7 +145,7 @@ func (o *overview) chain(m *Model) string {
 			titleStyle.Render(fmt.Sprintf("hop %d", i)) + "  " + state,
 			truncate(link, 24),
 			dimStyle.Render(truncate(fmt.Sprintf("%s %d/%d · %s", h.Pool, h.Index+1, h.Size, control.OrOff(h.Core)), 24)),
-			fmt.Sprintf("↑%s ↓%s", rateHuman(at(m.rates.hopUp, i)), rateHuman(at(m.rates.hopDown, i))),
+			fmt.Sprintf("↑%s ↓%s", rateHuman(m.rates.hopUp[k]), rateHuman(m.rates.hopDown[k])),
 		}
 		boxes[i] = st.Render(strings.Join(lines, "\n"))
 	}

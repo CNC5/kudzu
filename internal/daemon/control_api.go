@@ -11,6 +11,7 @@ import (
 	"os"
 	"reflect"
 	"strconv"
+	"strings"
 	"time"
 
 	"kudzu/internal/config"
@@ -29,6 +30,7 @@ const ctlTimeout = 5 * time.Second
 // never blocks on a handler that gave up.
 type ctlReq struct {
 	op    string // failover | restart | select | refresh
+	chain string
 	hop   int
 	index int
 	pool  string
@@ -113,7 +115,7 @@ func (d *Daemon) handleHopAction(op string) http.HandlerFunc {
 			http.Error(w, "hop: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		d.act(w, r, ctlReq{op: op, hop: hop})
+		d.act(w, r, ctlReq{op: op, chain: r.URL.Query().Get("chain"), hop: hop})
 	}
 }
 
@@ -123,7 +125,7 @@ func (d *Daemon) handleSelect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	d.act(w, r, ctlReq{op: "select", hop: req.Hop, index: req.Index})
+	d.act(w, r, ctlReq{op: "select", chain: req.Chain, hop: req.Hop, index: req.Index})
 }
 
 func (d *Daemon) handleRefresh(w http.ResponseWriter, r *http.Request) {
@@ -163,15 +165,22 @@ func (d *Daemon) control(ctx context.Context, req ctlReq) ctlReply {
 		d.requestRefresh(req.pool)
 		return ctlReply{note: "refresh queued"}
 	}
-	if req.hop < 0 || req.hop >= len(d.hops) {
-		return ctlReply{err: fmt.Errorf("no hop %d (the chain has %d)", req.hop, len(d.hops))}
+	if req.chain == "" && len(d.chains) == 1 {
+		req.chain = d.chainNames()[0]
 	}
-	h := d.hops[req.hop]
+	cr := d.chains[req.chain]
+	if cr == nil {
+		return ctlReply{err: fmt.Errorf("no chain %q (have %s)", req.chain, strings.Join(d.chainNames(), ", "))}
+	}
+	if req.hop < 0 || req.hop >= len(cr.hops) {
+		return ctlReply{err: fmt.Errorf("no hop %d (chain %s has %d)", req.hop, cr.name, len(cr.hops))}
+	}
+	h := cr.hops[req.hop]
 	switch req.op {
 	case "failover":
-		d.failHop(ctx, req.hop)
+		d.failHop(ctx, cr, req.hop)
 	case "restart":
-		d.replaceHop(ctx, req.hop, true)
+		d.replaceHop(ctx, cr, req.hop, true)
 		d.publishStatus()
 	case "select":
 		p := d.pools[h.pool]
@@ -179,7 +188,7 @@ func (d *Daemon) control(ctx context.Context, req ctlReq) ctlReply {
 			return ctlReply{err: fmt.Errorf("pool %s has no link %d", h.pool, req.index)}
 		}
 		h.idx = req.index
-		d.replaceHop(ctx, req.hop, true)
+		d.replaceHop(ctx, cr, req.hop, true)
 		d.publishStatus()
 		if h.idx != req.index {
 			return ctlReply{note: fmt.Sprintf("link %d is unusable here; hop %d runs link %d", req.index+1, req.hop, h.idx+1)}
@@ -188,9 +197,9 @@ func (d *Daemon) control(ctx context.Context, req ctlReq) ctlReply {
 		return ctlReply{err: fmt.Errorf("unknown action %q", req.op)}
 	}
 	if h.cand == nil {
-		return ctlReply{note: fmt.Sprintf("hop %d is down: no link of pool %s started", req.hop, h.pool)}
+		return ctlReply{note: fmt.Sprintf("%s hop %d is down: no link of pool %s started", cr.name, req.hop, h.pool)}
 	}
-	return ctlReply{note: fmt.Sprintf("hop %d on %s", req.hop, h.cand.link.Name)}
+	return ctlReply{note: fmt.Sprintf("%s hop %d on %s", cr.name, req.hop, h.cand.link.Name)}
 }
 
 func hashHex(b []byte) string {
