@@ -1,0 +1,74 @@
+# The default OpenVPN core: the host's openvpn (a distro package; kudzu does
+# not download it), hosting the `openvpn` outbound type (openvpn:// links). It
+# only brings up a TUN device, so it is a tunnel core: its up script is
+# kudzu's hook, which moves the device into the unit's network namespace, and
+# kudzu serves the ingress from there. openvpn configures neither the device
+# nor any route on the host (ifconfig-noexec, route-noexec).
+apiVersion: kudzu/v1alpha1
+kind: Core
+metadata: {name: openvpn}
+spec:
+  source:
+    system:
+      names: [openvpn]
+      paths: [/usr/sbin, /usr/bin, /sbin, /bin, /usr/local/sbin]
+      version: {args: [--version], regex: 'OpenVPN ([0-9]+\.[0-9]+(\.[0-9]+)?)'}
+  boot:
+    args: [--config, "{{.Paths.ConfigPath}}"]
+    config: {file: client.ovpn, format: text}
+    tunnel: netns
+    readyTimeout: 45s
+    stop: {signal: TERM, timeout: 10s}
+---
+apiVersion: kudzu/v1alpha1
+kind: CoreConfig
+metadata: {name: openvpn}
+spec:
+  core: openvpn
+  # An inline <auth-user-pass> block needs 2.6.
+  coreVersions: ">=2.6"
+
+  outboundTypes:
+    openvpn:
+      description: An OpenVPN server (openvpn:// link with its client profile).
+      settingsSchema:
+        type: object
+        required: [address, port, profile]
+        properties:
+          address: {type: string, minLength: 1, x-kudzu-role: dialAddress}
+          port: {type: integer, minimum: 1, maximum: 65535, x-kudzu-role: dialPort}
+          proto: {type: string, enum: [udp, tcp], default: udp}
+          profile: {type: string, minLength: 1, format: text, x-kudzu-secret: true, description: The sanitized client profile (crypto options and inline keys).}
+          username: {type: string}
+          password: {type: string, x-kudzu-secret: true}
+      template: outbound/openvpn
+
+  templates: |
+    {{- define "document" -}}
+    {{.Fragments.Outbounds}}
+    {{- end}}
+
+    {{- define "outbound/openvpn" -}}
+    {{- $ob := .Outbound -}}{{- $s := $ob.Settings -}}
+    {{str $s.profile}}
+    client
+    remote {{$ob.DialAddress}} {{$ob.DialPort}}
+    proto {{if eq (str $s.proto) "tcp"}}tcp-client{{else}}udp{{end}}
+    dev tun
+    nobind
+    persist-tun
+    # kudzu configures the device inside the unit's namespace; the host's
+    # addresses and routes are never touched.
+    ifconfig-noexec
+    route-noexec
+    script-security 2
+    up {{quote .Hook}}
+    auth-nocache
+    {{- with $s.username}}
+    <auth-user-pass>
+    {{str .}}
+    {{str $s.password}}
+    </auth-user-pass>
+    {{- end}}
+    verb 3
+    {{- end}}

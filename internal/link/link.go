@@ -19,7 +19,10 @@ type ProxyLink struct {
 	Name     string
 	Params   LinkParams
 	TT       *TrustTunnelParams // tt:// only
-	Raw      string             // original URI, stored verbatim for cache round-trips
+	// OpenVPN and OpenConnect are set for openvpn:// and openconnect:// links.
+	OpenVPN     *OpenVPNParams
+	OpenConnect *OpenConnectParams
+	Raw         string // original URI, stored verbatim for cache round-trips
 }
 
 // Key identifies a link for deduplication: two links with the same protocol,
@@ -63,7 +66,8 @@ type vmessJSON struct {
 }
 
 // ParseLink parses a single proxy URI. A tt:// link listing several server
-// addresses yields only its first address here; ParseLinks expands all of them.
+// addresses (or an openvpn:// profile several remotes) yields only its first
+// here; ParseLinks expands all of them.
 func ParseLink(raw string) (*ProxyLink, error) {
 	links, err := parseAll(raw)
 	if err != nil {
@@ -73,7 +77,7 @@ func ParseLink(raw string) (*ProxyLink, error) {
 }
 
 // parseAll parses a proxy URI into one or more links (more than one only for
-// multi-address tt:// links).
+// multi-address tt:// links and multi-remote openvpn:// profiles).
 func parseAll(raw string) ([]*ProxyLink, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -118,6 +122,22 @@ func parseAll(raw string) ([]*ProxyLink, error) {
 				// Give each expanded address its own single-address Raw so a cache
 				// round-trip doesn't resurrect addresses a filter dropped.
 				l.Raw = EncodeTrustTunnel(l)
+			}
+		}
+		return links, nil
+	case "openconnect", "oc":
+		l, err = parseOpenConnect(raw)
+	case "openvpn":
+		links, err := parseOpenVPN(raw)
+		if err != nil {
+			return nil, err
+		}
+		for _, l := range links {
+			l.Name = name
+			l.Raw = original
+			if len(links) > 1 {
+				// One server per Raw, as for tt:// above.
+				l.Raw = EncodeOpenVPN(l)
 			}
 		}
 		return links, nil

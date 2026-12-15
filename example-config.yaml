@@ -8,7 +8,8 @@ spec:
   # Proxy cores. No core is compiled into kudzu: each is a Core manifest
   # (where to fetch a verified binary, how to boot it) plus a CoreConfig (how its
   # config renders). xray (vless, vmess, trojan, shadowsocks) and trusttunnel
-  # (tt://, AdGuard's trusttunnel_client) are built in; their binaries come from
+  # (tt://, AdGuard's trusttunnel_client) are built in, as are openvpn and
+  # openconnect (the host's own binaries, see README); xray's and trusttunnel's come from
   # the copy bundled into kudzu (`kudzu bundle ls`), else a download verified
   # against the pinned SHA-256, installed under <dataDir>/cores. The whole block
   # is optional.
@@ -114,11 +115,15 @@ spec:
           - { field: name, op: contains, value: "expire", not: true }
 
   # Optional: individual proxy links, always included ahead of subscription links.
-  # Schemes: vless, vmess, trojan, ss, tt (TrustTunnel deep link, tt://?<base64url>).
+  # Schemes: vless, vmess, trojan, ss, tt (TrustTunnel deep link, tt://?<base64url>),
+  # openvpn and openconnect/oc (the host's openvpn/openconnect; see README "VPN cores";
+  # `kudzu link openvpn profile.ovpn` builds an openvpn:// link).
   # Check any link without touching the running daemon: kudzu test '<link>'
   # links:
   #   - "vless://uuid@host:443?security=reality&sni=example.com&pbk=...#My server"
   #   - "tt://?AAECAQ92cG4uZXhhbXBsZS5jb20..."
+  #   - "openvpn://user:pass@vpn.example.com:1194?proto=udp&profile=Y2xpZW50Ci...#Office"
+  #   - "oc://user:pass@vpn.example.com/staff?group=eng#ocserv"
 
   # Optional: proxy chains. Without `pools`, every subscription and link above is
   # one failover pool and traffic leaves through a single proxy (a one-hop chain

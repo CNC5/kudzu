@@ -20,11 +20,13 @@ type Outbound struct {
 
 // outboundTypes maps a link scheme to its outbound type.
 var outboundTypes = map[string]string{
-	"vless":  "vless",
-	"vmess":  "vmess",
-	"trojan": "trojan",
-	"ss":     "shadowsocks",
-	"tt":     "tt",
+	"vless":       "vless",
+	"vmess":       "vmess",
+	"trojan":      "trojan",
+	"ss":          "shadowsocks",
+	"tt":          "tt",
+	"openvpn":     "openvpn",
+	"openconnect": "openconnect",
 }
 
 // Outbound converts l. Empty values are left out, so a core's schema defaults
@@ -93,12 +95,33 @@ func (l *ProxyLink) Outbound() (*Outbound, error) {
 		set("dnsUpstreams", tt.DNSUpstreams)
 		set("upstreamProtocol", tt.UpstreamProtocol)
 		s["antiDpi"] = tt.AntiDPI
+	case "openvpn":
+		ov := l.OpenVPN
+		if ov == nil {
+			return nil, fmt.Errorf("openvpn link without its profile")
+		}
+		set("proto", ov.Proto)
+		set("profile", ov.Profile)
+		set("username", l.User)
+		set("password", ov.Password)
+	case "openconnect":
+		oc := l.OpenConnect
+		if oc == nil {
+			return nil, fmt.Errorf("openconnect link without its parameters")
+		}
+		set("hostname", oc.Hostname)
+		set("path", oc.Path)
+		set("protocol", oc.Protocol)
+		set("group", oc.Group)
+		set("serverCert", oc.ServerCert)
+		set("username", l.User)
+		set("password", oc.Password)
 	}
 	ob := &Outbound{Type: typ, Settings: s}
 
-	// Shadowsocks and TrustTunnel carry their own encryption; the others name
-	// a TLS layer in the link.
-	if typ == "shadowsocks" || typ == "tt" {
+	// Shadowsocks, TrustTunnel and the VPNs carry their own encryption; the
+	// others name a TLS layer in the link.
+	if typ == "shadowsocks" || typ == "tt" || typ == "openvpn" || typ == "openconnect" {
 		return ob, nil
 	}
 	sec := map[string]any{}

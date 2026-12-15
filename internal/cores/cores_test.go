@@ -14,10 +14,10 @@ func TestDefaultsLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(c.Names(), ","); got != "trusttunnel,xray" {
+	if got := strings.Join(c.Names(), ","); got != "openconnect,openvpn,trusttunnel,xray" {
 		t.Fatalf("cores = %s", got)
 	}
-	if got := strings.Join(c.OutboundTypes(), ","); got != "shadowsocks,trojan,tt,vless,vmess" {
+	if got := strings.Join(c.OutboundTypes(), ","); got != "openconnect,openvpn,shadowsocks,trojan,tt,vless,vmess" {
 		t.Fatalf("outbound types = %s", got)
 	}
 	for typ, want := range map[string]string{"vless": "xray", "tt": "trusttunnel"} {

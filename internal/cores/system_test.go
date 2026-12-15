@@ -1,12 +1,14 @@
 package cores
 
 import (
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"kudzu/internal/config"
+	"kudzu/internal/link"
 )
 
 // sysManifest is a system tunnel core: the host's "vpnc-fake", whose
@@ -131,5 +133,78 @@ func TestTunnelCorePairing(t *testing.T) {
 	badTunnel := strings.Replace(sysManifest, "tunnel: netns", "tunnel: tap", 1)
 	if _, err := Load(config.CoresConfig{Inline: []byte(badTunnel)}); err == nil {
 		t.Fatal("an unknown tunnel mode must be refused")
+	}
+}
+
+// renderVPN places a link on its default core and renders it relayed or not.
+func renderVPN(t *testing.T, raw string, relay uint16) (*Rendered, string) {
+	t.Helper()
+	c, err := Load(config.CoresConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := link.ParseLink(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ob, err := l.Outbound()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := c.Place(ob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if relay != 0 {
+		p = p.Relayed(relay)
+	}
+	r, err := p.Entry.Render(&Unit{
+		Paths:    Paths{ConfigPath: "/u/c", ConfigDir: "/u", Kudzu: "/bin/kudzu"},
+		Outbound: p.View("proxy"),
+		Hook:     "/bin/kudzu _tunhook /u/hook.sock",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r, string(r.Document)
+}
+
+func TestOpenVPNDocument(t *testing.T) {
+	prof := "client\nremote ignored.example 1194\ncipher AES-256-GCM\nup /bin/evil\n<ca>\nPEM\n</ca>\n"
+	raw := "openvpn://alice:s3cret@vpn.example:443?proto=tcp&profile=" + base64.RawURLEncoding.EncodeToString([]byte(prof)) + "#v"
+	r, doc := renderVPN(t, raw, 0)
+	for _, want := range []string{"cipher AES-256-GCM\n<ca>\nPEM\n</ca>\n", "remote vpn.example 443\nproto tcp-client\n", "route-noexec\n", "up \"/bin/kudzu _tunhook /u/hook.sock\"\n", "<auth-user-pass>\nalice\ns3cret\n</auth-user-pass>\n"} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("document lacks %q:\n%s", want, doc)
+		}
+	}
+	if strings.Contains(doc, "evil") || strings.Contains(doc, "ignored.example") {
+		t.Errorf("profile directives leaked:\n%s", doc)
+	}
+	if got := strings.Join(r.Args, " "); got != "--config /u/c" {
+		t.Errorf("args = %q", got)
+	}
+	_, doc = renderVPN(t, raw, 4100)
+	if !strings.Contains(doc, "remote 127.0.0.1 4100\n") {
+		t.Errorf("relayed document:\n%s", doc)
+	}
+}
+
+func TestOpenConnectDocument(t *testing.T) {
+	raw := "openconnect://bob:pw@vpn.example:8443/staff?group=eng&servercert=sha256:abcd#oc"
+	r, doc := renderVPN(t, raw, 0)
+	if want := "protocol=anyconnect\nnon-inter\nscript=/bin/kudzu _tunhook /u/hook.sock\nuser=bob\npasswd-on-stdin\nauthgroup=eng\nservercert=sha256:abcd\n"; doc != want {
+		t.Errorf("document = %q", doc)
+	}
+	if got := strings.Join(r.Args, " "); got != "--config=/u/c https://vpn.example:8443/staff" {
+		t.Errorf("args = %q", got)
+	}
+	if string(r.Stdin) != "pw\n" {
+		t.Errorf("stdin = %q", r.Stdin)
+	}
+	// Relayed, the URL keeps the server's name and resolves it to the relay.
+	r, doc = renderVPN(t, raw, 4200)
+	if !strings.Contains(doc, "resolve=vpn.example:127.0.0.1\n") || r.Args[1] != "https://vpn.example:4200/staff" {
+		t.Errorf("relayed: %q %q", doc, r.Args)
 	}
 }

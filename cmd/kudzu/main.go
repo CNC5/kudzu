@@ -33,6 +33,8 @@ func main() {
 		runtimeCmd(os.Args[2:])
 	case "bundle":
 		bundleCmd(os.Args[2:])
+	case "link":
+		linkCmd(os.Args[2:])
 	case coreunit.HookCommand:
 		tunhookCmd(os.Args[2:])
 	default:
@@ -52,6 +54,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  unseal             remove the bridge seal(s) left behind by a stopped daemon")
 	fmt.Fprintln(os.Stderr, "  use <url>          configure from subscription URL or proxy link")
 	fmt.Fprintln(os.Stderr, "  test <link>        test a proxy link (or chain, with --via) through throwaway cores")
+	fmt.Fprintln(os.Stderr, "  link openvpn <f>   turn an OpenVPN client profile into openvpn:// links")
 	fmt.Fprintln(os.Stderr, "  explain [key]      document config keys, e.g. listeners.route")
 	fmt.Fprintln(os.Stderr, "  bundle build|ls    pack the core binaries into this executable, or list them")
 	fmt.Fprintln(os.Stderr, "  bootstrap docker   configure Docker to use kudzu")

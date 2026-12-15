@@ -1,0 +1,85 @@
+# The default openconnect core: the host's openconnect (a distro package;
+# kudzu does not download it), hosting the `openconnect` outbound type
+# (openconnect:// links): ocserv and Cisco AnyConnect servers, and the other
+# protocols openconnect speaks. Its script is kudzu's hook instead of
+# vpnc-script, so openconnect never configures the host; kudzu moves its TUN
+# device into the unit's network namespace and serves the ingress from there.
+apiVersion: kudzu/v1alpha1
+kind: Core
+metadata: {name: openconnect}
+spec:
+  source:
+    system:
+      names: [openconnect]
+      paths: [/usr/sbin, /usr/bin, /sbin, /bin, /usr/local/sbin, /usr/local/bin]
+      version: {args: [--version], regex: 'OpenConnect version v?([0-9]+\.[0-9]+(\.[0-9]+)?)'}
+  boot:
+    args: ["--config={{.Paths.ConfigPath}}"]
+    config: {file: openconnect.conf, format: text}
+    tunnel: netns
+    readyTimeout: 45s
+    stop: {signal: INT, timeout: 10s}
+---
+apiVersion: kudzu/v1alpha1
+kind: CoreConfig
+metadata: {name: openconnect}
+spec:
+  core: openconnect
+  coreVersions: ">=9.0"
+
+  outboundTypes:
+    openconnect:
+      description: An ocserv/AnyConnect (or other openconnect) server (openconnect:// link).
+      settingsSchema:
+        type: object
+        required: [address, port, hostname]
+        properties:
+          address: {type: string, minLength: 1, x-kudzu-role: dialAddress}
+          port: {type: integer, minimum: 1, maximum: 65535, x-kudzu-role: dialPort}
+          hostname: {type: string, minLength: 1, description: "The server's name, for TLS and the URL; the address may differ."}
+          path: {type: string, description: "The server URL's path (a usergroup on ocserv)."}
+          protocol: {type: string, enum: [anyconnect, gp, nc, pulse, f5, fortinet, array], default: anyconnect}
+          username: {type: string}
+          password: {type: string, x-kudzu-secret: true}
+          group: {type: string, description: The authentication group to pick.}
+          serverCert: {type: string, description: "A server certificate pin (sha256:...) to accept instead of CA verification."}
+      template: outbound/openconnect
+
+  # The server URL goes on the command line, the password on stdin.
+  launch: {args: launch/args, stdin: launch/stdin}
+
+  templates: |
+    {{- define "document" -}}
+    {{.Fragments.Outbounds}}
+    {{- end}}
+
+    {{- define "outbound/openconnect" -}}
+    {{- $ob := .Outbound -}}{{- $s := $ob.Settings -}}
+    protocol={{str $s.protocol}}
+    non-inter
+    script={{.Hook}}
+    {{- if ne $ob.DialAddress (str $s.hostname)}}
+    resolve={{str $s.hostname}}:{{$ob.DialAddress}}
+    {{- end}}
+    {{- with $s.username}}
+    user={{str .}}
+    {{- end}}
+    {{- with $s.password}}
+    passwd-on-stdin
+    {{- end}}
+    {{- with $s.group}}
+    authgroup={{str .}}
+    {{- end}}
+    {{- with $s.serverCert}}
+    servercert={{str .}}
+    {{- end}}
+    {{- end}}
+
+    {{- define "launch/args" -}}
+    https://{{joinHostPort (str .Outbound.Settings.hostname) .Outbound.DialPort}}/{{str .Outbound.Settings.path}}
+    {{- end}}
+
+    {{- define "launch/stdin" -}}
+    {{- with .Outbound.Settings.password}}{{str .}}
+    {{end}}
+    {{- end}}

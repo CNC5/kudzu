@@ -150,6 +150,36 @@ spec:
 `kudzu explain spec.cores` documents the keys; `kudzu bundle ls -o yaml` prints
 the built-in cores' manifests as a starting point.
 
+### VPN cores: OpenVPN and openconnect (ocserv, AnyConnect)
+
+`openvpn://` and `openconnect://` (or `oc://`) links run on the host's own
+`openvpn` (2.6+) and `openconnect` (9+): install them from the distro's
+packages. kudzu neither downloads nor bundles them, and a missing or too old
+binary fails that hop's start (the pool moves on), not the daemon.
+
+```
+openvpn://[user:pass@]host[:1194]?proto=udp|tcp&profile=<base64url client profile>#name
+openconnect://[user:pass@]host[:443][/path]?protocol=anyconnect&group=&servercert=sha256:...&address=#name
+```
+
+`kudzu link openvpn [--user U --password-file F] office.ovpn` prints one link per
+`remote` of a profile. A profile is reduced to its crypto, timing and framing
+options and its inline keys (`<ca>`, `<cert>`, `<key>`, `<tls-auth>`,
+`<tls-crypt>`, ...); scripts, plugins, file references, routes and everything
+else are dropped, since a profile from a subscription is untrusted.
+`protocol` is any of openconnect's (`anyconnect` for ocserv, `gp`, `nc`, `pulse`,
+`f5`, `fortinet`, `array`); `address` dials another address than the URL's host,
+which still names the server for TLS.
+
+Both clients only bring up a TUN device. kudzu gives each hop a private network
+namespace (`kudzu-<id>`): the client runs kudzu as its up script, kudzu moves
+the device into the namespace and configures it there, and serves the hop's
+SOCKS5 ingress from inside it. The host's addresses and routes are never
+touched, and when the tunnel drops its flows fail instead of leaking. This
+needs root, or CAP_NET_ADMIN and CAP_SYS_ADMIN, plus `/dev/net/tun` and
+`iproute2`; namespaces a crashed kudzu left behind are removed when it starts.
+VPN hops chain like any other (`kudzu test --via 'vless://...' 'oc://...'`).
+
 `bootstrap systemd`/`install` won't clobber an existing `/etc/kudzu/config.yaml`:
 on a terminal it prompts, non-interactively it keeps the current file. Pass
 `--force` to overwrite.
