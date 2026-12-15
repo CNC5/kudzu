@@ -1,7 +1,8 @@
 // Package coreunit runs one hop of a chain: a core process hosting the hop's
 // single outbound behind a SOCKS5 ingress on loopback. The unit's whole config
 // is rendered from the core's CoreConfig; kudzu adds only the ingress (with an
-// HMAC-derived credential), one catch-all route and a loopback port.
+// HMAC-derived credential), one catch-all route and a loopback port. A
+// tunnel core (boot.tunnel) gets kudzu's own ingress instead; see tunnel.go.
 //
 // A Unit is one process lifetime. Restarting it, replacing it blue-green and
 // counting its deaths are the daemon's.
@@ -9,6 +10,7 @@ package coreunit
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -55,6 +57,9 @@ type Spec struct {
 	AssetDir string
 	// Key is the per-boot secret the ingress credential derives from.
 	Key []byte
+	// Self is kudzu's executable, which a tunnel core runs as its hook
+	// (default os.Executable()).
+	Self string
 }
 
 // Unit is a running core process.
@@ -66,6 +71,7 @@ type Unit struct {
 	done   chan struct{}
 	err    error
 	once   sync.Once
+	tun    *tunnel
 }
 
 // Start renders s, starts its core and waits until its ingress accepts
@@ -119,13 +125,30 @@ func credential(key []byte, id string) string {
 
 func (un *Unit) start(ctx context.Context, u *cores.Unit, port int) error {
 	e := un.spec.Placed.Entry
-	u.Paths = cores.Paths{ConfigPath: filepath.Join(un.dir, e.Spec.Boot.Config.File), ConfigDir: un.dir, AssetDir: un.spec.AssetDir}
+	self := un.spec.Self
+	if self == "" {
+		var err error
+		if self, err = os.Executable(); err != nil {
+			return err
+		}
+	}
+	u.Paths = cores.Paths{ConfigPath: filepath.Join(un.dir, e.Spec.Boot.Config.File), ConfigDir: un.dir, AssetDir: un.spec.AssetDir, Kudzu: self}
+	log := slog.With("hop", un.spec.Name, "core", e.Name)
+	if e.Spec.Boot.Tunnel == cores.TunnelNetns {
+		u.Hook = hookCommand(self, un.dir)
+		t, err := startTunnel(ctx, log, un.dir, port, u.Ingress.Password)
+		if err != nil {
+			return err
+		}
+		un.tun = t
+	}
 	r, err := e.Render(u)
 	if err != nil {
+		un.closeTunnel()
 		return fmt.Errorf("render %s: %w", e.Name, err)
 	}
-	log := slog.With("hop", un.spec.Name, "core", e.Name)
 	if err := os.WriteFile(u.Paths.ConfigPath, r.Document, 0o600); err != nil {
+		un.closeTunnel()
 		return err
 	}
 
@@ -135,9 +158,13 @@ func (un *Unit) start(ctx context.Context, u *cores.Unit, port int) error {
 	// Its own process group, so a terminal's ^C reaches kudzu (which stops
 	// it in order) and not the core directly.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if r.Stdin != nil {
+		cmd.Stdin = bytes.NewReader(r.Stdin)
+	}
 	stdout, _ := cmd.StdoutPipe()
 	stderr, _ := cmd.StderrPipe()
 	if err := cmd.Start(); err != nil {
+		un.closeTunnel()
 		return fmt.Errorf("start %s: %w", e.Name, err)
 	}
 	un.cmd = cmd
@@ -162,7 +189,11 @@ func (un *Unit) start(ctx context.Context, u *cores.Unit, port int) error {
 // ready waits until the ingress accepts TCP, failing early if the process
 // exits first.
 func (un *Unit) ready(ctx context.Context, port int) error {
-	ctx, cancel := context.WithTimeout(ctx, readyTimeout)
+	timeout := readyTimeout
+	if d, err := time.ParseDuration(un.spec.Placed.Entry.Spec.Boot.ReadyTimeout); err == nil && d > 0 {
+		timeout = d
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	addr := net.JoinHostPort("127.0.0.1", fmt.Sprint(port))
 	for {
@@ -212,11 +243,22 @@ func (un *Unit) Done() <-chan struct{} { return un.done }
 // Err is the process's exit error, once Done is closed.
 func (un *Unit) Err() error { return un.err }
 
+// closeTunnel tears a tunnel unit's namespace, hook and ingress down.
+func (un *Unit) closeTunnel() {
+	if un.tun != nil {
+		un.tun.close()
+	}
+}
+
 // Stop stops the process (boot.stop.signal, then SIGKILL after
-// boot.stop.timeout) and removes its config dir.
+// boot.stop.timeout) and removes its config dir (and a tunnel unit's
+// namespace).
 func (un *Unit) Stop() {
 	un.once.Do(func() {
 		defer os.RemoveAll(un.dir)
+		// The namespace goes once the core is gone, so the core never sees
+		// its device vanish under it.
+		defer un.closeTunnel()
 		if un.cmd == nil {
 			return
 		}

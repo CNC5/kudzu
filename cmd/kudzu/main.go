@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"os"
+
+	"kudzu/internal/coreunit"
 )
 
 func main() {
@@ -31,6 +33,8 @@ func main() {
 		runtimeCmd(os.Args[2:])
 	case "bundle":
 		bundleCmd(os.Args[2:])
+	case coreunit.HookCommand:
+		tunhookCmd(os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n", os.Args[1])
 		usage()

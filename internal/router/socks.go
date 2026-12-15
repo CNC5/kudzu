@@ -3,6 +3,7 @@ package router
 import (
 	"bufio"
 	"context"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 
 const (
 	socksVersion   = 0x05
+	socksNoAuth    = 0x00
 	socksConnect   = 0x01
 	socksAssociate = 0x03
 
@@ -36,24 +38,57 @@ func (r *Router) ServeSOCKS(ln net.Listener, via string) error {
 	if err := r.addCloser(ln); err != nil {
 		return err
 	}
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go r.socks(c, via)
-		}
-	}()
+	go ServeSOCKS5(ln, routerBackend{r, via}, "", "")
 	return nil
 }
 
-func (r *Router) socks(c net.Conn, via string) {
+// SOCKSBackend is where a SOCKS5 server sends its clients' flows.
+type SOCKSBackend interface {
+	Dial(ctx context.Context, dst Addr) (net.Conn, error)
+	// ListenPacket opens a UDP session; replies go to deliver.
+	ListenPacket(ctx context.Context, deliver func(src Addr, p []byte)) PacketSender
+}
+
+// PacketSender is one UDP session of a SOCKSBackend.
+type PacketSender interface {
+	Send(dst Addr, p []byte) error
+	Close()
+}
+
+// routerBackend sends a listener's flows through the router to target via.
+type routerBackend struct {
+	r   *Router
+	via string
+}
+
+func (b routerBackend) Dial(ctx context.Context, dst Addr) (net.Conn, error) {
+	return b.r.Dial(ctx, User, b.via, dst)
+}
+
+func (b routerBackend) ListenPacket(ctx context.Context, deliver func(Addr, []byte)) PacketSender {
+	return b.r.ListenPacket(ctx, User, b.via, deliver)
+}
+
+// ServeSOCKS5 serves SOCKS5 (CONNECT and UDP ASSOCIATE) on ln until it is
+// closed, handing every flow to b. With a user, clients must authenticate
+// with it and password (RFC 1929); without, no authentication is offered.
+func ServeSOCKS5(ln net.Listener, b SOCKSBackend, user, password string) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go socksConn(c, b, user, password)
+	}
+}
+
+func socksConn(c net.Conn, b SOCKSBackend, user, password string) {
 	defer recoverFlow("socks", c)
 	c.SetDeadline(time.Now().Add(dialTimeout))
 	br := bufio.NewReader(c)
 
-	// Greeting: version, methods. Only "no authentication" is offered.
+	// Greeting: version, methods. Only one method is offered: username and
+	// password when the server has a user, else none.
 	var hdr [2]byte
 	if _, err := io.ReadFull(br, hdr[:]); err != nil || hdr[0] != socksVersion {
 		c.Close()
@@ -64,12 +99,20 @@ func (r *Router) socks(c net.Conn, via string) {
 		c.Close()
 		return
 	}
-	if !bytesContain(methods, 0x00) {
+	method := byte(socksNoAuth)
+	if user != "" {
+		method = socksUserPass
+	}
+	if !bytesContain(methods, method) {
 		c.Write([]byte{socksVersion, 0xff})
 		c.Close()
 		return
 	}
-	c.Write([]byte{socksVersion, 0x00})
+	c.Write([]byte{socksVersion, method})
+	if user != "" && !socksAuthenticate(c, br, user, password) {
+		c.Close()
+		return
+	}
 
 	// Request: version, command, reserved, address.
 	var req [3]byte
@@ -85,7 +128,7 @@ func (r *Router) socks(c net.Conn, via string) {
 	switch req[1] {
 	case socksConnect:
 		ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
-		up, err := r.Dial(ctx, User, via, dst)
+		up, err := b.Dial(ctx, dst)
 		cancel()
 		if err != nil {
 			slog.Debug("socks connect failed", "dst", dst.String(), "err", err)
@@ -97,17 +140,45 @@ func (r *Router) socks(c net.Conn, via string) {
 		c.SetDeadline(time.Time{})
 		pipe(&bufConn{Conn: c, r: br}, up)
 	case socksAssociate:
-		r.socksAssociate(c, via)
+		socksUDPAssociate(c, b)
 	default:
 		socksReply(c, socksNotSupported, netip.AddrPort{})
 		c.Close()
 	}
 }
 
-// socksAssociate relays a UDP ASSOCIATE: a UDP socket on the control
+// socksAuthenticate runs the RFC 1929 subnegotiation.
+func socksAuthenticate(c net.Conn, br *bufio.Reader, user, password string) bool {
+	var v [2]byte
+	if _, err := io.ReadFull(br, v[:]); err != nil || v[0] != 0x01 {
+		return false
+	}
+	u := make([]byte, v[1])
+	if _, err := io.ReadFull(br, u); err != nil {
+		return false
+	}
+	var pl [1]byte
+	if _, err := io.ReadFull(br, pl[:]); err != nil {
+		return false
+	}
+	p := make([]byte, pl[0])
+	if _, err := io.ReadFull(br, p); err != nil {
+		return false
+	}
+	okU := subtle.ConstantTimeCompare(u, []byte(user))
+	okP := subtle.ConstantTimeCompare(p, []byte(password))
+	if okU&okP != 1 {
+		c.Write([]byte{0x01, 0x01})
+		return false
+	}
+	c.Write([]byte{0x01, 0x00})
+	return true
+}
+
+// socksUDPAssociate relays a UDP ASSOCIATE: a UDP socket on the control
 // connection's local address carries the client's datagrams for as long as
 // the control connection stays open.
-func (r *Router) socksAssociate(c net.Conn, via string) {
+func socksUDPAssociate(c net.Conn, b SOCKSBackend) {
 	defer c.Close()
 	local := c.LocalAddr().(*net.TCPAddr)
 	pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: local.IP})
@@ -127,7 +198,7 @@ func (r *Router) socksAssociate(c net.Conn, via string) {
 	)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s := r.ListenPacket(ctx, User, via, func(src Addr, p []byte) {
+	s := b.ListenPacket(ctx, func(src Addr, p []byte) {
 		mu.Lock()
 		to := client
 		mu.Unlock()

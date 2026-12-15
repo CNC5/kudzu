@@ -133,6 +133,10 @@ func bundleBuildCmd(args []string) error {
 	w := bundle.NewWriter(zf, bundle.Manifest{Platform: plat, BuiltBy: "kudzu " + version(), CreatedAt: time.Now().UTC()})
 	for _, n := range names {
 		e, _ := cat.Entry(n)
+		if e.Spec.Source.System != nil {
+			fmt.Fprintf(os.Stderr, "core %s: skipped, it runs the host's own %s\n", n, strings.Join(e.Spec.Source.System.Names, " or "))
+			continue
+		}
 		fmt.Fprintf(os.Stderr, "core %s %s (%s)\n", n, e.Spec.Version, plat)
 		ce, err := cores.BundleCore(w, stage, plat, n, e.Spec, cat.Manifest(n))
 		if err != nil {

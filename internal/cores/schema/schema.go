@@ -28,6 +28,10 @@ const (
 // FormatPEMCertificate is a string of PEM CERTIFICATE blocks.
 const FormatPEMCertificate = "pemCertificate"
 
+// FormatText is a string that may span lines (a client profile, say); every
+// other string without a format must be one line.
+const FormatText = "text"
+
 // ExampleCertPEM is the example value of a pemCertificate string.
 const ExampleCertPEM = "-----BEGIN CERTIFICATE-----\nZml4dHVyZS1jZXJ0aWZpY2F0ZQ==\n-----END CERTIFICATE-----\n"
 
@@ -124,7 +128,7 @@ func check(s *Schema, at string) error {
 	}
 	switch s.Format {
 	case "":
-	case FormatPEMCertificate:
+	case FormatPEMCertificate, FormatText:
 		if s.Type != "string" {
 			return fmt.Errorf("%s: format %q on a non-string", where(), s.Format)
 		}

@@ -27,10 +27,12 @@ const (
 
 // CoreSpec is a Core manifest's spec.
 type CoreSpec struct {
-	Version string `yaml:"version"`
+	// Version is the release kudzu installs; a system core may leave it out
+	// (its installed version is probed instead).
+	Version string `yaml:"version,omitempty"`
 	// Platforms maps GOOS/GOARCH to the release's name for the arch and,
 	// optionally, the asset's pinned sha256.
-	Platforms map[string]PlatformAsset `yaml:"platforms"`
+	Platforms map[string]PlatformAsset `yaml:"platforms,omitempty"`
 	Source    Source                   `yaml:"source"`
 	Boot      Boot                     `yaml:"boot"`
 }
@@ -43,11 +45,30 @@ type PlatformAsset struct {
 
 // Source is where the release asset comes from. URL and Archive.Member are
 // templates over .Version, .OS and .Arch; Digest.URL also gets .URL (the
-// asset's).
+// asset's). System instead takes the binary the host has installed.
 type Source struct {
-	URL     string  `yaml:"url"`
-	Digest  *Digest `yaml:"digest,omitempty"`
-	Archive Archive `yaml:"archive"`
+	URL     string        `yaml:"url,omitempty"`
+	Digest  *Digest       `yaml:"digest,omitempty"`
+	Archive Archive       `yaml:"archive,omitempty"`
+	System  *SystemSource `yaml:"system,omitempty"`
+}
+
+// SystemSource is a binary the host provides (a distro package), found by
+// name in Paths and then on PATH. It is neither downloaded, pinned nor
+// bundled.
+type SystemSource struct {
+	Names []string `yaml:"names"`
+	Paths []string `yaml:"paths,omitempty"`
+	// Version reads the installed version, which the CoreConfig's
+	// coreVersions is checked against when a unit first starts.
+	Version *VersionProbe `yaml:"version,omitempty"`
+}
+
+// VersionProbe runs the binary with Args and takes the first capture group
+// of Regex from its combined output.
+type VersionProbe struct {
+	Args  []string `yaml:"args"`
+	Regex string   `yaml:"regex"`
 }
 
 // Digest is a published digest file for the asset.
@@ -73,7 +94,18 @@ type Boot struct {
 	Env    map[string]string `yaml:"env,omitempty"`
 	Config BootConfig        `yaml:"config"`
 	Stop   Stop              `yaml:"stop,omitempty"`
+	// Tunnel is set for a core with no SOCKS5 ingress of its own, only a TUN
+	// device: "netns" has kudzu move the device into a private network
+	// namespace when the core's hook (.Hook) reports it up, and serve the
+	// ingress itself from inside it.
+	Tunnel string `yaml:"tunnel,omitempty"`
+	// ReadyTimeout bounds the wait for the ingress (default 15s).
+	ReadyTimeout string `yaml:"readyTimeout,omitempty"`
 }
+
+// TunnelNetns is Boot.Tunnel for a TUN-only core kudzu fronts from a
+// private network namespace.
+const TunnelNetns = "netns"
 
 // BootConfig is the rendered config file.
 type BootConfig struct {
@@ -96,10 +128,13 @@ type CoreConfigSpec struct {
 	SecurityTypes map[string]*TypeSpec `yaml:"securityTypes,omitempty"`
 	OutboundTypes map[string]*TypeSpec `yaml:"outboundTypes"`
 	// Routing renders the one route from the ingress to the outbound.
-	Routing TemplateRef `yaml:"routing"`
+	Routing TemplateRef `yaml:"routing,omitempty"`
 	// Ingress renders the SOCKS5 listener (username/password, CONNECT and
-	// UDP ASSOCIATE) kudzu hands the unit its flows on.
-	Ingress TemplateRef `yaml:"ingress"`
+	// UDP ASSOCIATE) kudzu hands the unit its flows on. A tunnel core
+	// (boot.tunnel) has neither: kudzu serves the ingress.
+	Ingress TemplateRef `yaml:"ingress,omitempty"`
+	// Launch renders what the core takes besides its config file.
+	Launch *Launch `yaml:"launch,omitempty"`
 	// Templates define "document" and every template named above.
 	Templates string `yaml:"templates"`
 }
@@ -109,6 +144,15 @@ type TypeSpec struct {
 	Description    string         `yaml:"description,omitempty"`
 	SettingsSchema *schema.Schema `yaml:"settingsSchema"`
 	Template       string         `yaml:"template"`
+}
+
+// Launch names templates over the full render context (the outbound's
+// settings included): Args renders extra arguments, one per non-empty line,
+// after boot.args; Stdin renders what the core reads on its standard input
+// (a password, say, which then never shows in its argv).
+type Launch struct {
+	Args  string `yaml:"args,omitempty"`
+	Stdin string `yaml:"stdin,omitempty"`
 }
 
 // TemplateRef names a template.
@@ -207,6 +251,49 @@ var (
 )
 
 func (s *CoreSpec) validate() error {
+	if sys := s.Source.System; sys != nil {
+		if err := s.validateSystem(); err != nil {
+			return err
+		}
+	} else if err := s.validateRelease(); err != nil {
+		return err
+	}
+	return s.Boot.validate()
+}
+
+// validateSystem checks a system source, which takes nothing a release does.
+func (s *CoreSpec) validateSystem() error {
+	src := s.Source
+	if len(s.Platforms) > 0 || src.URL != "" || src.Digest != nil || src.Archive != (Archive{}) {
+		return errors.New("spec.source.system: a system core has no platforms, url, digest or archive")
+	}
+	sys := src.System
+	if len(sys.Names) == 0 {
+		return errors.New("spec.source.system.names: at least one executable name")
+	}
+	for _, n := range sys.Names {
+		if n == "" || n != path.Base(n) || n == "." || n == ".." {
+			return fmt.Errorf("spec.source.system.names: %q: want a plain file name", n)
+		}
+	}
+	for _, d := range sys.Paths {
+		if !path.IsAbs(d) {
+			return fmt.Errorf("spec.source.system.paths: %q: want an absolute directory", d)
+		}
+	}
+	if v := sys.Version; v != nil {
+		re, err := regexp.Compile(v.Regex)
+		if err != nil {
+			return fmt.Errorf("spec.source.system.version.regex: %w", err)
+		}
+		if re.NumSubexp() < 1 {
+			return errors.New("spec.source.system.version.regex: needs a capture group for the version")
+		}
+	}
+	return nil
+}
+
+func (s *CoreSpec) validateRelease() error {
 	if s.Version == "" {
 		return errors.New("spec.version: required")
 	}
@@ -250,7 +337,10 @@ func (s *CoreSpec) validate() error {
 	default:
 		return fmt.Errorf("spec.source.archive.format %q: want zip, tar.gz or raw", a.Format)
 	}
-	b := s.Boot
+	return nil
+}
+
+func (b Boot) validate() error {
 	f := b.Config.File
 	if f == "" || f != path.Base(f) || f == "." || f == ".." {
 		return fmt.Errorf("spec.boot.config.file %q: want a plain file name", f)
@@ -277,6 +367,14 @@ func (s *CoreSpec) validate() error {
 	if b.Stop.Timeout != "" {
 		if d, err := time.ParseDuration(b.Stop.Timeout); err != nil || d <= 0 {
 			return fmt.Errorf("spec.boot.stop.timeout %q: want a positive duration", b.Stop.Timeout)
+		}
+	}
+	if b.Tunnel != "" && b.Tunnel != TunnelNetns {
+		return fmt.Errorf("spec.boot.tunnel %q: want %s", b.Tunnel, TunnelNetns)
+	}
+	if b.ReadyTimeout != "" {
+		if d, err := time.ParseDuration(b.ReadyTimeout); err != nil || d <= 0 {
+			return fmt.Errorf("spec.boot.readyTimeout %q: want a positive duration", b.ReadyTimeout)
 		}
 	}
 	return nil
@@ -313,17 +411,28 @@ func (s *CoreConfigSpec) validate() error {
 			return fmt.Errorf("spec.outboundTypes.%s: the schema must give the dialAddress and dialPort roles, which a chained hop rewrites", name)
 		}
 	}
-	if s.Routing.Template == "" {
-		return errors.New("spec.routing.template: required")
-	}
-	if s.Ingress.Template == "" {
-		return errors.New("spec.ingress.template: required")
-	}
+	// Whether routing and ingress are required depends on the Core (a
+	// tunnel core has neither); Load checks the pair.
 	t, err := parseTemplates(s.Templates)
 	if err != nil {
 		return fmt.Errorf("spec.templates: %w", err)
 	}
-	need := []string{"document", s.Routing.Template, s.Ingress.Template}
+	need := []string{"document"}
+	for _, n := range []string{s.Routing.Template, s.Ingress.Template} {
+		if n != "" {
+			need = append(need, n)
+		}
+	}
+	if l := s.Launch; l != nil {
+		if l.Args == "" && l.Stdin == "" {
+			return errors.New("spec.launch: names no template")
+		}
+		for _, n := range []string{l.Args, l.Stdin} {
+			if n != "" {
+				need = append(need, n)
+			}
+		}
+	}
 	for _, ts := range []map[string]*TypeSpec{s.OutboundTypes, s.SecurityTypes} {
 		for _, x := range ts {
 			need = append(need, x.Template)

@@ -13,8 +13,10 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -46,6 +48,9 @@ type Asset struct {
 
 // AssetFor expands spec's source for platform.
 func AssetFor(spec *CoreSpec, platform string) (*Asset, error) {
+	if spec.Source.System != nil {
+		return nil, errors.New("a system core has no release asset")
+	}
 	pl, ok := spec.Platforms[platform]
 	if !ok {
 		return nil, fmt.Errorf("no platform entry for %s", platform)
@@ -353,6 +358,55 @@ func EnsureBinary(dataDir, name string, spec *CoreSpec) (string, error) {
 		}
 	}
 	return bin, nil
+}
+
+// systemProbeTimeout bounds a system core's version probe.
+const systemProbeTimeout = 5 * time.Second
+
+// SystemBinary finds a system core's executable (each name in its paths,
+// then on PATH) and checks the installed version against the CoreConfig's
+// coreVersions when the Core says how to read it.
+func SystemBinary(e *Entry) (string, error) {
+	sys := e.Spec.Source.System
+	found := ""
+	for _, n := range sys.Names {
+		for _, d := range sys.Paths {
+			p := filepath.Join(d, n)
+			if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0 {
+				found = p
+				break
+			}
+		}
+		if found == "" {
+			if p, err := exec.LookPath(n); err == nil {
+				found, _ = filepath.Abs(p)
+			}
+		}
+		if found != "" {
+			break
+		}
+	}
+	if found == "" {
+		return "", fmt.Errorf("core %s: %s is not installed (searched %s and PATH); install it from the system's packages or set cores.binaries.%s",
+			e.Name, strings.Join(sys.Names, " or "), strings.Join(sys.Paths, ", "), e.Name)
+	}
+	if sys.Version == nil || e.Config.CoreVersions == "" {
+		return found, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), systemProbeTimeout)
+	defer cancel()
+	// Some clients print their version and exit non-zero; the output is
+	// what counts.
+	out, _ := exec.CommandContext(ctx, found, sys.Version.Args...).CombinedOutput()
+	m := regexp.MustCompile(sys.Version.Regex).FindSubmatch(out)
+	if m == nil {
+		return "", fmt.Errorf("core %s: cannot read the version of %s from its output", e.Name, found)
+	}
+	con, _ := parseConstraint(e.Config.CoreVersions)
+	if v := string(m[1]); !con.admits(v) {
+		return "", fmt.Errorf("core %s: %s is version %s; its CoreConfig renders %s", e.Name, found, v, e.Config.CoreVersions)
+	}
+	return found, nil
 }
 
 // removeStaleStages drops stage dirs an interrupted install left behind;

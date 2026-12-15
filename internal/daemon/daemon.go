@@ -21,6 +21,7 @@ import (
 	"kudzu/internal/cores"
 	"kudzu/internal/dhcp"
 	"kudzu/internal/logring"
+	"kudzu/internal/netns"
 	"kudzu/internal/netutil"
 	"kudzu/internal/router"
 	"kudzu/internal/seal"
@@ -144,6 +145,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 	slog.Info("cores", "catalog", d.cores.Describe())
 	os.RemoveAll(d.runtimeDir) // units of an earlier, uncleanly stopped run
 	defer os.RemoveAll(d.runtimeDir)
+	// So are tunnel units' network namespaces.
+	if gone := netns.Sweep(ctx); len(gone) > 0 {
+		slog.Info("removed stale network namespaces", "netns", gone)
+	}
 
 	defs, _ := d.buildPools(d.config())
 	// Initial fetch with a 30s timeout; pools keep their cached links if the

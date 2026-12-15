@@ -2,7 +2,8 @@
 // (the compiled-in defaults plus cores.files) and the executables they run.
 // No core is compiled into kudzu itself; a core is any binary whose
 // CoreConfig declares the outbound types kudzu's links map to and a SOCKS5
-// ingress kudzu can dial.
+// ingress kudzu can dial, or (a tunnel core) only brings up a TUN device that
+// kudzu fronts with an ingress of its own.
 package cores
 
 import (
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"text/template"
 
 	"kudzu/internal/config"
@@ -37,6 +39,10 @@ type Catalog struct {
 	manifests map[string]string
 	prefer    map[string]string
 	binaries  map[string]string
+
+	// system caches the resolved executables of system cores.
+	mu     sync.Mutex
+	system map[string]string
 }
 
 // source is one manifest file's cores and configs.
@@ -122,7 +128,7 @@ func Load(cfg config.CoresConfig) (*Catalog, error) {
 		}
 	}
 
-	c := &Catalog{entries: map[string]*Entry{}, manifests: manifests, prefer: cfg.Prefer, binaries: cfg.Binaries}
+	c := &Catalog{entries: map[string]*Entry{}, manifests: manifests, prefer: cfg.Prefer, binaries: cfg.Binaries, system: map[string]string{}}
 	for _, cn := range sortedKeys(configs) {
 		cc := configs[cn]
 		spec := coreSpecs[cc.Core]
@@ -132,11 +138,20 @@ func Load(cfg config.CoresConfig) (*Catalog, error) {
 		if prev := c.entries[cc.Core]; prev != nil {
 			return nil, fmt.Errorf("core %q has two CoreConfigs", cc.Core)
 		}
-		if cc.CoreVersions != "" {
+		// A system core's version is the installed one, checked when its
+		// binary is resolved; one it names is checked here too.
+		if cc.CoreVersions != "" && spec.Version != "" {
 			con, _ := parseConstraint(cc.CoreVersions)
 			if !con.admits(spec.Version) {
 				return nil, fmt.Errorf("coreconfig %q renders %s %s, not %s", cn, cc.Core, cc.CoreVersions, spec.Version)
 			}
+		}
+		if spec.Boot.Tunnel != "" {
+			if cc.Ingress.Template != "" || cc.Routing.Template != "" {
+				return nil, fmt.Errorf("coreconfig %q: core %s is a tunnel core (boot.tunnel: %s): kudzu serves its ingress, so it takes no ingress or routing template", cn, cc.Core, spec.Boot.Tunnel)
+			}
+		} else if cc.Ingress.Template == "" || cc.Routing.Template == "" {
+			return nil, fmt.Errorf("coreconfig %q: spec.ingress.template and spec.routing.template are required", cn)
 		}
 		t, err := parseTemplates(cc.Templates)
 		if err != nil {
@@ -149,7 +164,7 @@ func Load(cfg config.CoresConfig) (*Catalog, error) {
 		if e == nil {
 			return nil, fmt.Errorf("core %q has no CoreConfig", name)
 		}
-		if _, ok := e.Spec.Platforms[Platform()]; !ok {
+		if _, ok := e.Spec.Platforms[Platform()]; !ok && e.Spec.Source.System == nil {
 			return nil, fmt.Errorf("core %q: no platform entry for %s", name, Platform())
 		}
 		if err := e.dryRun(); err != nil {
@@ -226,8 +241,9 @@ func (c *Catalog) OutboundTypes() []string {
 func (c *Catalog) Manifest(name string) string { return c.manifests[name] }
 
 // Binary returns the executable to run for core name: the operator's
-// (cores.binaries), else the verified install under <dataDir>/cores, fetched
-// from kudzu's bundle when it carries the asset and downloaded otherwise.
+// (cores.binaries), else for a system core the host's (its version checked
+// once), else the verified install under <dataDir>/cores, fetched from kudzu's
+// bundle when it carries the asset and downloaded otherwise.
 func (c *Catalog) Binary(dataDir, name string) (string, error) {
 	if p := c.binaries[name]; p != "" {
 		if _, err := os.Stat(p); err != nil {
@@ -238,6 +254,19 @@ func (c *Catalog) Binary(dataDir, name string) (string, error) {
 	e, ok := c.Entry(name)
 	if !ok {
 		return "", fmt.Errorf("no core %q", name)
+	}
+	if e.Spec.Source.System != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if p := c.system[name]; p != "" {
+			return p, nil
+		}
+		p, err := SystemBinary(e)
+		if err != nil {
+			return "", err
+		}
+		c.system[name] = p
+		return p, nil
 	}
 	abs, err := filepath.Abs(dataDir)
 	if err != nil {
@@ -251,7 +280,11 @@ func (c *Catalog) Describe() string {
 	var parts []string
 	for _, n := range c.Names() {
 		e := c.entries[n]
-		parts = append(parts, fmt.Sprintf("%s %s (%s)", n, e.Spec.Version, strings.Join(sortedKeys(e.Config.OutboundTypes), ", ")))
+		v := e.Spec.Version
+		if e.Spec.Source.System != nil && v == "" {
+			v = "system"
+		}
+		parts = append(parts, fmt.Sprintf("%s %s (%s)", n, v, strings.Join(sortedKeys(e.Config.OutboundTypes), ", ")))
 	}
 	return strings.Join(parts, "; ")
 }

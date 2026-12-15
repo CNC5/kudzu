@@ -548,3 +548,48 @@ func TestTargetRefusesCredential(t *testing.T) {
 		t.Fatalf("dial: %v", err)
 	}
 }
+
+// ServeSOCKS5 with a user is what the router's own targets dial: CONNECT and
+// UDP ASSOCIATE pass its RFC 1929 check, a wrong password does not.
+func TestServeSOCKS5Auth(t *testing.T) {
+	ln := listen(t)
+	defer ln.Close()
+	var d net.Dialer
+	b := &NetBackend{
+		DialContext: d.DialContext,
+		ListenUDP:   func() (*net.UDPConn, error) { return net.ListenUDP("udp", nil) },
+	}
+	go ServeSOCKS5(ln, b, "u", "p")
+	r := New(0)
+	defer r.Close()
+	echo := echoServer(t)
+	ap := ln.Addr().(*net.TCPAddr).AddrPort()
+
+	r.Flip(exit, &Target{Addr: ap, User: "u", Password: "wrong"})
+	if _, err := r.DialVia(context.Background(), User, exit, Addr{Host: "localhost", Port: echo.Port}); err == nil {
+		t.Fatal("a wrong password must be refused")
+	}
+
+	r.Flip(exit, &Target{Addr: ap, User: "u", Password: "p"})
+	c, err := r.DialVia(context.Background(), User, exit, Addr{Host: "localhost", Port: echo.Port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip(t, c, "authed")
+	c.Close()
+
+	got := make(chan string, 1)
+	s := r.ListenPacket(context.Background(), User, exit, func(_ Addr, p []byte) { got <- string(p) })
+	defer s.Close()
+	if err := s.Send(Addr{Host: "localhost", Port: echo.Port}, []byte("dgram")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case p := <-got:
+		if p != "dgram" {
+			t.Fatalf("udp reply %q", p)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no udp reply")
+	}
+}

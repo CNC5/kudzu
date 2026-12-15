@@ -20,7 +20,8 @@ import (
 // Context is what a CoreConfig's templates see. A fragment template (an
 // outbound, security, ingress or routing template) sees the one thing it
 // renders in .Outbound, .Ingress or .Route; the document sees the rendered
-// fragments in .Fragments.
+// fragments in .Fragments. The launch templates see the document's context
+// with the outbound in .Outbound too.
 type Context struct {
 	Version   string
 	Address   string
@@ -29,6 +30,10 @@ type Context struct {
 	Ingress   *IngressView
 	Route     *RouteView
 	Fragments Fragments
+	// Hook is the command a tunnel core runs when its TUN device comes up
+	// (and on its other events): kudzu's own executable with the unit's hook
+	// socket. Empty for other cores.
+	Hook string
 }
 
 // Paths are the unit's files.
@@ -39,6 +44,8 @@ type Paths struct {
 	ConfigDir string
 	// AssetDir is the core's directory that outlives units.
 	AssetDir string
+	// Kudzu is kudzu's own executable.
+	Kudzu string
 }
 
 // OutboundView is the outbound a unit hosts.
@@ -92,6 +99,7 @@ type Unit struct {
 	Outbound *OutboundView
 	Ingress  IngressView
 	Route    RouteView
+	Hook     string
 }
 
 // Rendered is a unit ready to start.
@@ -99,6 +107,8 @@ type Rendered struct {
 	Document []byte
 	Args     []string
 	Env      []string
+	// Stdin is fed to the core's standard input (nil: none).
+	Stdin []byte
 }
 
 var errTemplateCall = errors.New("include and its kin only work inside a render")
@@ -134,7 +144,7 @@ func (e *Entry) Render(u *Unit) (*Rendered, error) {
 	}
 	t.Funcs(template.FuncMap{"include": exec})
 
-	base := Context{Version: e.Spec.Version, Address: u.Address, Paths: u.Paths}
+	base := Context{Version: e.Spec.Version, Address: u.Address, Paths: u.Paths, Hook: u.Hook}
 	ob := *u.Outbound
 	if ob.Security.Type != "" {
 		ctx := base
@@ -157,11 +167,16 @@ func (e *Entry) Render(u *Unit) (*Rendered, error) {
 	if doc.Fragments.Outbounds, err = frag(func(c *Context) { c.Outbound = &ob })(ob.template); err != nil {
 		return nil, fmt.Errorf("outbound %s: %w", ob.Type, err)
 	}
-	if doc.Fragments.Ingress, err = frag(func(c *Context) { c.Ingress = &ig })(e.Config.Ingress.Template); err != nil {
-		return nil, fmt.Errorf("ingress: %w", err)
+	// A tunnel core has no ingress or route of its own.
+	if n := e.Config.Ingress.Template; n != "" {
+		if doc.Fragments.Ingress, err = frag(func(c *Context) { c.Ingress = &ig })(n); err != nil {
+			return nil, fmt.Errorf("ingress: %w", err)
+		}
 	}
-	if doc.Fragments.Routes, err = frag(func(c *Context) { c.Route = &rt })(e.Config.Routing.Template); err != nil {
-		return nil, fmt.Errorf("route: %w", err)
+	if n := e.Config.Routing.Template; n != "" {
+		if doc.Fragments.Routes, err = frag(func(c *Context) { c.Route = &rt })(n); err != nil {
+			return nil, fmt.Errorf("route: %w", err)
+		}
 	}
 	text, err := exec("document", &doc)
 	if err != nil {
@@ -193,6 +208,28 @@ func (e *Entry) Render(u *Unit) (*Rendered, error) {
 			return nil, fmt.Errorf("boot.env.%s: %w", k, err)
 		}
 		r.Env = append(r.Env, k+"="+s)
+	}
+	if l := e.Config.Launch; l != nil {
+		launch := doc
+		launch.Outbound = &ob
+		if l.Args != "" {
+			s, err := exec(l.Args, &launch)
+			if err != nil {
+				return nil, fmt.Errorf("launch args: %w", err)
+			}
+			for _, a := range strings.Split(s, "\n") {
+				if a = strings.TrimSpace(a); a != "" {
+					r.Args = append(r.Args, a)
+				}
+			}
+		}
+		if l.Stdin != "" {
+			s, err := exec(l.Stdin, &launch)
+			if err != nil {
+				return nil, fmt.Errorf("launch stdin: %w", err)
+			}
+			r.Stdin = []byte(s)
+		}
 	}
 	return r, nil
 }
@@ -254,6 +291,9 @@ func (e *Entry) dryRun() error {
 				Outbound: p.View("out"),
 				Ingress:  ig,
 				Route:    RouteView{InboundTags: []string{ig.Tag}, OutboundTag: "out"},
+			}
+			if e.Spec.Boot.Tunnel != "" {
+				u.Hook = "/usr/bin/kudzu _tunhook /run/kudzu/units/x/hook.sock"
 			}
 			if _, err := e.Render(u); err != nil {
 				if sec != "" {
