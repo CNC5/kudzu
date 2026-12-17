@@ -1,9 +1,9 @@
 # kudzu
 
-Server-side daemon that runs proxy cores (xray, AdGuard's trusttunnel_client, or
-any core described by a Core/CoreConfig manifest) as a failover outbound
-proxy client, optionally chaining several proxies. See `CLAUDE.md` for
-architecture details.
+An unattended by design proxy daemon that runs proxy cores
+(xray, AdGuard's trusttunnel_client, or any core described by a Core/CoreConfig manifest)
+as a failover outbound proxy client, optionally chaining several proxies.
+See `CLAUDE.md` for architecture details.
 
 ## Build
 
