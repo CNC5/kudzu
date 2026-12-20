@@ -110,6 +110,12 @@ func TestUseConfigFileCoversConfig(t *testing.T) {
 			t.Errorf("config key %q is missing from useConfigFile and would be dropped on merge", k)
 		}
 	}
+	spec := keys(reflect.TypeOf(config.Config{}))
+	for k := range have {
+		if !spec[k] {
+			t.Errorf("useConfigFile key %q is not a config key and would fail to load", k)
+		}
+	}
 }
 
 func TestMergePreservesProbe(t *testing.T) {
@@ -211,3 +217,61 @@ spec:
 		t.Fatalf("fresh config: %v\n%s", err, out)
 	}
 }
+
+func TestUseFreshConfigLoads(t *testing.T) {
+	cfg := &useConfigFile{}
+	cfg.backfillDefaults(filepath.Join(t.TempDir(), "config.yaml"))
+	sub := defaultSubscription("https://example.com/sub")
+	addEntry(cfg, &sub, "https://example.com/sub", true)
+	addEntry(cfg, nil, "vless://uuid@host.example:443?security=tls", false)
+	out, err := marshalUseConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := config.Parse([]byte(out))
+	if err != nil {
+		t.Fatalf("use output does not parse: %v\n%s", err, out)
+	}
+	got.Defaults()
+	if err := got.Validate(); err != nil {
+		t.Fatalf("use output does not validate: %v\n%s", err, out)
+	}
+	assertLoopbackListeners(t, got)
+	if len(got.Subscriptions) != 1 || len(got.Links) != 1 {
+		t.Fatalf("subscriptions=%d links=%d, want 1 and 1", len(got.Subscriptions), len(got.Links))
+	}
+}
+
+// TestUseMergeRoundTripsExample merges nothing into the example config: what
+// `use` writes back must parse to the same config, so no field is dropped or
+// altered on the way through useConfigFile.
+func TestUseMergeRoundTripsExample(t *testing.T) {
+	raw, err := os.ReadFile("../../example-config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadForMerge(path)
+	if cfg.ed == nil {
+		t.Fatal("example config was not loaded for merging")
+	}
+	out, err := marshalUseConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := config.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := config.Parse([]byte(out))
+	if err != nil {
+		t.Fatalf("merged example does not parse: %v\n%s", err, out)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("round trip changed the config\n got: %+v\nwant: %+v", got, want)
+	}
+}
+

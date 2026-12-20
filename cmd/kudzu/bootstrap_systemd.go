@@ -18,27 +18,6 @@ const (
 	systemdBinPath    = "/usr/local/bin/kudzu"
 )
 
-const skeletonConfig = `apiVersion: kudzu/v1alpha1
-kind: NodeConfig
-metadata:
-  name: kudzu
-spec:
-  listeners:
-    http:
-      listen: "127.0.0.1:8080"
-    socks:
-      listen: "127.0.0.1:1080"
-
-  subscriptions:
-    - name: my-provider
-      url: "https://example.com/your-subscription-url"
-
-  refreshInterval: 6h
-  cacheFile: /etc/kudzu/cache.json
-  dataDir: /etc/kudzu
-  logLevel: info
-`
-
 const unitTemplate = `[Unit]
 Description=kudzu xray-core failover proxy client
 After=network-online.target
@@ -105,7 +84,7 @@ func runBootstrapSystemd(root, configSrc, binCanon, configCanon, unitCanon strin
 			}
 		}
 	} else if confirmConfigWrite(writeConfig, force) {
-		if err := writeSkeletonConfig(writeConfig); err != nil {
+		if err := writeSkeletonConfig(writeConfig, configCanon); err != nil {
 			return fmt.Errorf("write skeleton config: %w", err)
 		}
 	}
@@ -204,12 +183,31 @@ func installConfig(srcPath, destPath string) error {
 	return nil
 }
 
-func writeSkeletonConfig(destPath string) error {
+// skeletonConfig builds the config bootstrap writes when none is given: the
+// same defaults `kudzu use` writes for a config at hostPath, with a
+// placeholder subscription.
+func skeletonConfig(hostPath string) (string, error) {
+	cfg := &useConfigFile{}
+	cfg.backfillDefaults(hostPath)
+	cfg.Subscriptions = append(cfg.Subscriptions, config.SubscriptionConfig{
+		Name: "my-provider",
+		URL:  "https://example.com/your-subscription-url",
+	})
+	return marshalUseConfig(cfg)
+}
+
+// writeSkeletonConfig writes the skeleton for a config the host reads at
+// hostPath to destPath (hostPath under the bootstrap root).
+func writeSkeletonConfig(destPath, hostPath string) error {
+	content, err := skeletonConfig(hostPath)
+	if err != nil {
+		return fmt.Errorf("build skeleton config: %w", err)
+	}
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 		return fmt.Errorf("creating %s: %w", filepath.Dir(destPath), err)
 	}
 	tmp := destPath + ".kudzu.tmp"
-	if err := os.WriteFile(tmp, []byte(skeletonConfig), 0o600); err != nil {
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, destPath); err != nil {

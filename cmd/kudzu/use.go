@@ -190,12 +190,15 @@ type useConfigFile struct {
 // config still gets sensible values.
 func (cfg *useConfigFile) backfillDefaults(outPath string) {
 	dir := filepath.Dir(outPath)
-	// An existing listeners block is left alone.
+	// An existing listeners block is left alone. A new one spells out the
+	// listeners the daemon defaults to, minus the route an implicit chain gets.
 	if cfg.Listeners.IsZero() {
-		_ = cfg.Listeners.Encode([]config.ListenerConfig{
-			{Name: config.ListenerHTTP, Type: config.ListenerHTTP, Listen: "127.0.0.1:8080"},
-			{Name: config.ListenerSOCKS, Type: config.ListenerSOCKS, Listen: "0.0.0.0:1080"},
-		})
+		var d config.Config
+		d.Defaults()
+		for i := range d.Listeners {
+			d.Listeners[i].Route = ""
+		}
+		_ = cfg.Listeners.Encode(d.Listeners)
 	}
 	if cfg.RefreshInterval == "" {
 		cfg.RefreshInterval = "6h"
