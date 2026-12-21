@@ -10,12 +10,19 @@ See `CLAUDE.md` for architecture details.
 ```sh
 make build            # ./kudzu; downloads verified core binaries on first run
 make build-bundled    # ./kudzu-bundled: the core binaries packed into the executable
+make test             # unit tests
+make e2e              # end-to-end: ./kudzu against local xray servers
 ```
 
 A bundled binary installs its cores without network access (they are still
 checked against the pinned SHA-256). Inspect one with `kudzu bundle ls --verify`.
 Don't strip it: the bundle sits after the ELF end. The Docker image ships the
 bundled binary.
+
+`make e2e` runs the built binary unprivileged against local xray servers and an
+origin, through subscriptions, chains, failover, the control socket and
+hot-reload. The first run installs the pinned xray into `.e2e-cache` (needs
+network); `KUDZU_E2E_XRAY=/path/to/xray` uses an existing one instead.
 
 ## Publish
 

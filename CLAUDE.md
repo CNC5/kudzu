@@ -11,6 +11,8 @@ Consumes subscription URLs (base64-encoded proxy link lists) and standalone link
 ```
 go build -o kudzu ./cmd/kudzu
 make build-bundled            # kudzu-bundled: the same binary with the cores' assets appended
+make test                     # go test ./...
+make e2e                      # e2e/ (build tag e2e) against the built ./kudzu
 ```
 
 ## Run
@@ -47,6 +49,7 @@ cp example-config.yaml config.yaml
 | `internal/daemon/probe.go` | Active liveness probe, one per chain: jittery, DPI/timing-resistant browser-like traffic through the chain's exit |
 | `internal/daemon/control.go` | Status and pools snapshots + control server (Unix-socket HTTP/JSON) |
 | `internal/daemon/control_api.go` | Control endpoints past `/status`: `/pools`, `/logs`, actions (`/failover`, `/restart`, `/select`, `/refresh`; hop actions take `chain`, optional with one chain) carried out on the main loop via `ctlCh`, `/config` GET/PUT; the peer-uid gate (`peer_linux.go`) |
+| `e2e` | End-to-end suite (`//go:build e2e`, `make e2e`): runs the built kudzu (`KUDZU_BIN`, else built) unprivileged against local xray vless servers whose routing sends `e2e.invalid` (a domain, so never routed direct) to a per-server origin answering `server=<name>` and dials anything else (a relayed hop) as asked; covers `kudzu test` (one hop, `--via`, dead), and `kudzu run` with a subscription, passive failover, control actions, a two-hop chain with a `main/0` route, fail closed, hot reload and starting from the cache. xray from `KUDZU_E2E_XRAY`, else the catalog's pinned one installed into `KUDZU_E2E_CACHE` (default `.e2e-cache`). The daemon's probe is off (its destinations are public sites) |
 
 ## Key behaviors
 

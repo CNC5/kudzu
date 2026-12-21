@@ -1,0 +1,30 @@
+# Template unit: one kudzu daemon per instance, configured by /etc/kudzu/<instance>.yaml
+#
+#   sudo cp contrib/kudzu@.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now kudzu@lan1 kudzu@lan2
+#
+# Every instance config's spec must use values that don't collide with other instances:
+#   dataDir, cacheFile       e.g. /etc/kudzu/<instance>/
+#   controlSocket            /run/kudzu/<instance>/kudzu.sock  (this unit creates that dir;
+#                            query with `kudzu status --socket /run/kudzu/<instance>/kudzu.sock`)
+#   listeners[] type: tun    unique device
+#   bridge                   unique name, plus a unique routeTable (it is also the ip rule
+#                            priority and the seal uses routeTable and routeTable+1, so
+#                            space instances at least 2 apart, e.g. 7100, 7102)
+#   listeners[] http/socks   unique listen ports (or enabled: false)
+[Unit]
+Description=kudzu xray-core failover proxy client (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/kudzu run --config /etc/kudzu/%i.yaml
+Restart=on-failure
+RestartSec=5s
+WorkingDirectory=/etc/kudzu
+RuntimeDirectory=kudzu/%i
+
+[Install]
+WantedBy=multi-user.target
