@@ -3,7 +3,7 @@
 # SOCKS5 ingress on loopback; the core only routes that ingress to the one
 # outbound its unit hosts. A replacement (another xray build, sing-box, ...) is
 # a manifest in cores.files, not Go code.
-apiVersion: kudzu/v1alpha1
+apiVersion: kudzu/v1
 kind: Core
 metadata: {name: xray}
 spec:
@@ -21,7 +21,7 @@ spec:
     args: [run, -c, "{{.Paths.ConfigPath}}"]
     config: {file: config.json, format: json}
 ---
-apiVersion: kudzu/v1alpha1
+apiVersion: kudzu/v1
 kind: CoreConfig
 metadata: {name: xray}
 spec:

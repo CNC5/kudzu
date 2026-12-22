@@ -74,7 +74,7 @@ func newFake() *fakeAPI {
 			{Name: "entry", Links: []control.LinkInfo{{Index: 0, Name: "e1", Type: "vless"}, {Index: 1, Name: "e2", Type: "vless"}}},
 			{Name: "exit", Links: []control.LinkInfo{{Index: 0, Name: "x1", Type: "trojan"}, {Index: 1, Name: "x2", Type: "trojan"}}},
 		},
-		doc: control.ConfigDoc{Path: "/etc/kudzu/config.yaml", Hash: "h0", Content: `apiVersion: kudzu/v1alpha1
+		doc: control.ConfigDoc{Path: "/etc/kudzu/config.yaml", Hash: "h0", Content: `apiVersion: kudzu/v1
 kind: NodeConfig
 metadata:
   name: node

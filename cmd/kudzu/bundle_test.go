@@ -35,7 +35,7 @@ func TestBundleRoundTrip(t *testing.T) {
 	t.Cleanup(func() { http.DefaultClient.Transport = prev })
 	plat := cores.Platform()
 	arch := plat[strings.Index(plat, "/")+1:]
-	manifest := fmt.Sprintf(`apiVersion: kudzu/v1alpha1
+	manifest := fmt.Sprintf(`apiVersion: kudzu/v1
 kind: Core
 metadata: {name: fake}
 spec:
@@ -49,7 +49,7 @@ spec:
     args: ["{{.Paths.ConfigPath}}"]
     config: {file: fake.json, format: json}
 ---
-apiVersion: kudzu/v1alpha1
+apiVersion: kudzu/v1
 kind: CoreConfig
 metadata: {name: fake}
 spec:

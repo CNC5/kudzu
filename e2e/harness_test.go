@@ -370,7 +370,7 @@ func kudzu(t *testing.T, args ...string) (string, int) {
 func writeManifest(t *testing.T, path string, spec map[string]any) {
 	t.Helper()
 	b, err := yaml.Marshal(map[string]any{
-		"apiVersion": "kudzu/v1alpha1",
+		"apiVersion": "kudzu/v1",
 		"kind":       "NodeConfig",
 		"metadata":   map[string]any{"name": "e2e"},
 		"spec":       spec,

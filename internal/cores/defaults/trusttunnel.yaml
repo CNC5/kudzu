@@ -1,7 +1,7 @@
 # The default TrustTunnel core: AdGuard's official trusttunnel_client in
 # SOCKS5-listener mode, hosting the `tt` outbound type (tt:// deep links). Its
 # one listener is the ingress kudzu dials; the endpoint is the outbound.
-apiVersion: kudzu/v1alpha1
+apiVersion: kudzu/v1
 kind: Core
 metadata: {name: trusttunnel}
 spec:
@@ -18,7 +18,7 @@ spec:
     args: [-c, "{{.Paths.ConfigPath}}"]
     config: {file: client.toml, format: text}
 ---
-apiVersion: kudzu/v1alpha1
+apiVersion: kudzu/v1
 kind: CoreConfig
 metadata: {name: trusttunnel}
 spec:

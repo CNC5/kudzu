@@ -48,7 +48,7 @@ The config file looks like this (all keys: `example-config.yaml` or
 `kudzu explain spec`):
 
 ```yaml
-apiVersion: kudzu/v1alpha1
+apiVersion: kudzu/v1
 kind: NodeConfig
 metadata:
   name: edge-1

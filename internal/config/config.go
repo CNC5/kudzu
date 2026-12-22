@@ -21,7 +21,7 @@ import (
 )
 
 // APIVersion is the manifest version of the config and of core manifests.
-const APIVersion = "kudzu/v1alpha1"
+const APIVersion = "kudzu/v1"
 
 // Manifest kinds a config file may hold: one NodeConfig, plus Core and
 // CoreConfig documents defining cores inline.

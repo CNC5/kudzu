@@ -1,6 +1,6 @@
 # A kudzu config is a manifest: one NodeConfig document, whose spec holds
 # everything the node runs. `kudzu explain spec` documents every key.
-apiVersion: kudzu/v1alpha1
+apiVersion: kudzu/v1
 kind: NodeConfig
 metadata:
   name: kudzu
@@ -190,7 +190,7 @@ spec:
 # (same name). `kudzu bundle ls -o yaml` prints the defaults as a starting
 # point. Inline documents load after cores.files.
 # ---
-# apiVersion: kudzu/v1alpha1
+# apiVersion: kudzu/v1
 # kind: Core
 # metadata: {name: sing-box}
 # spec:
@@ -204,7 +204,7 @@ spec:
 #     args: [run, -c, "{{.Paths.ConfigPath}}"]
 #     config: {file: config.json, format: json}
 # ---
-# apiVersion: kudzu/v1alpha1
+# apiVersion: kudzu/v1
 # kind: CoreConfig
 # metadata: {name: sing-box}
 # spec:

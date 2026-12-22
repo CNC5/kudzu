@@ -13,7 +13,7 @@ import (
 
 // sysManifest is a system tunnel core: the host's "vpnc-fake", whose
 // version the probe reads, launched with extra args and a password on stdin.
-const sysManifest = `apiVersion: kudzu/v1alpha1
+const sysManifest = `apiVersion: kudzu/v1
 kind: Core
 metadata: {name: vpn}
 spec:
@@ -27,7 +27,7 @@ spec:
     tunnel: netns
     readyTimeout: 45s
 ---
-apiVersion: kudzu/v1alpha1
+apiVersion: kudzu/v1
 kind: CoreConfig
 metadata: {name: vpn}
 spec:

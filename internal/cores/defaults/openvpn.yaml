@@ -4,7 +4,7 @@
 # kudzu's hook, which moves the device into the unit's network namespace, and
 # kudzu serves the ingress from there. openvpn configures neither the device
 # nor any route on the host (ifconfig-noexec, route-noexec).
-apiVersion: kudzu/v1alpha1
+apiVersion: kudzu/v1
 kind: Core
 metadata: {name: openvpn}
 spec:
@@ -20,7 +20,7 @@ spec:
     readyTimeout: 45s
     stop: {signal: TERM, timeout: 10s}
 ---
-apiVersion: kudzu/v1alpha1
+apiVersion: kudzu/v1
 kind: CoreConfig
 metadata: {name: openvpn}
 spec:

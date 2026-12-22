@@ -120,7 +120,7 @@ func TestUseConfigFileCoversConfig(t *testing.T) {
 
 func TestMergePreservesProbe(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	orig := `apiVersion: kudzu/v1alpha1
+	orig := `apiVersion: kudzu/v1
 kind: NodeConfig
 metadata: {name: n}
 spec:
@@ -164,7 +164,7 @@ spec:
 // A merge keeps pools and chains exactly as written.
 func TestMergeKeepsPoolsAndChains(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	orig := "apiVersion: kudzu/v1alpha1\nkind: NodeConfig\nmetadata: {name: n}\nspec:\n  pools:\n    exit:\n      links: [\"vless://a@h:1\"]\n  chains: {main: [exit]}\n"
+	orig := "apiVersion: kudzu/v1\nkind: NodeConfig\nmetadata: {name: n}\nspec:\n  pools:\n    exit:\n      links: [\"vless://a@h:1\"]\n  chains: {main: [exit]}\n"
 	os.WriteFile(path, []byte(orig), 0o600)
 	cfg := loadForMerge(path)
 	if cfg.Pools.IsZero() || cfg.Chains.IsZero() {
@@ -183,14 +183,14 @@ func TestMergeKeepsPoolsAndChains(t *testing.T) {
 // Core documents survive, and a new file gets an envelope.
 func TestMergeKeepsManifest(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	core := `apiVersion: kudzu/v1alpha1
+	core := `apiVersion: kudzu/v1
 kind: Core
 metadata:
   name: mine # an inline core
 spec:
   version: v1.0.0
 `
-	orig := "apiVersion: kudzu/v1alpha1\nkind: NodeConfig\nmetadata:\n  name: edge-1\nspec:\n  links: [\"vless://a@h:1\"]\n---\n" + core
+	orig := "apiVersion: kudzu/v1\nkind: NodeConfig\nmetadata:\n  name: edge-1\nspec:\n  links: [\"vless://a@h:1\"]\n---\n" + core
 	os.WriteFile(path, []byte(orig), 0o600)
 	cfg := loadForMerge(path)
 	mergeLink(cfg, "trojan://b@h:2")

@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-const editSrc = `apiVersion: kudzu/v1alpha1
+const editSrc = `apiVersion: kudzu/v1
 kind: NodeConfig
 metadata:
   name: node
@@ -20,7 +20,7 @@ spec:
       url: https://a/sub
   refreshInterval: 6h
 ---
-apiVersion: kudzu/v1alpha1
+apiVersion: kudzu/v1
 kind: Core
 metadata:
   name: mycore
@@ -69,7 +69,7 @@ func TestEditableKeepsWhatItDoesNotTouch(t *testing.T) {
 }
 
 func TestEditableRefusesWithoutNodeConfig(t *testing.T) {
-	if _, err := ParseEditable([]byte("apiVersion: kudzu/v1alpha1\nkind: Core\n")); err != ErrNoNodeConfig {
+	if _, err := ParseEditable([]byte("apiVersion: kudzu/v1\nkind: Core\n")); err != ErrNoNodeConfig {
 		t.Fatalf("err %v", err)
 	}
 }

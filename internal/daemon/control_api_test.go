@@ -86,7 +86,7 @@ func TestControlOwnerGate(t *testing.T) {
 	}
 }
 
-const testConfig = `apiVersion: kudzu/v1alpha1
+const testConfig = `apiVersion: kudzu/v1
 kind: NodeConfig
 metadata:
   name: test

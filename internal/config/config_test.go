@@ -224,7 +224,7 @@ func TestBridgeTunNames(t *testing.T) {
 }
 
 func TestTopLevelBridgeRefused(t *testing.T) {
-	_, err := Parse([]byte("apiVersion: kudzu/v1alpha1\nkind: NodeConfig\nmetadata: {name: n}\nspec:\n  links: [x]\n  bridge: {name: br0, address: 10.0.0.1/24}\n"))
+	_, err := Parse([]byte("apiVersion: kudzu/v1\nkind: NodeConfig\nmetadata: {name: n}\nspec:\n  links: [x]\n  bridge: {name: br0, address: 10.0.0.1/24}\n"))
 	if err == nil || !strings.Contains(err.Error(), "bridge") {
 		t.Errorf("top-level bridge: %v", err)
 	}
@@ -245,11 +245,11 @@ func TestExampleConfigLoads(t *testing.T) {
 
 // manifest wraps spec (YAML at spec's indentation) as a NodeConfig.
 func manifest(spec string) string {
-	return "apiVersion: kudzu/v1alpha1\nkind: NodeConfig\nmetadata: {name: test}\nspec:\n" + spec
+	return "apiVersion: kudzu/v1\nkind: NodeConfig\nmetadata: {name: test}\nspec:\n" + spec
 }
 
 func TestManifest(t *testing.T) {
-	coreDoc := "apiVersion: kudzu/v1alpha1\nkind: Core\nmetadata: {name: mine}\nspec: {version: v1}\n"
+	coreDoc := "apiVersion: kudzu/v1\nkind: Core\nmetadata: {name: mine}\nspec: {version: v1}\n"
 	cfg, err := Parse([]byte(manifest("  links: [\"vless://u@h:1\"]\n  refreshInterval: 2h\n  dataDir: /d\n") + "---\n" + coreDoc))
 	if err != nil {
 		t.Fatal(err)
@@ -265,10 +265,11 @@ func TestManifest(t *testing.T) {
 		"no envelope":     {"links: [\"vless://u@h:1\"]\n", "field links not found"},
 		"no NodeConfig":   {coreDoc, "no NodeConfig"},
 		"two NodeConfigs": {manifest("  links: []\n") + "---\n" + manifest("  links: []\n"), "second NodeConfig"},
-		"unknown kind":    {"apiVersion: kudzu/v1alpha1\nkind: Pool\nmetadata: {name: p}\nspec: {}\n", `kind "Pool"`},
+		"unknown kind":    {"apiVersion: kudzu/v1\nkind: Pool\nmetadata: {name: p}\nspec: {}\n", `kind "Pool"`},
 		"apiVersion":      {"apiVersion: v1\nkind: NodeConfig\nmetadata: {name: n}\nspec: {}\n", "apiVersion"},
-		"bad name":        {"apiVersion: kudzu/v1alpha1\nkind: NodeConfig\nmetadata: {name: My_Node}\nspec: {}\n", "metadata.name"},
-		"unknown field":   {"apiVersion: kudzu/v1alpha1\nkind: NodeConfig\nmetadata: {name: n}\nstatus: {}\nspec: {}\n", "status"},
+		"v1alpha1":        {"apiVersion: kudzu/v1alpha1\nkind: NodeConfig\nmetadata: {name: n}\nspec: {}\n", "apiVersion"},
+		"bad name":        {"apiVersion: kudzu/v1\nkind: NodeConfig\nmetadata: {name: My_Node}\nspec: {}\n", "metadata.name"},
+		"unknown field":   {"apiVersion: kudzu/v1\nkind: NodeConfig\nmetadata: {name: n}\nstatus: {}\nspec: {}\n", "status"},
 	} {
 		if _, err := Parse([]byte(tc.src)); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want %q", name, err, tc.want)

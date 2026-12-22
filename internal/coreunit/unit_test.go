@@ -21,7 +21,7 @@ import (
 // fakeManifest is a core whose binary is this test binary (see TestMain): a
 // socks5 ingress that sends every connection to the outbound's server,
 // whatever was asked, so the test sees the rendered outbound in action.
-const fakeManifest = `apiVersion: kudzu/v1alpha1
+const fakeManifest = `apiVersion: kudzu/v1
 kind: Core
 metadata: {name: fake}
 spec:
@@ -37,7 +37,7 @@ spec:
     config: {file: fake.json, format: json}
     stop: {signal: SIGINT, timeout: 2s}
 ---
-apiVersion: kudzu/v1alpha1
+apiVersion: kudzu/v1
 kind: CoreConfig
 metadata: {name: fake}
 spec:

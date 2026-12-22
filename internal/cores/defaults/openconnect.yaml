@@ -4,7 +4,7 @@
 # protocols openconnect speaks. Its script is kudzu's hook instead of
 # vpnc-script, so openconnect never configures the host; kudzu moves its TUN
 # device into the unit's network namespace and serves the ingress from there.
-apiVersion: kudzu/v1alpha1
+apiVersion: kudzu/v1
 kind: Core
 metadata: {name: openconnect}
 spec:
@@ -20,7 +20,7 @@ spec:
     readyTimeout: 45s
     stop: {signal: INT, timeout: 10s}
 ---
-apiVersion: kudzu/v1alpha1
+apiVersion: kudzu/v1
 kind: CoreConfig
 metadata: {name: openconnect}
 spec:

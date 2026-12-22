@@ -108,7 +108,7 @@ func TestRefusesBadManifests(t *testing.T) {
 			return strings.Replace(m, `coreVersions: ">=1.1"`, `coreVersions: ">=2.0"`, 1)
 		},
 		"foreign apiVersion": func(m string) string {
-			return strings.Replace(m, "apiVersion: kudzu/v1alpha1", "apiVersion: v1alpha1", 1)
+			return strings.Replace(m, "apiVersion: kudzu/v1", "apiVersion: v1alpha1", 1)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -166,7 +166,7 @@ func TestInlineReplacesDefault(t *testing.T) {
 	if e, _ := c.Entry("trusttunnel"); e.Spec.Version != "v1.3.0" {
 		t.Fatalf("version = %s", e.Spec.Version)
 	}
-	if _, err := Load(config.CoresConfig{Inline: []byte("apiVersion: kudzu/v1alpha1\nkind: Core\nmetadata: {name: x}\nspec: {bogus: 1}\n")}); err == nil || !strings.Contains(err.Error(), "inline") {
+	if _, err := Load(config.CoresConfig{Inline: []byte("apiVersion: kudzu/v1\nkind: Core\nmetadata: {name: x}\nspec: {bogus: 1}\n")}); err == nil || !strings.Contains(err.Error(), "inline") {
 		t.Fatalf("bad inline core: %v", err)
 	}
 }

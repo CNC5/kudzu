@@ -115,7 +115,7 @@ func TestDaemonHotReload(t *testing.T) {
 	expectServer(t, d.listeners["http"], "A", 10*time.Second)
 
 	// An invalid file is ignored; the running listeners carry on.
-	if err := os.WriteFile(d.config, []byte("apiVersion: kudzu/v1alpha1\nkind: NodeConfig\nspec: {bogus: 1}\n"), 0o600); err != nil {
+	if err := os.WriteFile(d.config, []byte("apiVersion: kudzu/v1\nkind: NodeConfig\nspec: {bogus: 1}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(5 * time.Second)
