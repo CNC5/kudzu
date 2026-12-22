@@ -8,7 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"kudzu/internal/config"
-	"kudzu/internal/link"
+	"kudzu/internal/cores"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -34,16 +34,19 @@ func useCmd(args []string) {
 		fmt.Fprintln(os.Stderr, "")
 		fmt.Fprintln(os.Stderr, "  subscription URL:  https://example.com/sub")
 		fmt.Fprintln(os.Stderr, "  proxy link:        vless://uuid@host:443?security=tls")
-		fmt.Fprintln(os.Stderr, "                     (vless, vmess, trojan, ss, tt)")
+		if cat, err := cores.Load(config.CoresConfig{}); err == nil {
+			fmt.Fprintf(os.Stderr, "                     (%s)\n", strings.Join(cat.Schemes(), ", "))
+		}
 		os.Exit(1)
 	}
 
 	input := fs.Arg(0)
 	outPath := resolveOutputPath(*output)
+	cat := useCatalog(outPath)
 
 	isSub := strings.HasPrefix(input, "http://") || strings.HasPrefix(input, "https://")
 	if !isSub {
-		if _, err := link.ParseLink(input); err != nil {
+		if _, err := cat.ParseLink(input); err != nil {
 			fmt.Fprintf(os.Stderr, "error: not a valid subscription URL or proxy link: %v\n", err)
 			os.Exit(1)
 		}
@@ -52,7 +55,7 @@ func useCmd(args []string) {
 	// Interactive path: fetch the subscription live and let the user pick which
 	// links to keep, then merge the subscription + filter into config.
 	if isSub && outPath != "-" && !*noTUI && isatty.IsTerminal(os.Stdout.Fd()) {
-		useInteractive(input, outPath)
+		useInteractive(input, outPath, cat)
 		return
 	}
 
@@ -98,10 +101,10 @@ func useCmd(args []string) {
 
 // useInteractive fetches the subscription, runs the affinity picker, and merges
 // the resulting subscription (with its filter) into outPath.
-func useInteractive(url, outPath string) {
+func useInteractive(url, outPath string, cat *cores.Catalog) {
 	sub := defaultSubscription(url)
 
-	filt, confirmed, err := runUseTUI(sub)
+	filt, confirmed, err := runUseTUI(sub, cat)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
@@ -128,6 +131,27 @@ func useInteractive(url, outPath string) {
 	}
 
 	reportWritten(outPath)
+}
+
+// useCatalog is the core catalog that parses links for the config at
+// outPath: its cores, else (no such file, or "-") the compiled-in ones.
+func useCatalog(outPath string) *cores.Catalog {
+	cc := config.CoresConfig{}
+	if outPath != "-" {
+		if cfg, err := config.LoadRaw(outPath); err == nil {
+			cc = cfg.Cores
+		}
+	}
+	cat, err := cores.Load(cc)
+	if err != nil && (len(cc.Files) > 0 || len(cc.Inline) > 0) {
+		fmt.Fprintf(os.Stderr, "warning: %s: cores: %v; parsing links with the built-in cores\n", outPath, err)
+		cat, err = cores.Load(config.CoresConfig{})
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: cores: %v\n", err)
+		os.Exit(1)
+	}
+	return cat
 }
 
 func reportWritten(outPath string) {

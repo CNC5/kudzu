@@ -5,8 +5,9 @@ proxy links; it serves local HTTP, SOCKS5, TUN or bridge listeners, switches to
 the next working link when one dies, and can chain several proxies.
 
 Supported links: vless, vmess, trojan, shadowsocks (via xray), TrustTunnel
-(`tt://`), OpenVPN (`openvpn://`) and openconnect (`oc://`). Other cores can be
-added with a manifest.
+(`tt://`), OpenVPN (`openvpn://`) and openconnect (`oc://`). Other cores, and
+the link schemes they take, can be added with a manifest (mieru is
+[an example](docs/cores/mieru.yaml)).
 
 ## Install
 
@@ -112,14 +113,17 @@ kudzu link openvpn --user alice --password-file pw.txt office.ovpn   # prints op
 
 ## Custom cores
 
-xray and trusttunnel are built in. Any other core can be added with `Core` and
-`CoreConfig` manifests, no code change needed (`kudzu bundle ls -o yaml` prints
-the built-in ones as examples):
+xray, trusttunnel, openvpn and openconnect are built in. Any other core can be
+added with `Core` and `CoreConfig` manifests, no code change needed. A
+CoreConfig also declares the link schemes it parses (`links:`, a template per
+scheme), so a new core brings its own links. `kudzu bundle ls -o yaml` prints
+the built-in manifests as examples. [docs/cores/mieru.yaml](docs/cores/mieru.yaml)
+is a complete one: the mieru client, taking `mierus://` share links.
 
 ```yaml
 spec:
   cores:
-    files: [/etc/kudzu/cores/sing-box.yaml]
+    files: [/etc/kudzu/cores/mieru.yaml]
     prefer: {vless: sing-box}                 # when several cores take a link type
     binaries: {xray: /usr/local/bin/xray}     # use your own build (not digest-checked)
 ```

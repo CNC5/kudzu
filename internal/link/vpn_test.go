@@ -38,64 +38,48 @@ func TestSanitizeOpenVPN(t *testing.T) {
 	}
 }
 
-func TestOpenVPNLinks(t *testing.T) {
+func TestDecodeOpenVPN(t *testing.T) {
 	prof := ovpn("remote a.example 1194\nremote b.example 443 tcp\ncipher AES-256-GCM\n")
-	links := ParseLinks([]string{"openvpn://?profile=" + prof + "#Two"})
-	if len(links) != 2 || links[0].Host != "a.example" || links[1].Port != 443 || links[1].OpenVPN.Proto != "tcp" || links[1].Name != "Two" {
-		t.Fatalf("expanded: %+v", links)
+	ms, err := DecodeOpenVPN("?profile="+prof, "Two")
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Each expanded link's Raw names its one server, and parses back to it.
-	back, err := ParseLink(links[1].Raw)
-	if err != nil || back.Host != "b.example" || back.Port != 443 || back.OpenVPN.Proto != "tcp" || back.Name != "Two" || back.OpenVPN.Profile != "cipher AES-256-GCM\n" {
+	if len(ms) != 2 || ms[0]["address"] != "a.example" || ms[1]["port"] != 443 || ms[1]["proto"] != "tcp" {
+		t.Fatalf("expanded: %+v", ms)
+	}
+	// Each expanded server's raw names its one server (and the name), and
+	// decodes back to it.
+	raw := ms[1]["raw"].(string)
+	if !strings.HasSuffix(raw, "#Two") {
+		t.Fatalf("raw %q lacks the name", raw)
+	}
+	back, err := DecodeOpenVPN(strings.TrimSuffix(strings.TrimPrefix(raw, "openvpn://"), "#Two"), "")
+	if err != nil || len(back) != 1 || back[0]["address"] != "b.example" || back[0]["port"] != 443 || back[0]["proto"] != "tcp" || back[0]["profile"] != "cipher AES-256-GCM\n" || back[0]["raw"] != "" {
 		t.Fatalf("round trip: %+v %v", back, err)
 	}
 
-	l, err := ParseLink("openvpn://alice:pw@vpn.example:1195?proto=tcp&profile=" + prof)
+	ms, err = DecodeOpenVPN("alice:pw@vpn.example:1195?proto=tcp&profile="+prof, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ob, err := l.Outbound()
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := ob.Settings
-	if ob.Type != "openvpn" || s["address"] != "vpn.example" || s["port"] != 1195 || s["proto"] != "tcp" || s["username"] != "alice" || s["password"] != "pw" || ob.Security != "" {
-		t.Fatalf("outbound = %+v", ob)
+	if m := ms[0]; len(ms) != 1 || m["address"] != "vpn.example" || m["port"] != 1195 || m["proto"] != "tcp" || m["username"] != "alice" || m["password"] != "pw" {
+		t.Fatalf("server = %+v", ms)
 	}
 	for _, bad := range []string{
-		"openvpn://vpn.example",
-		"openvpn://?profile=" + ovpn("cipher x\n"),
-		"openvpn://vpn.example?proto=sctp&profile=" + prof,
-		"openvpn://%3C%2Fauth-user-pass%3E:x@vpn.example?profile=" + prof,
+		"vpn.example",
+		"?profile=" + ovpn("cipher x\n"),
+		"vpn.example?proto=sctp&profile=" + prof,
+		"%3C%2Fauth-user-pass%3E:x@vpn.example?profile=" + prof,
 	} {
-		if _, err := ParseLink(bad); err == nil {
+		if _, err := DecodeOpenVPN(bad, ""); err == nil {
 			t.Errorf("%s must be refused", bad)
 		}
 	}
 }
 
-func TestOpenConnectLinks(t *testing.T) {
-	l, err := ParseLink("oc://bob:pw@vpn.example/staff?group=eng&address=203.0.113.9&protocol=gp#Office")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if l.Protocol != "openconnect" || l.Host != "203.0.113.9" || l.Port != 443 || l.Name != "Office" {
-		t.Fatalf("link = %+v", l)
-	}
-	ob, err := l.Outbound()
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := ob.Settings
-	if s["hostname"] != "vpn.example" || s["path"] != "staff" || s["protocol"] != "gp" || s["group"] != "eng" || s["password"] != "pw" {
-		t.Fatalf("settings = %+v", s)
-	}
-	if l, _ := ParseLink("openconnect://vpn.example:8443"); l == nil || l.OpenConnect.Protocol != "anyconnect" || l.Port != 8443 {
-		t.Fatalf("defaults: %+v", l)
-	}
-	for _, bad := range []string{"openconnect:///x", "openconnect://h?protocol=ipsec", "oc://h:0"} {
-		if _, err := ParseLink(bad); err == nil {
-			t.Errorf("%s must be refused", bad)
-		}
+func TestOpenVPNFromProfile(t *testing.T) {
+	links, err := OpenVPNFromProfile("remote a.example\nremote b.example 443 tcp\n", "u", "p", "Office")
+	if err != nil || len(links) != 2 || !strings.HasPrefix(links[0], "openvpn://u:p@a.example:1194/") || !strings.HasSuffix(links[1], "#Office") {
+		t.Fatalf("links = %q, %v", links, err)
 	}
 }

@@ -123,6 +123,21 @@ var funcs = template.FuncMap{
 	"dict":         dict,
 	"default":      dflt,
 	"joinHostPort": joinHostPort,
+	// links templates (links.go)
+	"b64decode":     b64decode,
+	"b64decodeOr":   b64decodeOr,
+	"fromJson":      fromJSON,
+	"atoi":          atoi,
+	"split":         split,
+	"cut":           cut,
+	"contains":      contains,
+	"trim":          trim,
+	"lower":         lower,
+	"isIP":          isIP,
+	"fail":          fail,
+	"parseURI":      parseURI,
+	"ttDecode":      ttDecode,
+	"openvpnDecode": openvpnDecode,
 }
 
 func parseTemplates(src string) (*template.Template, error) {
@@ -270,9 +285,12 @@ func normalizeDocument(doc []byte, format string) ([]byte, error) {
 }
 
 // dryRun renders every outbound type of e, alone and under each security
-// type, with example settings, so a broken template fails at load and not at
-// a failover.
+// type, with example settings, and parses each links example, so a broken
+// template fails at load and not at a failover.
 func (e *Entry) dryRun() error {
+	if err := e.dryRunLinks(); err != nil {
+		return err
+	}
 	ig := IngressView{Tag: "in", Port: 1080, User: "kudzu", Password: "example"}
 	for _, typ := range sortedKeys(e.Config.OutboundTypes) {
 		secs := append([]string{""}, sortedKeys(e.Config.SecurityTypes)...)

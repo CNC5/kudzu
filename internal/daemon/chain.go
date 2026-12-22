@@ -140,13 +140,10 @@ type failReq struct {
 func (d *Daemon) placeLinks(name string, links []*link.ProxyLink) []candidate {
 	var out []candidate
 	for _, l := range links {
-		ob, err := l.Outbound()
+		p, err := d.cores.Place(l.Outbound)
 		if err == nil {
-			var p *cores.Placed
-			if p, err = d.cores.Place(ob); err == nil {
-				out = append(out, candidate{link: l, placed: p})
-				continue
-			}
+			out = append(out, candidate{link: l, placed: p})
+			continue
 		}
 		slog.Debug("skipping link", "pool", name, "link", l.Name, "err", err)
 	}
@@ -168,7 +165,7 @@ func (d *Daemon) buildPools(c *config.Config) (chains map[string][]string, chang
 			next[name] = old
 			continue
 		}
-		next[name] = &pool{name: name, cfg: def, sub: subscription.New(name, subs, def.Links, def.Filter, d.store)}
+		next[name] = &pool{name: name, cfg: def, sub: subscription.New(name, subs, def.Links, def.Filter, d.store, d.cores)}
 		changed[name] = true
 	}
 	d.store.Retain(keep)

@@ -15,6 +15,12 @@ import (
 	"time"
 )
 
+// Parser turns link lines into links: the core catalog, whose CoreConfigs
+// declare the link schemes.
+type Parser interface {
+	ParseLinks(lines []string) []*link.ProxyLink
+}
+
 // Manager holds one pool's links: its subscriptions' (fetched, filtered,
 // cached) and its standalone ones.
 type Manager struct {
@@ -23,6 +29,7 @@ type Manager struct {
 	filter     *filter.Filter
 	store      *Store
 	client     *http.Client
+	parser     Parser
 	mu         sync.RWMutex
 	links      []*link.ProxyLink
 	extraLinks []*link.ProxyLink // the pool's standalone links, always included
@@ -30,18 +37,19 @@ type Manager struct {
 
 // New returns the manager for pool, seeded from its cached links in store.
 // filter (nil for none) applies to subscription links after each
-// subscription's own filter.
-func New(pool string, subs []config.SubscriptionConfig, links []string, f *filter.Filter, store *Store) *Manager {
+// subscription's own filter. p parses its links, the cached ones too.
+func New(pool string, subs []config.SubscriptionConfig, links []string, f *filter.Filter, store *Store, p Parser) *Manager {
 	m := &Manager{
 		pool:       pool,
 		subs:       subs,
 		filter:     f,
 		store:      store,
 		client:     &http.Client{Timeout: 30 * time.Second},
-		extraLinks: link.ParseLinks(links),
+		parser:     p,
+		extraLinks: p.ParseLinks(links),
 	}
 	if raws, at, ok := store.Links(pool); ok {
-		m.links = m.keep(link.ParseLinks(raws))
+		m.links = m.keep(p.ParseLinks(raws))
 		slog.Info("loaded subscription cache", "pool", pool, "count", len(m.links), "age", time.Since(at).Round(time.Minute))
 	}
 	return m
@@ -156,7 +164,7 @@ func mergeWithExtra(extra, base []*link.ProxyLink) []*link.ProxyLink {
 }
 
 func (m *Manager) fetchOne(ctx context.Context, sub config.SubscriptionConfig) ([]*link.ProxyLink, error) {
-	links, err := FetchLinks(ctx, m.client, sub)
+	links, err := FetchLinks(ctx, m.client, sub, m.parser)
 	if err != nil {
 		return nil, err
 	}
@@ -176,9 +184,9 @@ func (m *Manager) fetchOne(ctx context.Context, sub config.SubscriptionConfig) (
 }
 
 // FetchLinks performs the HTTP GET for a subscription and decodes the body into
-// proxy links. It does not apply the subscription's filter or touch any cache,
+// proxy links with p. It does not apply the subscription's filter or touch any cache,
 // so callers (e.g. the interactive `use` TUI) see the full, unfiltered list.
-func FetchLinks(ctx context.Context, client *http.Client, sub config.SubscriptionConfig) ([]*link.ProxyLink, error) {
+func FetchLinks(ctx context.Context, client *http.Client, sub config.SubscriptionConfig, p Parser) ([]*link.ProxyLink, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sub.URL, nil)
 	if err != nil {
 		return nil, err
@@ -206,17 +214,17 @@ func FetchLinks(ctx context.Context, client *http.Client, sub config.Subscriptio
 		return nil, err
 	}
 
-	return decode(body), nil
+	return decode(body, p), nil
 }
 
-func decode(body []byte) []*link.ProxyLink {
+func decode(body []byte, p Parser) []*link.ProxyLink {
 	if decoded, err := looseBase64(strings.TrimSpace(string(body))); err == nil {
 		lines := splitLines(string(decoded))
-		if links := link.ParseLinks(lines); len(links) > 0 {
+		if links := p.ParseLinks(lines); len(links) > 0 {
 			return links
 		}
 	}
-	return link.ParseLinks(splitLines(string(body)))
+	return p.ParseLinks(splitLines(string(body)))
 }
 
 func splitLines(s string) []string {

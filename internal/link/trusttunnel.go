@@ -9,8 +9,8 @@ import (
 	"strings"
 )
 
-// TrustTunnelParams holds the TrustTunnel-specific fields of a tt:// deep link
-// that don't fit the generic ProxyLink/LinkParams shape.
+// TrustTunnelParams holds a tt:// deep link's fields beyond the endpoint and
+// its credentials' username.
 type TrustTunnelParams struct {
 	Hostname         string // TLS server name; also the verification name when CustomSNI is set
 	CustomSNI        string
@@ -45,16 +45,61 @@ const (
 	ttMaxVersion = 2
 )
 
-// parseTrustTunnel decodes a tt://?<base64url TLV> deep link (the legacy
-// tt://<payload> form without '?' is accepted too). A link may list several
-// server addresses; one ProxyLink is returned per address.
-func parseTrustTunnel(raw string) ([]*ProxyLink, error) {
-	body := strings.TrimPrefix(raw, "tt://")
+// ttEndpoint is one server address of a tt:// deep link.
+type ttEndpoint struct {
+	Host string
+	Port int
+	User string
+	Name string
+	TrustTunnelParams
+}
+
+// DecodeTrustTunnel decodes a tt:// deep link's body (after "tt://") into
+// one flat map per server address, for a link template: name (the link's
+// own, unless name, the #fragment, is set), username, address, port,
+// hostname, customSni, password, hasIPv6, skipVerification, certificate
+// (PEM), clientRandom, dnsUpstreams, upstreamProtocol, antiDpi, and raw: a
+// single-address link of its own when there are several, else "".
+func DecodeTrustTunnel(body, name string) ([]map[string]any, error) {
+	eps, err := decodeTrustTunnel(body)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, 0, len(eps))
+	for _, e := range eps {
+		if name != "" {
+			e.Name = name
+		}
+		raw := ""
+		if len(eps) > 1 {
+			// Each expanded address gets its own single-address link so a
+			// cache round-trip doesn't resurrect addresses a filter dropped.
+			raw = e.encode()
+		}
+		ups := make([]any, len(e.DNSUpstreams))
+		for i, u := range e.DNSUpstreams {
+			ups[i] = u
+		}
+		out = append(out, map[string]any{
+			"name": e.Name, "username": e.User, "address": e.Host, "port": e.Port,
+			"hostname": e.Hostname, "customSni": e.CustomSNI, "password": e.Password,
+			"hasIPv6": e.HasIPv6, "skipVerification": e.SkipVerify, "certificate": e.CertificatePEM,
+			"clientRandom": e.ClientRandom, "dnsUpstreams": ups,
+			"upstreamProtocol": e.UpstreamProtocol, "antiDpi": e.AntiDPI, "raw": raw,
+		})
+	}
+	return out, nil
+}
+
+// decodeTrustTunnel decodes a tt://?<base64url TLV> deep link's body (the
+// legacy tt://<payload> form without '?' is accepted too). A link may list
+// several server addresses; one endpoint is returned per address.
+func decodeTrustTunnel(body string) ([]ttEndpoint, error) {
 	body = strings.TrimPrefix(body, "?")
 	payload, err := base64.RawURLEncoding.DecodeString(body)
 	if err != nil {
 		// Padded or standard-alphabet payloads show up in the wild.
-		if payload, err = base64DecodeLoose(body); err != nil {
+		if payload, err = Base64DecodeLoose(body); err != nil {
 			return nil, fmt.Errorf("tt base64: %w", err)
 		}
 	}
@@ -160,42 +205,20 @@ func parseTrustTunnel(raw string) ([]*ProxyLink, error) {
 		return nil, fmt.Errorf("tt link missing password")
 	}
 
-	// Mirror the TLS-facing values into the generic params so filters and the
-	// `use` picker treat tt links like any other (sni=, security=, alpn=).
-	generic := LinkParams{Security: "tls", SNI: tt.Hostname, ALPN: "h2"}
-	if tt.CustomSNI != "" {
-		generic.SNI = tt.CustomSNI
-	}
-	if tt.UpstreamProtocol == "http3" {
-		generic.ALPN = "h3"
-	}
-
-	out := make([]*ProxyLink, 0, len(addresses))
+	out := make([]ttEndpoint, 0, len(addresses))
 	for _, addr := range addresses {
 		host, port, err := splitTTAddress(addr)
 		if err != nil {
 			return nil, err
 		}
-		params := *tt
-		out = append(out, &ProxyLink{
-			Protocol: "tt",
-			User:     username,
-			Host:     host,
-			Port:     port,
-			Name:     name,
-			Params:   generic,
-			TT:       &params,
-		})
+		out = append(out, ttEndpoint{Host: host, Port: port, User: username, Name: name, TrustTunnelParams: *tt})
 	}
 	return out, nil
 }
 
-// EncodeTrustTunnel renders l as a single-address tt://? deep link.
-func EncodeTrustTunnel(l *ProxyLink) string {
-	tt := l.TT
-	if tt == nil {
-		tt = &TrustTunnelParams{}
-	}
+// encode renders e as a single-address tt://? deep link.
+func (e ttEndpoint) encode() string {
+	tt := &e.TrustTunnelParams
 	var b []byte
 	str := func(tag uint64, v string) {
 		b = appendVarint(b, tag)
@@ -218,14 +241,14 @@ func EncodeTrustTunnel(l *ProxyLink) string {
 
 	num(ttTagVersion, ttMaxVersion)
 	str(ttTagHostname, tt.Hostname)
-	str(ttTagAddresses, net.JoinHostPort(l.Host, strconv.Itoa(l.Port)))
+	str(ttTagAddresses, net.JoinHostPort(e.Host, strconv.Itoa(e.Port)))
 	if tt.CustomSNI != "" {
 		str(ttTagCustomSNI, tt.CustomSNI)
 	}
 	if !tt.HasIPv6 {
 		boolean(ttTagHasIPv6, false)
 	}
-	str(ttTagUsername, l.User)
+	str(ttTagUsername, e.User)
 	str(ttTagPassword, tt.Password)
 	if tt.SkipVerify {
 		boolean(ttTagSkipVerification, true)
@@ -253,8 +276,8 @@ func EncodeTrustTunnel(l *ProxyLink) string {
 	if tt.ClientRandom != "" {
 		str(ttTagClientRandom, tt.ClientRandom)
 	}
-	if l.Name != "" {
-		str(ttTagName, l.Name)
+	if e.Name != "" {
+		str(ttTagName, e.Name)
 	}
 	if len(tt.DNSUpstreams) > 0 {
 		var list []byte

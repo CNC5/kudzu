@@ -1,8 +1,8 @@
 // Package cores is kudzu's catalog of proxy cores: Core/CoreConfig manifests
 // (the compiled-in defaults plus cores.files) and the executables they run.
 // No core is compiled into kudzu itself; a core is any binary whose
-// CoreConfig declares the outbound types kudzu's links map to and a SOCKS5
-// ingress kudzu can dial, or (a tunnel core) only brings up a TUN device that
+// CoreConfig declares the link schemes it parses (into its outbound types)
+// and a SOCKS5 ingress kudzu can dial, or (a tunnel core) only brings up a TUN device that
 // kudzu fronts with an ingress of its own.
 package cores
 
@@ -39,6 +39,9 @@ type Catalog struct {
 	manifests map[string]string
 	prefer    map[string]string
 	binaries  map[string]string
+	// schemes maps a link scheme to the links entry that parses it.
+	schemes   map[string]schemeRef
+	ambiguous map[string]error
 
 	// system caches the resolved executables of system cores.
 	mu     sync.Mutex
@@ -185,6 +188,7 @@ func Load(cfg config.CoresConfig) (*Catalog, error) {
 			return nil, fmt.Errorf("cores.binaries.%s: no such core", name)
 		}
 	}
+	c.resolveSchemes()
 	return c, nil
 }
 

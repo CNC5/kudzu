@@ -106,6 +106,26 @@ spec:
           password: {type: string, x-kudzu-secret: true}
       template: outbound/shadowsocks
 
+  # The link schemes xray takes: each template reads the link's URI and
+  # prints the outbound it names (see link.URI and cores.LinkSpec).
+  links:
+    vless:
+      outboundType: vless
+      template: link/vless
+      example: "vless://00000000-0000-4000-8000-000000000000@vless.example:443?security=reality&sni=www.example.com&pbk=KEY&sid=ab&type=tcp#Example"
+    vmess:
+      outboundType: vmess
+      template: link/vmess
+      example: "vmess://eyJ2IjoiMiIsInBzIjoiRXhhbXBsZSIsImFkZCI6InZtZXNzLmV4YW1wbGUiLCJwb3J0IjoiNDQzIiwiaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDAiLCJhaWQiOiIwIiwibmV0Ijoid3MiLCJwYXRoIjoiL3dzIiwiaG9zdCI6InZtZXNzLmV4YW1wbGUiLCJ0bHMiOiJ0bHMiLCJzbmkiOiJ2bWVzcy5leGFtcGxlIn0="
+    trojan:
+      outboundType: trojan
+      template: link/trojan
+      example: "trojan://password@trojan.example:443?security=tls&sni=trojan.example#Example"
+    ss:
+      outboundType: shadowsocks
+      template: link/ss
+      example: "ss://YWVzLTI1Ni1nY206c2VjcmV0@ss.example:8388#Example"
+
   routing: {template: route}
   ingress: {template: ingress/socks}
 
@@ -186,4 +206,112 @@ spec:
     {{- $ig := .Ingress -}}
     {"tag": {{quote $ig.Tag}}, "listen": {{quote $.Address}}, "port": {{$ig.Port}}, "protocol": "socks",
      "settings": {"auth": "password", "accounts": [{"user": {{quote $ig.User}}, "pass": {{quote $ig.Password}}}], "udp": true, "ip": {{quote $.Address}}}}
+    {{- end}}
+    {{- /* vless://id@host:port?type=&path=&host=&mode=&flow=&security=&sni=... */ -}}
+    {{- define "link/vless" -}}
+    user: {{toJson .URI.User}}
+    settings:
+      address: {{toJson .URI.Host}}
+      port: {{.URI.Port}}
+      id: {{toJson .URI.User}}
+      flow: {{toJson .URI.Q.flow}}
+    {{- template "link/stream" .URI.Q}}
+    {{- template "link/security" .URI.Q}}
+    {{- template "link/fields" .URI.Q}}
+    {{- end}}
+
+    {{- /* trojan://password@host:port?..., as vless without flow. */ -}}
+    {{- define "link/trojan" -}}
+    user: {{toJson .URI.User}}
+    settings:
+      address: {{toJson .URI.Host}}
+      port: {{.URI.Port}}
+      password: {{toJson .URI.User}}
+    {{- template "link/stream" .URI.Q}}
+    {{- template "link/security" .URI.Q}}
+    {{- template "link/fields" .URI.Q}}
+    {{- end}}
+
+    {{- /* The transport settings of a link's query (indented into settings). */ -}}
+    {{- define "link/stream"}}
+      network: {{toJson .type}}
+      path: {{toJson .path}}
+      host: {{toJson .host}}
+      mode: {{toJson .mode}}
+    {{- end}}
+
+    {{- /* Filters match the query's own security, sni and alpn, even when
+        the link dials no security. */ -}}
+    {{- define "link/fields"}}
+    fields:
+      security: {{toJson .security}}
+      sni: {{toJson .sni}}
+      alpn: {{toJson .alpn}}
+    {{- end}}
+
+    {{- /* The security a link's query names: tls or reality (anything else is none). */ -}}
+    {{- define "link/security"}}
+    {{- if or (eq .security "tls") (eq .security "reality")}}
+    security: {{.security}}
+    securitySettings:
+      serverName: {{toJson .sni}}
+      fingerprint: {{toJson .fp}}
+    {{- if eq .security "tls"}}
+      alpn: {{if .alpn}}{{toJson (split "," .alpn)}}{{else}}null{{end}}
+    {{- else}}
+      publicKey: {{toJson .pbk}}
+      shortId: {{toJson .sid}}
+    {{- end}}
+    {{- end}}
+    {{- end}}
+
+    {{- /* vmess://base64(JSON): port and aid are numbers or strings in the wild. */ -}}
+    {{- define "link/vmess" -}}
+    {{- $v := .URI.Body | b64decode | fromJson -}}
+    name: {{toJson (default (str $v.ps) .URI.Name)}}
+    user: {{toJson (str $v.id)}}
+    settings:
+      address: {{toJson (str $v.add)}}
+      port: {{atoi $v.port}}
+      id: {{toJson (str $v.id)}}
+      alterId: {{atoi $v.aid}}
+      network: {{toJson (str $v.net)}}
+      path: {{toJson (str $v.path)}}
+      host: {{toJson (str $v.host)}}
+    {{- if eq (str $v.tls) "tls"}}
+    security: tls
+    securitySettings:
+      serverName: {{toJson (str $v.sni)}}
+      fingerprint: {{toJson (str $v.fp)}}
+      alpn: {{with str $v.alpn}}{{toJson (split "," .)}}{{else}}null{{end}}
+    {{- end}}
+    fields:
+      security: {{if eq (str $v.tls) "tls"}}tls{{else}}""{{end}}
+      sni: {{toJson (str $v.sni)}}
+      alpn: {{toJson (str $v.alpn)}}
+    {{- end}}
+
+    {{- /* ss://base64(method:password)@host:port (SIP002; the userinfo may also
+        be plain), or the legacy ss://base64(method:password@host:port). */ -}}
+    {{- define "link/ss" -}}
+    {{- $u := .URI -}}
+    {{- if contains "@" $u.Body -}}
+    {{- $cred := b64decodeOr $u.User $u.User -}}
+    {{- if $u.Password}}{{$cred = printf "%s:%s" $u.User $u.Password}}{{end -}}
+    {{- $mp := cut ":" $cred -}}
+    user: {{toJson (index $mp 1)}}
+    settings:
+      address: {{toJson $u.Host}}
+      port: {{$u.Port}}
+      method: {{toJson (index $mp 0)}}
+      password: {{toJson (index $mp 1)}}
+    {{- else -}}
+    {{- $v := parseURI (printf "ss://%s" (b64decode $u.Body)) -}}
+    user: {{toJson $v.Password}}
+    settings:
+      address: {{toJson $v.Host}}
+      port: {{$v.Port}}
+      method: {{toJson $v.User}}
+      password: {{toJson $v.Password}}
+    {{- end}}
     {{- end}}

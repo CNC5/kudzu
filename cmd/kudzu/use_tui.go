@@ -22,8 +22,8 @@ import (
 // runUseTUI fetches the subscription and drives the interactive affinity picker.
 // It returns the chosen filter (nil = keep all links) and whether the user
 // confirmed writing the config.
-func runUseTUI(sub config.SubscriptionConfig) (*filter.Filter, bool, error) {
-	m := newUseModel(sub)
+func runUseTUI(sub config.SubscriptionConfig, parser subscription.Parser) (*filter.Filter, bool, error) {
+	m := newUseModel(sub, parser)
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	final, err := p.Run()
 	if err != nil {
@@ -69,6 +69,7 @@ type fetchedMsg struct {
 type useModel struct {
 	sub    config.SubscriptionConfig
 	client *http.Client
+	parser subscription.Parser
 
 	state   useState
 	spinner spinner.Model
@@ -100,7 +101,7 @@ type useModel struct {
 	confirmed bool
 }
 
-func newUseModel(sub config.SubscriptionConfig) useModel {
+func newUseModel(sub config.SubscriptionConfig, p subscription.Parser) useModel {
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
 
@@ -113,6 +114,7 @@ func newUseModel(sub config.SubscriptionConfig) useModel {
 	return useModel{
 		sub:        sub,
 		client:     &http.Client{Timeout: 30 * time.Second},
+		parser:     p,
 		state:      stateFetching,
 		spinner:    sp,
 		selected:   map[int]bool{},
@@ -143,11 +145,11 @@ func (m useModel) Init() tea.Cmd {
 
 func (m useModel) fetch() tea.Cmd {
 	sub := m.sub
-	client := m.client
+	client, parser := m.client, m.parser
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		links, err := subscription.FetchLinks(ctx, client, sub)
+		links, err := subscription.FetchLinks(ctx, client, sub, parser)
 		return fetchedMsg{links: links, err: err}
 	}
 }
@@ -420,12 +422,12 @@ func (m useModel) linkLabel(l *link.ProxyLink) string {
 		fmt.Sprintf("port=%d", l.Port),
 	}
 	for _, kv := range []struct{ k, v string }{
-		{"network", l.Params.Network},
-		{"security", l.Params.Security},
-		{"sni", l.Params.SNI},
-		{"flow", l.Params.Flow},
-		{"alpn", l.Params.ALPN},
-		{"path", l.Params.Path},
+		{"network", l.Field("network")},
+		{"security", l.Field("security")},
+		{"sni", l.Field("sni")},
+		{"flow", l.Field("flow")},
+		{"alpn", l.Field("alpn")},
+		{"path", l.Field("path")},
 	} {
 		if kv.v != "" {
 			fields = append(fields, kv.k+"="+kv.v)

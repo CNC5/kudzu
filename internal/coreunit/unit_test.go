@@ -161,9 +161,7 @@ func TestUnitServesThroughRouter(t *testing.T) {
 		t.Fatal(err)
 	}
 	port := echo(t)
-	l, _ := link.ParseLink(fmt.Sprintf("vless://u@127.0.0.1:%d", port))
-	ob, _ := l.Outbound()
-	p, err := cat.Place(ob)
+	p, err := cat.Place(&link.Outbound{Type: "vless", Settings: map[string]any{"address": "127.0.0.1", "port": int(port), "id": "u"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,9 +220,7 @@ func TestStartFailsWhenCoreExits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l, _ := link.ParseLink("vless://u@127.0.0.1:1")
-	ob, _ := l.Outbound()
-	p, _ := cat.Place(ob)
+	p, _ := cat.Place(&link.Outbound{Type: "vless", Settings: map[string]any{"address": "127.0.0.1", "port": 1, "id": "u"}})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if _, err := Start(ctx, Spec{Name: "hop-0", Placed: p, Binary: "/bin/false", RuntimeDir: t.TempDir(), Key: []byte("k")}); err == nil {

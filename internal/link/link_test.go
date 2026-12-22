@@ -2,39 +2,44 @@ package link
 
 import "testing"
 
-func TestParseLinkSchemes(t *testing.T) {
-	cases := []struct {
-		raw                      string
-		protocol, host, user, nm string
-		port                     int
-	}{
-		{"vless://uuid-1@a.example.com:443?security=reality&sni=x.com&pbk=KEY#Alpha", "vless", "a.example.com", "uuid-1", "Alpha", 443},
-		{"trojan://pw@b.example.com:8443?security=tls#Beta", "trojan", "b.example.com", "pw", "Beta", 8443},
-		{"ss://YWVzLTI1Ni1nY206c2VjcmV0@c.example.com:8388#Gamma", "ss", "c.example.com", "secret", "Gamma", 8388},
+func TestParseURI(t *testing.T) {
+	u, ok := ParseURI(" vless://id:pw@[2001:db8::1]:443/p?type=ws&port=1&port=2#My%20Name ")
+	if !ok || u.Scheme != "vless" || u.User != "id" || u.Password != "pw" || u.Host != "2001:db8::1" || u.Port != 443 || !u.HasPort ||
+		u.Path != "/p" || u.Q["type"] != "ws" || len(u.Query["port"]) != 2 || u.Name != "My Name" ||
+		u.Body != "id:pw@[2001:db8::1]:443/p?type=ws&port=1&port=2" || u.Raw != "vless://id:pw@[2001:db8::1]:443/p?type=ws&port=1&port=2#My%20Name" {
+		t.Fatalf("uri = %+v", u)
 	}
-	for _, c := range cases {
-		l, err := ParseLink(c.raw)
-		if err != nil {
-			t.Errorf("%s: %v", c.raw, err)
-			continue
-		}
-		if l.Protocol != c.protocol || l.Host != c.host || l.User != c.user || l.Name != c.nm || l.Port != c.port || l.Raw != c.raw {
-			t.Errorf("%s: unexpected %+v", c.raw, l)
-		}
+	// Not a URL: the body is still there for a template to decode.
+	u, ok = ParseURI("vmess://a b%zz#n")
+	if !ok || u.Body != "a b%zz" || u.Host != "" || u.Name != "n" {
+		t.Fatalf("uri = %+v", u)
 	}
-	if _, err := ParseLink("socks://x@y:1"); err == nil {
-		t.Error("unsupported scheme: expected error")
+	if _, ok := ParseURI("no scheme"); ok {
+		t.Fatal("a link without a scheme must not parse")
 	}
 }
 
 func TestKey(t *testing.T) {
-	a, _ := ParseLink("trojan://pw@b.example.com:8443#One")
-	b, _ := ParseLink("trojan://pw@b.example.com:8443?security=tls#Two")
-	c, _ := ParseLink("trojan://other@b.example.com:8443")
+	a := &ProxyLink{Protocol: "trojan", User: "pw", Host: "b.example.com", Port: 8443, Name: "One"}
+	b := &ProxyLink{Protocol: "trojan", User: "pw", Host: "b.example.com", Port: 8443, Name: "Two"}
+	c := &ProxyLink{Protocol: "trojan", User: "other", Host: "b.example.com", Port: 8443}
 	if a.Key() != b.Key() {
 		t.Errorf("same endpoint+creds should share a key: %q vs %q", a.Key(), b.Key())
 	}
 	if a.Key() == c.Key() {
 		t.Error("different credentials should not share a key")
+	}
+}
+
+func TestField(t *testing.T) {
+	l := &ProxyLink{Outbound: &Outbound{
+		Settings:         map[string]any{"network": "ws", "path": "/x"},
+		Security:         "tls",
+		SecuritySettings: map[string]any{"serverName": "s.example", "alpn": []any{"h2", "http/1.1"}},
+	}, Fields: map[string]string{"flow": "own"}}
+	for k, want := range map[string]string{"network": "ws", "path": "/x", "security": "tls", "sni": "s.example", "alpn": "h2,http/1.1", "flow": "own"} {
+		if got := l.Field(k); got != want {
+			t.Errorf("%s = %q, want %q", k, got, want)
+		}
 	}
 }

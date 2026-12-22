@@ -47,6 +47,14 @@ spec:
           antiDpi: {type: boolean, default: false}
       template: outbound/tt
 
+  # tt:// deep links (TLV, decoded by ttDecode); one listing several
+  # addresses is one link per address.
+  links:
+    tt:
+      outboundType: tt
+      template: link/tt
+      example: "tt://?AAECAQp0dC5leGFtcGxlAg8yMDMuMC4xMTMuMTo0NDMFBWFsaWNlBgZzZWNyZXQ"
+
   # The client's SOCKS5 listener takes one username/password. It carries no
   # routing of its own: every flow goes to the endpoint.
   routing: {template: route}
@@ -94,4 +102,30 @@ spec:
     address = {{quote (joinHostPort $.Address $ig.Port)}}
     username = {{quote $ig.User}}
     password = {{quote $ig.Password}}
+    {{- end}}
+    {{- define "link/tt" -}}
+    {{- range ttDecode .URI.Body .URI.Name}}
+    - name: {{toJson .name}}
+      user: {{toJson .username}}
+      raw: {{toJson .raw}}
+      # Filters see a tt link's TLS like any other link's.
+      fields:
+        security: tls
+        sni: {{toJson (default .hostname .customSni)}}
+        alpn: {{if eq .upstreamProtocol "http3"}}h3{{else}}h2{{end}}
+      settings:
+        address: {{toJson .address}}
+        port: {{.port}}
+        hostname: {{toJson .hostname}}
+        customSni: {{toJson .customSni}}
+        username: {{toJson .username}}
+        password: {{toJson .password}}
+        hasIPv6: {{.hasIPv6}}
+        skipVerification: {{.skipVerification}}
+        certificate: {{toJson .certificate}}
+        clientRandom: {{toJson .clientRandom}}
+        dnsUpstreams: {{toJson .dnsUpstreams}}
+        upstreamProtocol: {{toJson .upstreamProtocol}}
+        antiDpi: {{.antiDpi}}
+    {{- end}}
     {{- end}}

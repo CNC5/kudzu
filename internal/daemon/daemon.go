@@ -619,13 +619,13 @@ func (d *Daemon) applyReload(ctx context.Context, newCfg *config.Config) {
 	d.reconcileBridges(ctx)
 
 	coresChanged := !reflect.DeepEqual(old.Cores, newCfg.Cores)
-	defs, changed := d.buildPools(newCfg)
 	if coresChanged {
-		// Every link re-places on the new catalog.
-		for name := range d.pools {
-			d.repool(name)
-		}
+		// The catalog parses the links: every pool re-parses (its cache and
+		// standalone links now, its subscriptions on the refresh below) and
+		// re-places on the new one.
+		d.pools = map[string]*pool{}
 	}
+	defs, changed := d.buildPools(newCfg)
 	d.applyChains(ctx, defs, changed, coresChanged)
 	for name := range changed {
 		d.requestRefresh(name)

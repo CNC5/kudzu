@@ -43,6 +43,16 @@ spec:
           password: {type: string, x-kudzu-secret: true}
       template: outbound/openvpn
 
+  # openvpn://[user:pass@][host:port]?proto=&profile=<base64url profile>.
+  # openvpnDecode sanitizes the profile (a directive whitelist: a profile
+  # from a subscription must not run commands or read files); without a host
+  # every remote of the profile is a link.
+  links:
+    openvpn:
+      outboundType: openvpn
+      template: link/openvpn
+      example: "openvpn://alice:secret@vpn.example:1194?proto=udp&profile=Y2lwaGVyIEFFUy0yNTYtR0NNCg"
+
   templates: |
     {{- define "document" -}}
     {{.Fragments.Outbounds}}
@@ -71,4 +81,17 @@ spec:
     </auth-user-pass>
     {{- end}}
     verb 3
+    {{- end}}
+    {{- define "link/openvpn" -}}
+    {{- range openvpnDecode .URI.Body .URI.Name}}
+    - user: {{toJson .username}}
+      raw: {{toJson .raw}}
+      settings:
+        address: {{toJson .address}}
+        port: {{.port}}
+        proto: {{toJson .proto}}
+        profile: {{toJson .profile}}
+        username: {{toJson .username}}
+        password: {{toJson .password}}
+    {{- end}}
     {{- end}}

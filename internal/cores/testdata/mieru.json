@@ -1,0 +1,40 @@
+{
+  "profiles": [
+    {
+      "profileName": "kudzu",
+      "user": {
+        "name": "alice",
+        "password": "s\"cret"
+      },
+      "servers": [
+        {
+          "domainName": "mita.example",
+          "portBindings": [
+            {
+              "port": 9998,
+              "protocol": "UDP"
+            }
+          ]
+        }
+      ],
+      "mtu": 1400,
+      "multiplexing": {
+        "level": "MULTIPLEXING_HIGH"
+      },
+      "handshakeMode": "HANDSHAKE_NO_WAIT"
+    }
+  ],
+  "activeProfile": "kudzu",
+  "socks5Port": 40001,
+  "socks5ListenLAN": false,
+  "socks5Authentication": [
+    {
+      "user": "kudzu",
+      "password": "pw"
+    }
+  ],
+  "loggingLevel": "WARN",
+  "advancedSettings": {
+    "noCheckUpdate": true
+  }
+}

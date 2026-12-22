@@ -1,0 +1,128 @@
+# A mieru core for kudzu: the mieru client (github.com/enfein/mieru) hosting
+# the `mieru` outbound type, parsed from mierus:// share links. Not built in;
+# add it with
+#
+#   spec:
+#     cores:
+#       files: [/etc/kudzu/cores/mieru.yaml]
+#
+# kudzu downloads the pinned release on first use (or `kudzu bundle build
+# --core-file` packs it into kudzu-bundled), runs `mieru run` in the
+# foreground with MIERU_CONFIG_JSON_FILE pointing at the rendered JSON
+# config (nothing is written to ~/.config/mieru), and dials the client's
+# SOCKS5 listener with the unit's username/password.
+#
+# A hop dials one port binding: a mierus:// link names one server and one or
+# more port/protocol pairs, and the template takes the first pair (the first
+# port of a range). kudzu relays exactly one port to a chained hop, so put
+# the binding you want first. A link's traffic-pattern is not carried over:
+# the JSON config takes it as an object, the link as base64 protobuf.
+apiVersion: kudzu/v1
+kind: Core
+metadata: {name: mieru}
+spec:
+  version: 3.41.0
+  platforms:
+    # Pinned from the release's .sha256.txt files. A version bump must update
+    # these too, or drop them to rely on the digest file alone.
+    linux/amd64: {arch: amd64, sha256: 744e1c0806eb6c44f2ec9ff004dd4b51ddd5da67e0b77099595d4bf4599095d3}
+    linux/arm64: {arch: arm64, sha256: 7c959a3a095cecf6caeb77914a097654367e03ad74997de6fad2820675bbcc9a}
+  source:
+    url: "https://github.com/enfein/mieru/releases/download/v{{.Version}}/mieru_{{.Version}}_linux_{{.Arch}}.tar.gz"
+    digest: {url: "{{.URL}}.sha256.txt", format: sha256sum}
+    archive: {format: tar.gz, member: mieru}
+  boot:
+    args: [run]
+    # With this set, `mieru run` reads the JSON file instead of its protobuf
+    # store and logs to stdout, which kudzu forwards.
+    env: {MIERU_CONFIG_JSON_FILE: "{{.Paths.ConfigPath}}"}
+    config: {file: client.json, format: json}
+---
+apiVersion: kudzu/v1
+kind: CoreConfig
+metadata: {name: mieru}
+spec:
+  core: mieru
+  # mita servers from 3.41 refuse clients up to 3.30.1.
+  coreVersions: ">=3.31"
+
+  outboundTypes:
+    mieru:
+      description: A mieru (mita) server, on one of its port bindings.
+      settingsSchema:
+        type: object
+        required: [address, port, username, password]
+        properties:
+          address: {type: string, minLength: 1, x-kudzu-role: dialAddress}
+          port: {type: integer, minimum: 1, maximum: 65535, x-kudzu-role: dialPort}
+          protocol: {type: string, enum: [TCP, UDP], default: TCP, description: The port binding's transport.}
+          username: {type: string, minLength: 1}
+          password: {type: string, minLength: 1, x-kudzu-secret: true}
+          mtu: {type: integer, minimum: 1280, maximum: 1400, description: "UDP only; must match the server's."}
+          multiplexing: {type: string, enum: [MULTIPLEXING_OFF, MULTIPLEXING_LOW, MULTIPLEXING_MIDDLE, MULTIPLEXING_HIGH]}
+          handshakeMode: {type: string, enum: [HANDSHAKE_STANDARD, HANDSHAKE_NO_WAIT]}
+      template: outbound/mieru
+
+  # mierus://user:password@server?profile=&port=&protocol=[&port=&protocol=...]
+  #   [&mtu=&multiplexing=&handshake-mode=], as `mieru export config simple`
+  # prints it.
+  links:
+    mierus:
+      outboundType: mieru
+      template: link/mierus
+      example: "mierus://alice:secret@203.0.113.1?profile=default&port=6666&protocol=TCP&port=9998-9999&protocol=UDP#Example"
+
+  # The client's SOCKS5 listener carries no routing of its own: every flow
+  # goes to the active profile.
+  routing: {template: route}
+  ingress: {template: ingress/socks}
+
+  templates: |
+    {{- /* rpcPort is left out (0): `mieru run` then serves no RPC, which
+        only `mieru start`/`status` use, so the unit needs no second port. */ -}}
+    {{- define "document" -}}
+    {
+      "profiles": [{{.Fragments.Outbounds}}],
+      "activeProfile": "kudzu",
+      {{.Fragments.Ingress}},
+      "loggingLevel": "WARN",
+      "advancedSettings": {"noCheckUpdate": true}
+    }
+    {{- end}}
+
+    {{- define "outbound/mieru" -}}
+    {{- $ob := .Outbound -}}{{- $s := $ob.Settings -}}
+    {"profileName": "kudzu",
+     "user": {"name": {{quote $s.username}}, "password": {{quote $s.password}}},
+     "servers": [{ {{- if isIP $ob.DialAddress}}"ipAddress"{{else}}"domainName"{{end}}: {{quote $ob.DialAddress}},
+       "portBindings": [{"port": {{$ob.DialPort}}, "protocol": {{quote $s.protocol}}}]}]
+     {{- with $s.mtu}}, "mtu": {{.}}{{end}}
+     {{- with $s.multiplexing}}, "multiplexing": {"level": {{quote .}}}{{end}}
+     {{- with $s.handshakeMode}}, "handshakeMode": {{quote .}}{{end}}}
+    {{- end}}
+
+    {{- define "route" -}}{{- end}}
+
+    {{- define "ingress/socks" -}}
+    "socks5Port": {{.Ingress.Port}},
+    "socks5ListenLAN": false,
+    "socks5Authentication": [{"user": {{quote .Ingress.User}}, "password": {{quote .Ingress.Password}}}]
+    {{- end}}
+
+    {{- define "link/mierus" -}}
+    {{- $u := .URI -}}
+    {{- $ports := index $u.Query "port" -}}
+    {{- $protos := index $u.Query "protocol" -}}
+    {{- if not $ports}}{{fail "mierus link without a port"}}{{end -}}
+    {{- if ne (len $ports) (len $protos)}}{{fail "mierus link: every port needs its protocol"}}{{end -}}
+    user: {{toJson $u.User}}
+    settings:
+      address: {{toJson $u.Host}}
+      port: {{index (index $ports 0 | split "-") 0 | atoi}}
+      protocol: {{toJson (index $protos 0)}}
+      username: {{toJson $u.User}}
+      password: {{toJson $u.Password}}
+      mtu: {{with $u.Q.mtu}}{{atoi .}}{{else}}null{{end}}
+      multiplexing: {{toJson $u.Q.multiplexing}}
+      handshakeMode: {{toJson (index $u.Q "handshake-mode")}}
+    {{- end}}

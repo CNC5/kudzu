@@ -19,6 +19,7 @@ import (
 
 	"kudzu/internal/config"
 	"kudzu/internal/control"
+	"kudzu/internal/cores"
 	"kudzu/internal/filter"
 	"kudzu/internal/link"
 )
@@ -68,6 +69,11 @@ type configEditor struct {
 	raw    string
 	rawErr error
 
+	// cat parses links, from the file's cores (catKey); the built-in ones
+	// when those do not load.
+	cat    *cores.Catalog
+	catKey string
+
 	subs    []config.SubscriptionConfig
 	links   []string
 	pools   map[string]config.PoolConfig
@@ -103,6 +109,38 @@ func (c *configEditor) load(m *Model) tea.Cmd {
 	}
 }
 
+// loadCatalog loads the catalog of text's cores, unless it is the one
+// loaded already.
+func (c *configEditor) loadCatalog(text string) {
+	var cc config.CoresConfig
+	if cfg, err := config.Parse([]byte(text)); err == nil {
+		cc = cfg.Cores
+	}
+	key := fmt.Sprintf("%+v", cc)
+	if c.cat != nil && key == c.catKey {
+		return
+	}
+	cat, err := cores.Load(cc)
+	if err != nil {
+		cat, err = cores.Load(config.CoresConfig{})
+	}
+	if err == nil {
+		c.cat, c.catKey = cat, key
+	}
+}
+
+// parseLink parses raw with the file's cores.
+func (c *configEditor) parseLink(raw string) (*link.ProxyLink, error) {
+	if c.cat == nil {
+		return nil, errors.New("no core catalog to parse links with")
+	}
+	ls, err := c.cat.ParseLink(raw)
+	if err != nil {
+		return nil, err
+	}
+	return ls[0], nil
+}
+
 // open starts editing text (the daemon's file, or $EDITOR's output).
 func (c *configEditor) open(text string) error {
 	ed, err := config.ParseEditable([]byte(text))
@@ -120,6 +158,7 @@ func (c *configEditor) open(text string) error {
 		}
 	}
 	c.base, c.raw, c.rawErr = text, "", nil
+	c.loadCatalog(text)
 	c.subs, c.links, c.pools, c.chains = subs, links, pools, chains
 	c.listeners, c.implicit = listeners, listeners == nil
 	if c.implicit {
@@ -638,7 +677,7 @@ func (c *configEditor) poolForm(title, name string) {
 		}
 		links := strings.Fields(v[2])
 		for _, l := range links {
-			if _, err := link.ParseLink(l); err != nil {
+			if _, err := c.parseLink(l); err != nil {
 				return fmt.Errorf("links: %w", err)
 			}
 		}
@@ -678,7 +717,7 @@ func (c *configEditor) add(m *Model) {
 			return
 		}
 		c.form = newForm("new link", []field{{"link", "", "vless://… trojan://… ss://… tt://…"}}, func(v []string) error {
-			if _, err := link.ParseLink(v[0]); err != nil {
+			if _, err := c.parseLink(v[0]); err != nil {
 				return err
 			}
 			if slices.Contains(c.links, v[0]) {
@@ -721,7 +760,7 @@ func (c *configEditor) editItem(m *Model) {
 		c.subForm("edit subscription", i)
 	case paneLinks:
 		c.form = newForm("edit link", []field{{"link", c.links[i], ""}}, func(v []string) error {
-			if _, err := link.ParseLink(v[0]); err != nil {
+			if _, err := c.parseLink(v[0]); err != nil {
 				return err
 			}
 			c.links[i] = v[0]
@@ -892,7 +931,7 @@ func (c *configEditor) view(m *Model) string {
 		}
 		for _, l := range c.links {
 			label := l
-			if pl, err := link.ParseLink(l); err == nil {
+			if pl, err := c.parseLink(l); err == nil {
 				label = pad(pl.Name, 24) + " " + dimStyle.Render(fmt.Sprintf("%s %s:%d", pl.Protocol, pl.Host, pl.Port))
 			}
 			rows = append(rows, label)

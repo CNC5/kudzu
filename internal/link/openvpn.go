@@ -11,16 +11,6 @@ import (
 	"strings"
 )
 
-// OpenVPNParams holds an openvpn:// link's fields beyond the endpoint.
-type OpenVPNParams struct {
-	// Proto is udp or tcp.
-	Proto string
-	// Profile is the sanitized client profile: crypto and timing options
-	// and inline keys only.
-	Profile  string
-	Password string
-}
-
 // openvpnDefaultPort is OpenVPN's registered port.
 const openvpnDefaultPort = 1194
 
@@ -195,10 +185,45 @@ func openvpnProto(p string) string {
 	return "udp"
 }
 
-// parseOpenVPN decodes openvpn://[user:pass@][host:port]?proto=&profile=
+// openvpnServer is one server of an openvpn:// link.
+type openvpnServer struct {
+	Host           string
+	Port           int
+	Proto          string
+	User, Password string
+	Profile        string
+}
+
+// DecodeOpenVPN decodes an openvpn:// link's body (after "openvpn://") into
+// one flat map per server, for a link template: username, password,
+// address, port, proto, profile (sanitized by SanitizeOpenVPN), and raw: a
+// link naming that one server (and name, the #fragment) when there are
+// several, else "".
+func DecodeOpenVPN(body, name string) ([]map[string]any, error) {
+	servers, err := decodeOpenVPN("openvpn://" + body)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, 0, len(servers))
+	for _, s := range servers {
+		raw := ""
+		if len(servers) > 1 {
+			// One server per raw, so a cache round-trip doesn't resurrect
+			// servers a filter dropped.
+			raw = s.encode(name)
+		}
+		out = append(out, map[string]any{
+			"username": s.User, "password": s.Password, "address": s.Host, "port": s.Port,
+			"proto": s.Proto, "profile": s.Profile, "raw": raw,
+		})
+	}
+	return out, nil
+}
+
+// decodeOpenVPN decodes openvpn://[user:pass@][host:port]?proto=&profile=
 // (profile: a base64url client profile). Without a host every remote of
-// the profile becomes a link of its own.
-func parseOpenVPN(raw string) ([]*ProxyLink, error) {
+// the profile becomes a server of its own.
+func decodeOpenVPN(raw string) ([]openvpnServer, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return nil, fmt.Errorf("parse url: %w", err)
@@ -210,7 +235,7 @@ func parseOpenVPN(raw string) ([]*ProxyLink, error) {
 	}
 	prof, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(enc, "="))
 	if err != nil {
-		if prof, err = base64DecodeLoose(enc); err != nil {
+		if prof, err = Base64DecodeLoose(enc); err != nil {
 			return nil, fmt.Errorf("openvpn profile base64: %w", err)
 		}
 	}
@@ -255,38 +280,32 @@ func parseOpenVPN(raw string) ([]*ProxyLink, error) {
 	if len(remotes) == 0 {
 		return nil, errors.New("openvpn link names no server, and its profile no remote")
 	}
-	var out []*ProxyLink
+	var out []openvpnServer
 	for _, r := range remotes {
-		out = append(out, &ProxyLink{
-			Protocol: "openvpn",
-			User:     user,
-			Host:     r.host,
-			Port:     r.port,
-			OpenVPN:  &OpenVPNParams{Proto: r.proto, Profile: sp.text, Password: password},
-		})
+		out = append(out, openvpnServer{Host: r.host, Port: r.port, Proto: r.proto, User: user, Password: password, Profile: sp.text})
 	}
 	return out, nil
 }
 
-// EncodeOpenVPN writes l as an openvpn:// link naming its one server.
-func EncodeOpenVPN(l *ProxyLink) string {
-	u := url.URL{Scheme: "openvpn", Host: net.JoinHostPort(l.Host, strconv.Itoa(l.Port)), Path: "/"}
-	if l.User != "" {
-		if l.OpenVPN.Password != "" {
-			u.User = url.UserPassword(l.User, l.OpenVPN.Password)
+// encode writes s as an openvpn:// link named name.
+func (s openvpnServer) encode(name string) string {
+	u := url.URL{Scheme: "openvpn", Host: net.JoinHostPort(s.Host, strconv.Itoa(s.Port)), Path: "/"}
+	if s.User != "" {
+		if s.Password != "" {
+			u.User = url.UserPassword(s.User, s.Password)
 		} else {
-			u.User = url.User(l.User)
+			u.User = url.User(s.User)
 		}
 	}
 	q := url.Values{}
-	q.Set("proto", l.OpenVPN.Proto)
-	q.Set("profile", base64.RawURLEncoding.EncodeToString([]byte(l.OpenVPN.Profile)))
+	q.Set("proto", s.Proto)
+	q.Set("profile", base64.RawURLEncoding.EncodeToString([]byte(s.Profile)))
 	u.RawQuery = q.Encode()
-	s := u.String()
-	if l.Name != "" {
-		s += "#" + url.PathEscape(l.Name)
+	out := u.String()
+	if name != "" {
+		out += "#" + url.PathEscape(name)
 	}
-	return s
+	return out
 }
 
 // OpenVPNFromProfile turns a client profile into openvpn:// links, one per
@@ -298,14 +317,13 @@ func OpenVPNFromProfile(profile, user, password, name string) ([]string, error) 
 		u.User = url.UserPassword(user, password)
 	}
 	u.RawQuery = url.Values{"profile": {base64.RawURLEncoding.EncodeToString([]byte(profile))}}.Encode()
-	links, err := parseOpenVPN(u.String())
+	servers, err := decodeOpenVPN(u.String())
 	if err != nil {
 		return nil, err
 	}
 	var out []string
-	for _, l := range links {
-		l.Name = name
-		out = append(out, EncodeOpenVPN(l))
+	for _, s := range servers {
+		out = append(out, s.encode(name))
 	}
 	return out, nil
 }

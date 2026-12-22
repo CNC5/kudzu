@@ -75,14 +75,6 @@ func runTest(rawLinks []string, configPath, testURL string, timeout time.Duratio
 		return 1
 	}
 
-	var chain []*link.ProxyLink
-	for _, raw := range rawLinks {
-		l, err := link.ParseLink(raw)
-		if err != nil {
-			return fail("parse link: %v", err)
-		}
-		chain = append(chain, l)
-	}
 	if u, err := url.Parse(testURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return fail("--url must be an http(s) URL: %q", testURL)
 	}
@@ -107,6 +99,14 @@ func runTest(rawLinks []string, configPath, testURL string, timeout time.Duratio
 	if err != nil {
 		return fail("cores: %v", err)
 	}
+	var chain []*link.ProxyLink
+	for _, raw := range rawLinks {
+		ls, err := cat.ParseLink(raw)
+		if err != nil {
+			return fail("parse link: %v", err)
+		}
+		chain = append(chain, ls[0])
+	}
 	dataDir, _ := filepath.Abs(cfg.DataDir)
 	runtimeDir, err := os.MkdirTemp("", "kudzu-test-")
 	if err != nil {
@@ -120,11 +120,7 @@ func runTest(rawLinks []string, configPath, testURL string, timeout time.Duratio
 	defer r.Close()
 	for i, l := range chain {
 		fmt.Printf("hop %d   %s\n", i, describeLink(l))
-		ob, err := l.Outbound()
-		if err != nil {
-			return fail("hop %d: %v", i, err)
-		}
-		placed, err := cat.Place(ob)
+		placed, err := cat.Place(l.Outbound)
 		if err != nil {
 			return fail("hop %d: %v", i, err)
 		}

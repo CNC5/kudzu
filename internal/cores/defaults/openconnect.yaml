@@ -45,6 +45,15 @@ spec:
           serverCert: {type: string, description: "A server certificate pin (sha256:...) to accept instead of CA verification."}
       template: outbound/openconnect
 
+  # openconnect://[user:pass@]host[:port][/path]?protocol=&group=&servercert=&address=
+  # (oc:// alike); address= dials elsewhere than the server's name.
+  links:
+    openconnect:
+      outboundType: openconnect
+      aliases: [oc]
+      template: link/openconnect
+      example: "openconnect://alice:secret@vpn.example/staff?group=eng#Example"
+
   # The server URL goes on the command line, the password on stdin.
   launch: {args: launch/args, stdin: launch/stdin}
 
@@ -82,4 +91,19 @@ spec:
     {{- define "launch/stdin" -}}
     {{- with .Outbound.Settings.password}}{{str .}}
     {{end}}
+    {{- end}}
+    {{- define "link/openconnect" -}}
+    {{- $u := .URI -}}
+    {{- if not $u.Host}}{{fail "openconnect link without a server"}}{{end -}}
+    user: {{toJson $u.User}}
+    settings:
+      address: {{toJson (default $u.Host $u.Q.address)}}
+      port: {{if $u.HasPort}}{{$u.Port}}{{else}}443{{end}}
+      hostname: {{toJson $u.Host}}
+      path: {{toJson (trim "/" $u.Path)}}
+      protocol: {{toJson $u.Q.protocol}}
+      group: {{toJson $u.Q.group}}
+      serverCert: {{toJson $u.Q.servercert}}
+      username: {{toJson $u.User}}
+      password: {{toJson $u.Password}}
     {{- end}}

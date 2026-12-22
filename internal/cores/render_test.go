@@ -16,15 +16,24 @@ import (
 	"kudzu/internal/link"
 )
 
+// parseOne parses raw with c, which must give one link.
+func parseOne(t *testing.T, c *Catalog, raw string) *link.ProxyLink {
+	t.Helper()
+	ls, err := c.ParseLink(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ls) != 1 {
+		t.Fatalf("%s: %d links", raw, len(ls))
+	}
+	return ls[0]
+}
+
 // renderOne renders a unit hosting only l's outbound (tag proxy-0) and returns
 // the rendered document.
 func renderOne(t *testing.T, c *Catalog, l *link.ProxyLink, ingress IngressView) (*Placed, []byte) {
 	t.Helper()
-	ob, err := l.Outbound()
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, err := c.Place(ob)
+	p, err := c.Place(l.Outbound)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,11 +102,7 @@ func TestXrayOutbounds(t *testing.T) {
 		"vmess":     "vmess://" + vmessBody(t),
 	} {
 		t.Run(name, func(t *testing.T) {
-			l, err := link.ParseLink(raw)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, doc := renderOne(t, c, l, testIngress)
+			_, doc := renderOne(t, c, parseOne(t, c, raw), testIngress)
 			var got struct{ Outbounds []json.RawMessage }
 			if err := json.Unmarshal(doc, &got); err != nil {
 				t.Fatal(err)
@@ -117,11 +122,12 @@ func TestTrustTunnelDocument(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l := &link.ProxyLink{Protocol: "tt", User: "alice", Host: "1.2.3.4", Port: 443, TT: &link.TrustTunnelParams{
-		Hostname: "vpn.example.com", CustomSNI: "front.example.com", Password: `p"w`, HasIPv6: true,
-		CertificatePEM: schema.ExampleCertPEM, UpstreamProtocol: "http3",
-		ClientRandom: "ab/ff", DNSUpstreams: []string{"tls://1.1.1.1"}, AntiDPI: true,
-	}}
+	l := &link.ProxyLink{Protocol: "tt", User: "alice", Host: "1.2.3.4", Port: 443, Outbound: &link.Outbound{Type: "tt", Settings: map[string]any{
+		"address": "1.2.3.4", "port": 443, "username": "alice",
+		"hostname": "vpn.example.com", "customSni": "front.example.com", "password": `p"w`, "hasIPv6": true,
+		"certificate": schema.ExampleCertPEM, "upstreamProtocol": "http3", "skipVerification": false,
+		"clientRandom": "ab/ff", "dnsUpstreams": []any{"tls://1.1.1.1"}, "antiDpi": true,
+	}}}
 	_, doc := renderOne(t, c, l, testIngress)
 	golden(t, "trusttunnel.toml", doc)
 	for _, line := range []string{`killswitch_enabled = true`, `address = "127.0.0.1:40001"`, `username = "kudzu"`, `password = "pw"`, `password = "p\"w"`} {
@@ -136,18 +142,24 @@ func TestPlaceRefusesInvalidLinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, l := range []*link.ProxyLink{
-		{Protocol: "bogus", Host: "h", Port: 1},
-		{Protocol: "vless", Host: "h", Port: 1},            // no id
-		{Protocol: "vless", User: "u", Host: "h", Port: 0}, // no port
-		{Protocol: "ss", User: "pw", Host: "h", Port: 1},   // no method
+	for _, ob := range []*link.Outbound{
+		{Type: "bogus", Settings: map[string]any{"address": "h", "port": 1}},
+		{Type: "vless", Settings: map[string]any{"address": "h", "port": 1}},                         // no id
+		{Type: "vless", Settings: map[string]any{"address": "h", "port": 0, "id": "u"}},              // no port
+		{Type: "shadowsocks", Settings: map[string]any{"address": "h", "port": 1, "password": "pw"}}, // no method
 	} {
-		ob, err := l.Outbound()
-		if err != nil {
-			continue
-		}
 		if _, err := c.Place(ob); err == nil {
-			t.Errorf("%+v placed", l)
+			t.Errorf("%+v placed", ob)
+		}
+	}
+	for _, raw := range []string{
+		"bogus://h:1",
+		"vless://h:1",
+		"vless://u@h",
+		"ss://cHc@h:1", // "pw": no method
+	} {
+		if _, err := c.ParseLink(raw); err == nil {
+			t.Errorf("%s parsed", raw)
 		}
 	}
 }
@@ -180,12 +192,8 @@ func TestRelayedKeepsServerName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l, err := link.ParseLink("vless://11111111-2222-3333-4444-555555555555@w.example.com:443?security=tls&type=ws&path=/ws#ws")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ob, _ := l.Outbound()
-	p, err := c.Place(ob)
+	l := parseOne(t, c, "vless://11111111-2222-3333-4444-555555555555@w.example.com:443?security=tls&type=ws&path=/ws#ws")
+	p, err := c.Place(l.Outbound)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,0 +1,1095 @@
+[
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "xtls-rprx-vision",
+          "network": "tcp",
+          "path": "",
+          "security": "reality",
+          "sni": "x.com"
+        },
+        "host": "a.example.com",
+        "name": "Alpha",
+        "port": 443,
+        "protocol": "vless",
+        "raw": "vless://uuid-1@a.example.com:443?security=reality\u0026sni=x.com\u0026pbk=KEY\u0026sid=ab\u0026fp=chrome\u0026flow=xtls-rprx-vision\u0026type=tcp#Alpha",
+        "secSettings": {
+          "fingerprint": "chrome",
+          "publicKey": "KEY",
+          "serverName": "x.com",
+          "shortId": "ab"
+        },
+        "security": "reality",
+        "settings": {
+          "address": "a.example.com",
+          "flow": "xtls-rprx-vision",
+          "id": "uuid-1",
+          "network": "tcp",
+          "port": 443
+        },
+        "type": "vless",
+        "user": "uuid-1"
+      }
+    ],
+    "raw": "vless://uuid-1@a.example.com:443?security=reality\u0026sni=x.com\u0026pbk=KEY\u0026sid=ab\u0026fp=chrome\u0026flow=xtls-rprx-vision\u0026type=tcp#Alpha"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "h2,http/1.1",
+          "flow": "",
+          "network": "ws",
+          "path": "/ws",
+          "security": "tls",
+          "sni": "cdn.example.com"
+        },
+        "host": "w.example.com",
+        "name": "ws",
+        "port": 443,
+        "protocol": "vless",
+        "raw": "vless://11111111-2222-3333-4444-555555555555@w.example.com:443?security=tls\u0026sni=cdn.example.com\u0026alpn=h2,http/1.1\u0026type=ws\u0026path=/ws\u0026host=front.example.com#ws",
+        "secSettings": {
+          "alpn": [
+            "h2",
+            "http/1.1"
+          ],
+          "serverName": "cdn.example.com"
+        },
+        "security": "tls",
+        "settings": {
+          "address": "w.example.com",
+          "host": "front.example.com",
+          "id": "11111111-2222-3333-4444-555555555555",
+          "network": "ws",
+          "path": "/ws",
+          "port": 443
+        },
+        "type": "vless",
+        "user": "11111111-2222-3333-4444-555555555555"
+      }
+    ],
+    "raw": "vless://11111111-2222-3333-4444-555555555555@w.example.com:443?security=tls\u0026sni=cdn.example.com\u0026alpn=h2,http/1.1\u0026type=ws\u0026path=/ws\u0026host=front.example.com#ws"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "",
+          "network": "xhttp",
+          "path": "/x",
+          "security": "tls",
+          "sni": ""
+        },
+        "host": "x.example.com",
+        "name": "xhttp",
+        "port": 443,
+        "protocol": "vless",
+        "raw": "vless://11111111-2222-3333-4444-555555555555@x.example.com:443?security=tls\u0026type=xhttp\u0026path=/x\u0026mode=stream-one#xhttp",
+        "secSettings": {},
+        "security": "tls",
+        "settings": {
+          "address": "x.example.com",
+          "id": "11111111-2222-3333-4444-555555555555",
+          "mode": "stream-one",
+          "network": "xhttp",
+          "path": "/x",
+          "port": 443
+        },
+        "type": "vless",
+        "user": "11111111-2222-3333-4444-555555555555"
+      }
+    ],
+    "raw": "vless://11111111-2222-3333-4444-555555555555@x.example.com:443?security=tls\u0026type=xhttp\u0026path=/x\u0026mode=stream-one#xhttp"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "",
+          "sni": ""
+        },
+        "host": "p.example.com",
+        "name": "plain",
+        "port": 8080,
+        "protocol": "vless",
+        "raw": "vless://u@p.example.com:8080#plain",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "p.example.com",
+          "id": "u",
+          "port": 8080
+        },
+        "type": "vless",
+        "user": "u"
+      }
+    ],
+    "raw": "vless://u@p.example.com:8080#plain"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "none",
+          "sni": ""
+        },
+        "host": "p.example.com",
+        "name": "none",
+        "port": 8080,
+        "protocol": "vless",
+        "raw": "vless://u@p.example.com:8080?security=none#none",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "p.example.com",
+          "id": "u",
+          "port": 8080
+        },
+        "type": "vless",
+        "user": "u"
+      }
+    ],
+    "raw": "vless://u@p.example.com:8080?security=none#none"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "tls",
+          "sni": ""
+        },
+        "host": "2001:db8::1",
+        "name": "v6",
+        "port": 443,
+        "protocol": "vless",
+        "raw": "vless://u@[2001:db8::1]:443?security=tls#v6",
+        "secSettings": {},
+        "security": "tls",
+        "settings": {
+          "address": "2001:db8::1",
+          "id": "u",
+          "port": 443
+        },
+        "type": "vless",
+        "user": "u"
+      }
+    ],
+    "raw": "vless://u@[2001:db8::1]:443?security=tls#v6"
+  },
+  {
+    "err": "vless link: vless outbound on core xray: port: below 1",
+    "raw": "vless://u@h"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "tls",
+          "sni": ""
+        },
+        "host": "b.example.com",
+        "name": "Beta",
+        "port": 8443,
+        "protocol": "trojan",
+        "raw": "trojan://pw@b.example.com:8443?security=tls#Beta",
+        "secSettings": {},
+        "security": "tls",
+        "settings": {
+          "address": "b.example.com",
+          "password": "pw",
+          "port": 8443
+        },
+        "type": "trojan",
+        "user": "pw"
+      }
+    ],
+    "raw": "trojan://pw@b.example.com:8443?security=tls#Beta"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "",
+          "network": "grpc",
+          "path": "svc",
+          "security": "tls",
+          "sni": "t.example.com"
+        },
+        "host": "t.example.com",
+        "name": "trojan",
+        "port": 443,
+        "protocol": "trojan",
+        "raw": "trojan://secret@t.example.com:443?security=tls\u0026sni=t.example.com\u0026type=grpc\u0026path=svc#trojan",
+        "secSettings": {
+          "serverName": "t.example.com"
+        },
+        "security": "tls",
+        "settings": {
+          "address": "t.example.com",
+          "network": "grpc",
+          "password": "secret",
+          "path": "svc",
+          "port": 443
+        },
+        "type": "trojan",
+        "user": "secret"
+      }
+    ],
+    "raw": "trojan://secret@t.example.com:443?security=tls\u0026sni=t.example.com\u0026type=grpc\u0026path=svc#trojan"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "",
+          "sni": ""
+        },
+        "host": "b.example.com",
+        "name": "",
+        "port": 8443,
+        "protocol": "trojan",
+        "raw": "trojan://pw@b.example.com:8443",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "b.example.com",
+          "password": "pw",
+          "port": 8443
+        },
+        "type": "trojan",
+        "user": "pw"
+      }
+    ],
+    "raw": "trojan://pw@b.example.com:8443"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "",
+          "sni": ""
+        },
+        "host": "c.example.com",
+        "name": "Gamma",
+        "port": 8388,
+        "protocol": "ss",
+        "raw": "ss://YWVzLTI1Ni1nY206c2VjcmV0@c.example.com:8388#Gamma",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "c.example.com",
+          "method": "aes-256-gcm",
+          "password": "secret",
+          "port": 8388
+        },
+        "type": "shadowsocks",
+        "user": "secret"
+      }
+    ],
+    "raw": "ss://YWVzLTI1Ni1nY206c2VjcmV0@c.example.com:8388#Gamma"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "",
+          "sni": ""
+        },
+        "host": "c.example.com",
+        "name": "Plug",
+        "port": 8388,
+        "protocol": "ss",
+        "raw": "ss://YWVzLTI1Ni1nY206c2VjcmV0@c.example.com:8388/?plugin=x#Plug",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "c.example.com",
+          "method": "aes-256-gcm",
+          "password": "secret",
+          "port": 8388
+        },
+        "type": "shadowsocks",
+        "user": "secret"
+      }
+    ],
+    "raw": "ss://YWVzLTI1Ni1nY206c2VjcmV0@c.example.com:8388/?plugin=x#Plug"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "",
+          "sni": ""
+        },
+        "host": "d.example.com",
+        "name": "Legacy",
+        "port": 443,
+        "protocol": "ss",
+        "raw": "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpwd0BkLmV4YW1wbGUuY29tOjQ0Mw==#Legacy",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "d.example.com",
+          "method": "chacha20-ietf-poly1305",
+          "password": "pw",
+          "port": 443
+        },
+        "type": "shadowsocks",
+        "user": "pw"
+      }
+    ],
+    "raw": "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpwd0BkLmV4YW1wbGUuY29tOjQ0Mw==#Legacy"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "",
+          "sni": ""
+        },
+        "host": "e.example.com",
+        "name": "",
+        "port": 8389,
+        "protocol": "ss",
+        "raw": "ss://YWVzLTEyOC1nY206cEBzc0BlLmV4YW1wbGUuY29tOjgzODk",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "e.example.com",
+          "method": "aes-128-gcm",
+          "password": "p@ss",
+          "port": 8389
+        },
+        "type": "shadowsocks",
+        "user": "p@ss"
+      }
+    ],
+    "raw": "ss://YWVzLTEyOC1nY206cEBzc0BlLmV4YW1wbGUuY29tOjgzODk"
+  },
+  {
+    "err": "ss link: \"nocolon\" has no \":\"",
+    "raw": "ss://bm9jb2xvbg@c.example.com:1"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "h2",
+          "flow": "",
+          "network": "ws",
+          "path": "/vm",
+          "security": "tls",
+          "sni": "v.example.com"
+        },
+        "host": "v.example.com",
+        "name": "vmfrag",
+        "port": 443,
+        "protocol": "vmess",
+        "raw": "vmess://eyJhZGQiOiJ2LmV4YW1wbGUuY29tIiwiYWlkIjoiMCIsImFscG4iOiJoMiIsImZwIjoiY2hyb21lIiwiaG9zdCI6InYuZXhhbXBsZS5jb20iLCJpZCI6ImlkLTEiLCJuZXQiOiJ3cyIsInBhdGgiOiIvdm0iLCJwb3J0IjoiNDQzIiwicHMiOiJ2bSIsInNuaSI6InYuZXhhbXBsZS5jb20iLCJ0bHMiOiJ0bHMiLCJ2IjoiMiJ9#vmfrag",
+        "secSettings": {
+          "alpn": [
+            "h2"
+          ],
+          "fingerprint": "chrome",
+          "serverName": "v.example.com"
+        },
+        "security": "tls",
+        "settings": {
+          "address": "v.example.com",
+          "alterId": 0,
+          "host": "v.example.com",
+          "id": "id-1",
+          "network": "ws",
+          "path": "/vm",
+          "port": 443
+        },
+        "type": "vmess",
+        "user": "id-1"
+      }
+    ],
+    "raw": "vmess://eyJhZGQiOiJ2LmV4YW1wbGUuY29tIiwiYWlkIjoiMCIsImFscG4iOiJoMiIsImZwIjoiY2hyb21lIiwiaG9zdCI6InYuZXhhbXBsZS5jb20iLCJpZCI6ImlkLTEiLCJuZXQiOiJ3cyIsInBhdGgiOiIvdm0iLCJwb3J0IjoiNDQzIiwicHMiOiJ2bSIsInNuaSI6InYuZXhhbXBsZS5jb20iLCJ0bHMiOiJ0bHMiLCJ2IjoiMiJ9#vmfrag"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "",
+          "network": "tcp",
+          "path": "",
+          "security": "",
+          "sni": ""
+        },
+        "host": "v2.example.com",
+        "name": "numfrag",
+        "port": 8443,
+        "protocol": "vmess",
+        "raw": "vmess://eyJhZGQiOiJ2Mi5leGFtcGxlLmNvbSIsImFpZCI6MiwiaWQiOiJpZC0yIiwibmV0IjoidGNwIiwicG9ydCI6ODQ0MywicHMiOiJudW0ifQ==#numfrag",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "v2.example.com",
+          "alterId": 2,
+          "id": "id-2",
+          "network": "tcp",
+          "port": 8443
+        },
+        "type": "vmess",
+        "user": "id-2"
+      }
+    ],
+    "raw": "vmess://eyJhZGQiOiJ2Mi5leGFtcGxlLmNvbSIsImFpZCI6MiwiaWQiOiJpZC0yIiwibmV0IjoidGNwIiwicG9ydCI6ODQ0MywicHMiOiJudW0ifQ==#numfrag"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "",
+          "sni": ""
+        },
+        "host": "v4.example.com",
+        "name": "named by ps",
+        "port": 443,
+        "protocol": "vmess",
+        "raw": "vmess://eyJhZGQiOiJ2NC5leGFtcGxlLmNvbSIsImlkIjoiaWQtNCIsInBvcnQiOjQ0MywicHMiOiJuYW1lZCBieSBwcyJ9",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "v4.example.com",
+          "alterId": 0,
+          "id": "id-4",
+          "port": 443
+        },
+        "type": "vmess",
+        "user": "id-4"
+      }
+    ],
+    "raw": "vmess://eyJhZGQiOiJ2NC5leGFtcGxlLmNvbSIsImlkIjoiaWQtNCIsInBvcnQiOjQ0MywicHMiOiJuYW1lZCBieSBwcyJ9"
+  },
+  {
+    "err": "vmess link: vmess outbound on core xray: port: below 1",
+    "raw": "vmess://eyJhZGQiOiJ2My5leGFtcGxlLmNvbSIsImlkIjoiaWQtMyIsInBvcnQiOiJ4IiwicHMiOiJiYWQifQ=="
+  },
+  {
+    "err": "vmess link: base64: illegal base64 data at input byte 0",
+    "raw": "vmess://!!!"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "h2",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "tls",
+          "sni": "vpn.example.com"
+        },
+        "host": "1.2.3.4",
+        "name": "",
+        "port": 8443,
+        "protocol": "tt",
+        "raw": "tt://?AAEBAQ92cG4uZXhhbXBsZS5jb20CDDEuMi4zLjQ6ODQ0MwUFYWxpY2UGBnMzY3JldA",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "1.2.3.4",
+          "antiDpi": false,
+          "hasIPv6": true,
+          "hostname": "vpn.example.com",
+          "password": "s3cret",
+          "port": 8443,
+          "skipVerification": false,
+          "upstreamProtocol": "http2",
+          "username": "alice"
+        },
+        "type": "tt",
+        "user": "alice"
+      }
+    ],
+    "raw": "tt://?AAEBAQ92cG4uZXhhbXBsZS5jb20CDDEuMi4zLjQ6ODQ0MwUFYWxpY2UGBnMzY3JldA"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "h2",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "tls",
+          "sni": "vpn.example.com"
+        },
+        "host": "1.2.3.4",
+        "name": "Office",
+        "port": 8443,
+        "protocol": "tt",
+        "raw": "tt://?AAEBAQ92cG4uZXhhbXBsZS5jb20CDDEuMi4zLjQ6ODQ0MwUFYWxpY2UGBnMzY3JldAwGT2ZmaWNl",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "1.2.3.4",
+          "antiDpi": false,
+          "hasIPv6": true,
+          "hostname": "vpn.example.com",
+          "password": "s3cret",
+          "port": 8443,
+          "skipVerification": false,
+          "upstreamProtocol": "http2",
+          "username": "alice"
+        },
+        "type": "tt",
+        "user": "alice"
+      }
+    ],
+    "raw": "tt://?AAEBAQ92cG4uZXhhbXBsZS5jb20CDDEuMi4zLjQ6ODQ0MwUFYWxpY2UGBnMzY3JldAwGT2ZmaWNl"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "h2",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "tls",
+          "sni": "vpn.example.com"
+        },
+        "host": "1.2.3.4",
+        "name": "Frag Name",
+        "port": 8443,
+        "protocol": "tt",
+        "raw": "tt://?AAEBAQ92cG4uZXhhbXBsZS5jb20CDDEuMi4zLjQ6ODQ0MwUFYWxpY2UGBnMzY3JldAwIRW1iZWRkZWQ#Frag%20Name",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "1.2.3.4",
+          "antiDpi": false,
+          "hasIPv6": true,
+          "hostname": "vpn.example.com",
+          "password": "s3cret",
+          "port": 8443,
+          "skipVerification": false,
+          "upstreamProtocol": "http2",
+          "username": "alice"
+        },
+        "type": "tt",
+        "user": "alice"
+      }
+    ],
+    "raw": "tt://?AAEBAQ92cG4uZXhhbXBsZS5jb20CDDEuMi4zLjQ6ODQ0MwUFYWxpY2UGBnMzY3JldAwIRW1iZWRkZWQ#Frag%20Name"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "h3",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "tls",
+          "sni": "cdn.example.net"
+        },
+        "host": "1.2.3.4",
+        "name": "",
+        "port": 8443,
+        "protocol": "tt",
+        "raw": "tt://?AAEBAQ92cG4uZXhhbXBsZS5jb20CDDEuMi4zLjQ6ODQ0MwUFYWxpY2UGBnMzY3JldAMPY2RuLmV4YW1wbGUubmV0BAEABwEBCQECCgEBCwlhYmNkL2ZmZmYNFgc4LjguOC44DXRsczovLzEuMS4xLjE_BmZ1dHVyZQ",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "1.2.3.4",
+          "antiDpi": true,
+          "clientRandom": "abcd/ffff",
+          "customSni": "cdn.example.net",
+          "dnsUpstreams": [
+            "8.8.8.8",
+            "tls://1.1.1.1"
+          ],
+          "hasIPv6": false,
+          "hostname": "vpn.example.com",
+          "password": "s3cret",
+          "port": 8443,
+          "skipVerification": true,
+          "upstreamProtocol": "http3",
+          "username": "alice"
+        },
+        "type": "tt",
+        "user": "alice"
+      }
+    ],
+    "raw": "tt://?AAEBAQ92cG4uZXhhbXBsZS5jb20CDDEuMi4zLjQ6ODQ0MwUFYWxpY2UGBnMzY3JldAMPY2RuLmV4YW1wbGUubmV0BAEABwEBCQECCgEBCwlhYmNkL2ZmZmYNFgc4LjguOC44DXRsczovLzEuMS4xLjE_BmZ1dHVyZQ"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "h2",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "tls",
+          "sni": "vpn.example.com"
+        },
+        "host": "1.2.3.4",
+        "name": "Multi",
+        "port": 8443,
+        "protocol": "tt",
+        "raw": "tt://?AAECAQ92cG4uZXhhbXBsZS5jb20CDDEuMi4zLjQ6ODQ0MwUFYWxpY2UGBnMzY3JldAkBAQwFTXVsdGk",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "1.2.3.4",
+          "antiDpi": false,
+          "hasIPv6": true,
+          "hostname": "vpn.example.com",
+          "password": "s3cret",
+          "port": 8443,
+          "skipVerification": false,
+          "upstreamProtocol": "http2",
+          "username": "alice"
+        },
+        "type": "tt",
+        "user": "alice"
+      },
+      {
+        "fields": {
+          "alpn": "h2",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "tls",
+          "sni": "vpn.example.com"
+        },
+        "host": "5.6.7.8",
+        "name": "Multi",
+        "port": 443,
+        "protocol": "tt",
+        "raw": "tt://?AAECAQ92cG4uZXhhbXBsZS5jb20CCzUuNi43Ljg6NDQzBQVhbGljZQYGczNjcmV0CQEBDAVNdWx0aQ",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "5.6.7.8",
+          "antiDpi": false,
+          "hasIPv6": true,
+          "hostname": "vpn.example.com",
+          "password": "s3cret",
+          "port": 443,
+          "skipVerification": false,
+          "upstreamProtocol": "http2",
+          "username": "alice"
+        },
+        "type": "tt",
+        "user": "alice"
+      },
+      {
+        "fields": {
+          "alpn": "h2",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "tls",
+          "sni": "vpn.example.com"
+        },
+        "host": "2001:db8::1",
+        "name": "Multi",
+        "port": 443,
+        "protocol": "tt",
+        "raw": "tt://?AAECAQ92cG4uZXhhbXBsZS5jb20CEVsyMDAxOmRiODo6MV06NDQzBQVhbGljZQYGczNjcmV0CQEBDAVNdWx0aQ",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "2001:db8::1",
+          "antiDpi": false,
+          "hasIPv6": true,
+          "hostname": "vpn.example.com",
+          "password": "s3cret",
+          "port": 443,
+          "skipVerification": false,
+          "upstreamProtocol": "http2",
+          "username": "alice"
+        },
+        "type": "tt",
+        "user": "alice"
+      },
+      {
+        "fields": {
+          "alpn": "h2",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "tls",
+          "sni": "vpn.example.com"
+        },
+        "host": "edge.example.com",
+        "name": "Multi",
+        "port": 9443,
+        "protocol": "tt",
+        "raw": "tt://?AAECAQ92cG4uZXhhbXBsZS5jb20CFWVkZ2UuZXhhbXBsZS5jb206OTQ0MwUFYWxpY2UGBnMzY3JldAkBAQwFTXVsdGk",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "edge.example.com",
+          "antiDpi": false,
+          "hasIPv6": true,
+          "hostname": "vpn.example.com",
+          "password": "s3cret",
+          "port": 9443,
+          "skipVerification": false,
+          "upstreamProtocol": "http2",
+          "username": "alice"
+        },
+        "type": "tt",
+        "user": "alice"
+      }
+    ],
+    "raw": "tt://?AAEBAQ92cG4uZXhhbXBsZS5jb20CDDEuMi4zLjQ6ODQ0MwUFYWxpY2UGBnMzY3JldAIHNS42LjcuOAIRWzIwMDE6ZGI4OjoxXTo0NDMCFWVkZ2UuZXhhbXBsZS5jb206OTQ0Mw#Multi"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "h2",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "tls",
+          "sni": "vpn.example.com"
+        },
+        "host": "1.2.3.4",
+        "name": "",
+        "port": 8443,
+        "protocol": "tt",
+        "raw": "tt://AAEBAQ92cG4uZXhhbXBsZS5jb20CDDEuMi4zLjQ6ODQ0MwUFYWxpY2UGBnMzY3JldA",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "1.2.3.4",
+          "antiDpi": false,
+          "hasIPv6": true,
+          "hostname": "vpn.example.com",
+          "password": "s3cret",
+          "port": 8443,
+          "skipVerification": false,
+          "upstreamProtocol": "http2",
+          "username": "alice"
+        },
+        "type": "tt",
+        "user": "alice"
+      }
+    ],
+    "raw": "tt://AAEBAQ92cG4uZXhhbXBsZS5jb20CDDEuMi4zLjQ6ODQ0MwUFYWxpY2UGBnMzY3JldA"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "h2",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "tls",
+          "sni": "vpn.example.com"
+        },
+        "host": "1.2.3.4",
+        "name": "",
+        "port": 8443,
+        "protocol": "tt",
+        "raw": "tt://?AAEBAQ92cG4uZXhhbXBsZS5jb20CDDEuMi4zLjQ6ODQ0MwUFYWxpY2UGBnMzY3JldD8A",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "1.2.3.4",
+          "antiDpi": false,
+          "hasIPv6": true,
+          "hostname": "vpn.example.com",
+          "password": "s3cret",
+          "port": 8443,
+          "skipVerification": false,
+          "upstreamProtocol": "http2",
+          "username": "alice"
+        },
+        "type": "tt",
+        "user": "alice"
+      }
+    ],
+    "raw": "tt://?AAEBAQ92cG4uZXhhbXBsZS5jb20CDDEuMi4zLjQ6ODQ0MwUFYWxpY2UGBnMzY3JldD8A"
+  },
+  {
+    "err": "tt link: tt link version 3 unsupported (max 2)",
+    "raw": "tt://?AAEDAQFo"
+  },
+  {
+    "err": "tt link: tt base64: illegal base64 data at input byte 0",
+    "raw": "tt://?!!!"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "",
+          "sni": ""
+        },
+        "host": "a.example",
+        "name": "Two",
+        "port": 1194,
+        "protocol": "openvpn",
+        "raw": "openvpn://a.example:1194/?profile=Y2lwaGVyIEFFUy0yNTYtR0NNCg\u0026proto=udp#Two",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "a.example",
+          "port": 1194,
+          "profile": "cipher AES-256-GCM\n",
+          "proto": "udp"
+        },
+        "type": "openvpn",
+        "user": ""
+      },
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "",
+          "sni": ""
+        },
+        "host": "b.example",
+        "name": "Two",
+        "port": 443,
+        "protocol": "openvpn",
+        "raw": "openvpn://b.example:443/?profile=Y2lwaGVyIEFFUy0yNTYtR0NNCg\u0026proto=tcp#Two",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "b.example",
+          "port": 443,
+          "profile": "cipher AES-256-GCM\n",
+          "proto": "tcp"
+        },
+        "type": "openvpn",
+        "user": ""
+      }
+    ],
+    "raw": "openvpn://?profile=cmVtb3RlIGEuZXhhbXBsZSAxMTk0CnJlbW90ZSBiLmV4YW1wbGUgNDQzIHRjcApjaXBoZXIgQUVTLTI1Ni1HQ00K#Two"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "",
+          "sni": ""
+        },
+        "host": "vpn.example",
+        "name": "",
+        "port": 1195,
+        "protocol": "openvpn",
+        "raw": "openvpn://alice:pw@vpn.example:1195?proto=tcp\u0026profile=cmVtb3RlIGEuZXhhbXBsZSAxMTk0CnJlbW90ZSBiLmV4YW1wbGUgNDQzIHRjcApjaXBoZXIgQUVTLTI1Ni1HQ00K",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "vpn.example",
+          "password": "pw",
+          "port": 1195,
+          "profile": "cipher AES-256-GCM\n",
+          "proto": "tcp",
+          "username": "alice"
+        },
+        "type": "openvpn",
+        "user": "alice"
+      }
+    ],
+    "raw": "openvpn://alice:pw@vpn.example:1195?proto=tcp\u0026profile=cmVtb3RlIGEuZXhhbXBsZSAxMTk0CnJlbW90ZSBiLmV4YW1wbGUgNDQzIHRjcApjaXBoZXIgQUVTLTI1Ni1HQ00K"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "",
+          "sni": ""
+        },
+        "host": "vpn.example",
+        "name": "",
+        "port": 1194,
+        "protocol": "openvpn",
+        "raw": "openvpn://vpn.example?profile=PGF1dGgtdXNlci1wYXNzPgp1CnAKPC9hdXRoLXVzZXItcGFzcz4KY2lwaGVyIHgK",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "vpn.example",
+          "password": "p",
+          "port": 1194,
+          "profile": "cipher x\n",
+          "proto": "udp",
+          "username": "u"
+        },
+        "type": "openvpn",
+        "user": "u"
+      }
+    ],
+    "raw": "openvpn://vpn.example?profile=PGF1dGgtdXNlci1wYXNzPgp1CnAKPC9hdXRoLXVzZXItcGFzcz4KY2lwaGVyIHgK"
+  },
+  {
+    "err": "openvpn link: openvpn link without a profile",
+    "raw": "openvpn://vpn.example"
+  },
+  {
+    "err": "openvpn link: openvpn link names no server, and its profile no remote",
+    "raw": "openvpn://?profile=Y2lwaGVyIHgK"
+  },
+  {
+    "err": "openvpn link: openvpn proto \"sctp\": want udp or tcp",
+    "raw": "openvpn://vpn.example?proto=sctp\u0026profile=cmVtb3RlIGEuZXhhbXBsZSAxMTk0CnJlbW90ZSBiLmV4YW1wbGUgNDQzIHRjcApjaXBoZXIgQUVTLTI1Ni1HQ00K"
+  },
+  {
+    "err": "openvpn link: openvpn credentials must not start with '\u003c' or span lines",
+    "raw": "openvpn://%3C%2Fauth-user-pass%3E:x@vpn.example?profile=cmVtb3RlIGEuZXhhbXBsZSAxMTk0CnJlbW90ZSBiLmV4YW1wbGUgNDQzIHRjcApjaXBoZXIgQUVTLTI1Ni1HQ00K"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "",
+          "network": "",
+          "path": "staff",
+          "security": "",
+          "sni": ""
+        },
+        "host": "203.0.113.9",
+        "name": "Office",
+        "port": 443,
+        "protocol": "openconnect",
+        "raw": "oc://bob:pw@vpn.example/staff?group=eng\u0026address=203.0.113.9\u0026protocol=gp\u0026servercert=sha256:ab#Office",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "203.0.113.9",
+          "group": "eng",
+          "hostname": "vpn.example",
+          "password": "pw",
+          "path": "staff",
+          "port": 443,
+          "protocol": "gp",
+          "serverCert": "sha256:ab",
+          "username": "bob"
+        },
+        "type": "openconnect",
+        "user": "bob"
+      }
+    ],
+    "raw": "oc://bob:pw@vpn.example/staff?group=eng\u0026address=203.0.113.9\u0026protocol=gp\u0026servercert=sha256:ab#Office"
+  },
+  {
+    "links": [
+      {
+        "fields": {
+          "alpn": "",
+          "flow": "",
+          "network": "",
+          "path": "",
+          "security": "",
+          "sni": ""
+        },
+        "host": "vpn.example",
+        "name": "",
+        "port": 8443,
+        "protocol": "openconnect",
+        "raw": "openconnect://vpn.example:8443",
+        "secSettings": null,
+        "security": "",
+        "settings": {
+          "address": "vpn.example",
+          "hostname": "vpn.example",
+          "port": 8443,
+          "protocol": "anyconnect"
+        },
+        "type": "openconnect",
+        "user": ""
+      }
+    ],
+    "raw": "openconnect://vpn.example:8443"
+  },
+  {
+    "err": "openconnect link: openconnect link without a server",
+    "raw": "openconnect:///x"
+  },
+  {
+    "err": "openconnect link: openconnect outbound on core openconnect: protocol: ipsec is not one of [anyconnect gp nc pulse f5 fortinet array]",
+    "raw": "openconnect://h?protocol=ipsec"
+  },
+  {
+    "err": "openconnect link: openconnect outbound on core openconnect: port: below 1",
+    "raw": "oc://h:0"
+  },
+  {
+    "err": "unsupported scheme \"socks\"",
+    "raw": "socks://x@y:1"
+  },
+  {
+    "err": "empty link",
+    "raw": ""
+  },
+  {
+    "err": "no scheme in \"noscheme\"",
+    "raw": "noscheme"
+  }
+]

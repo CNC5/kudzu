@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"kudzu/internal/config"
-	"kudzu/internal/link"
 )
 
 // sysManifest is a system tunnel core: the host's "vpnc-fake", whose
@@ -143,15 +142,7 @@ func renderVPN(t *testing.T, raw string, relay uint16) (*Rendered, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l, err := link.ParseLink(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ob, err := l.Outbound()
-	if err != nil {
-		t.Fatal(err)
-	}
-	p, err := c.Place(ob)
+	p, err := c.Place(parseOne(t, c, raw).Outbound)
 	if err != nil {
 		t.Fatal(err)
 	}

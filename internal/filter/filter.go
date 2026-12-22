@@ -37,12 +37,12 @@ var knownFields = map[string]func(l *link.ProxyLink) string{
 	"host":     func(l *link.ProxyLink) string { return l.Host },
 	"port":     func(l *link.ProxyLink) string { return strconv.Itoa(l.Port) },
 	"user":     func(l *link.ProxyLink) string { return l.User },
-	"network":  func(l *link.ProxyLink) string { return l.Params.Network },
-	"security": func(l *link.ProxyLink) string { return l.Params.Security },
-	"sni":      func(l *link.ProxyLink) string { return l.Params.SNI },
-	"alpn":     func(l *link.ProxyLink) string { return l.Params.ALPN },
-	"flow":     func(l *link.ProxyLink) string { return l.Params.Flow },
-	"path":     func(l *link.ProxyLink) string { return l.Params.Path },
+	"network":  func(l *link.ProxyLink) string { return l.Field("network") },
+	"security": func(l *link.ProxyLink) string { return l.Field("security") },
+	"sni":      func(l *link.ProxyLink) string { return l.Field("sni") },
+	"alpn":     func(l *link.ProxyLink) string { return l.Field("alpn") },
+	"flow":     func(l *link.ProxyLink) string { return l.Field("flow") },
+	"path":     func(l *link.ProxyLink) string { return l.Field("path") },
 }
 
 var knownOps = map[string]bool{

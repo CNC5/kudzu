@@ -127,6 +127,8 @@ type CoreConfigSpec struct {
 	CoreVersions  string               `yaml:"coreVersions,omitempty"`
 	SecurityTypes map[string]*TypeSpec `yaml:"securityTypes,omitempty"`
 	OutboundTypes map[string]*TypeSpec `yaml:"outboundTypes"`
+	// Links are the link schemes the core parses, keyed by scheme.
+	Links map[string]*LinkSpec `yaml:"links,omitempty"`
 	// Routing renders the one route from the ingress to the outbound.
 	Routing TemplateRef `yaml:"routing,omitempty"`
 	// Ingress renders the SOCKS5 listener (username/password, CONNECT and
@@ -144,6 +146,20 @@ type TypeSpec struct {
 	Description    string         `yaml:"description,omitempty"`
 	SettingsSchema *schema.Schema `yaml:"settingsSchema"`
 	Template       string         `yaml:"template"`
+}
+
+// LinkSpec parses one link scheme: Template runs over the link's URI
+// (.URI, a link.URI) and prints YAML, one link object or a list of them,
+// each {name, user, settings, security, securitySettings, fields, raw}.
+type LinkSpec struct {
+	// OutboundType is the outbound type (of this CoreConfig) the links are.
+	OutboundType string `yaml:"outboundType"`
+	// Aliases are other schemes parsed alike.
+	Aliases  []string `yaml:"aliases,omitempty"`
+	Template string   `yaml:"template"`
+	// Example is a link the catalog parses at load, so a broken template
+	// fails there.
+	Example string `yaml:"example"`
 }
 
 // Launch names templates over the full render context (the outbound's
@@ -170,7 +186,10 @@ type header struct {
 	Spec yaml.Node `yaml:"spec"`
 }
 
-var nameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+var (
+	nameRE   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	schemeRE = regexp.MustCompile(`^[a-z][a-z0-9+.-]*$`)
+)
 
 // ParseManifests reads every Core and CoreConfig in a multi-document YAML
 // stream, keyed by metadata.name. Unknown fields are errors.
@@ -411,6 +430,31 @@ func (s *CoreConfigSpec) validate() error {
 			return fmt.Errorf("spec.outboundTypes.%s: the schema must give the dialAddress and dialPort roles, which a chained hop rewrites", name)
 		}
 	}
+	schemes := map[string]bool{}
+	for _, scheme := range sortedKeys(s.Links) {
+		l := s.Links[scheme]
+		if l == nil {
+			return fmt.Errorf("spec.links.%s: empty", scheme)
+		}
+		for _, sc := range append([]string{scheme}, l.Aliases...) {
+			if !schemeRE.MatchString(sc) {
+				return fmt.Errorf("spec.links.%s: scheme %q: want a lowercase URI scheme", scheme, sc)
+			}
+			if schemes[sc] {
+				return fmt.Errorf("spec.links.%s: scheme %q declared twice", scheme, sc)
+			}
+			schemes[sc] = true
+		}
+		if s.OutboundTypes[l.OutboundType] == nil {
+			return fmt.Errorf("spec.links.%s.outboundType %q: not one of spec.outboundTypes", scheme, l.OutboundType)
+		}
+		if l.Template == "" {
+			return fmt.Errorf("spec.links.%s.template: required", scheme)
+		}
+		if l.Example == "" {
+			return fmt.Errorf("spec.links.%s.example: required", scheme)
+		}
+	}
 	// Whether routing and ingress are required depends on the Core (a
 	// tunnel core has neither); Load checks the pair.
 	t, err := parseTemplates(s.Templates)
@@ -437,6 +481,9 @@ func (s *CoreConfigSpec) validate() error {
 		for _, x := range ts {
 			need = append(need, x.Template)
 		}
+	}
+	for _, l := range s.Links {
+		need = append(need, l.Template)
 	}
 	for _, n := range need {
 		if t.Lookup(n) == nil {

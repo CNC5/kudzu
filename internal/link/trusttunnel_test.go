@@ -63,23 +63,26 @@ func TestVarintRoundTrip(t *testing.T) {
 	}
 }
 
-func TestParseTrustTunnel(t *testing.T) {
-	l, err := ParseLink(baseTLV().str(ttTagName, "Office").link())
+// decodeTT decodes a tt:// link's endpoints.
+func decodeTT(raw string) ([]ttEndpoint, error) {
+	return decodeTrustTunnel(strings.TrimPrefix(raw, "tt://"))
+}
+
+func TestDecodeTrustTunnel(t *testing.T) {
+	eps, err := decodeTT(baseTLV().str(ttTagName, "Office").link())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l.Protocol != "tt" || l.Host != "1.2.3.4" || l.Port != 8443 || l.User != "alice" || l.Name != "Office" {
-		t.Errorf("unexpected link: %+v", l)
+	e := eps[0]
+	if len(eps) != 1 || e.Host != "1.2.3.4" || e.Port != 8443 || e.User != "alice" || e.Name != "Office" {
+		t.Errorf("unexpected endpoint: %+v", e)
 	}
-	if l.TT.Password != "s3cret" || l.TT.Hostname != "vpn.example.com" || l.TT.UpstreamProtocol != "http2" || !l.TT.HasIPv6 {
-		t.Errorf("unexpected tt params: %+v", l.TT)
-	}
-	if l.Params.Security != "tls" || l.Params.SNI != "vpn.example.com" || l.Params.ALPN != "h2" {
-		t.Errorf("unexpected generic params: %+v", l.Params)
+	if e.Password != "s3cret" || e.Hostname != "vpn.example.com" || e.UpstreamProtocol != "http2" || !e.HasIPv6 {
+		t.Errorf("unexpected tt params: %+v", e.TrustTunnelParams)
 	}
 }
 
-func TestParseTrustTunnelOptions(t *testing.T) {
+func TestDecodeTrustTunnelOptions(t *testing.T) {
 	cert := testCertDER(t)
 	raw := baseTLV().
 		num(ttTagVersion, 2). // last occurrence wins
@@ -94,11 +97,11 @@ func TestParseTrustTunnelOptions(t *testing.T) {
 		str(0x3f, "future field"). // unknown tag: ignored
 		link()
 
-	l, err := ParseLink(raw)
+	eps, err := decodeTT(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tt := l.TT
+	tt := eps[0].TrustTunnelParams
 	if tt.CustomSNI != "cdn.example.net" || tt.HasIPv6 || !tt.SkipVerify || !tt.AntiDPI ||
 		tt.UpstreamProtocol != "http3" || tt.ClientRandom != "abcd/ffff" {
 		t.Errorf("unexpected tt params: %+v", tt)
@@ -113,67 +116,62 @@ func TestParseTrustTunnelOptions(t *testing.T) {
 	if blk == nil || string(blk.Bytes) != string(cert) {
 		t.Error("PEM does not round-trip to the original DER")
 	}
-	if l.Params.SNI != "cdn.example.net" || l.Params.ALPN != "h3" {
-		t.Errorf("generic params: %+v", l.Params)
-	}
 }
 
-func TestParseTrustTunnelForms(t *testing.T) {
+func TestDecodeTrustTunnelForms(t *testing.T) {
 	payload := []byte(baseTLV())
-	cases := []struct {
-		name string
-		raw  string
-	}{
-		{"legacy no '?'", "tt://" + base64.RawURLEncoding.EncodeToString(payload)},
-		{"padded", "tt://?" + base64.URLEncoding.EncodeToString(append(payload, 0x3f, 0x00))},
-		{"fragment", baseTLV().link() + "#Frag%20Name"},
-	}
-	for _, c := range cases {
-		l, err := ParseLink(c.raw)
+	for name, body := range map[string]string{
+		"legacy no '?'": base64.RawURLEncoding.EncodeToString(payload),
+		"padded":        "?" + base64.URLEncoding.EncodeToString(append(payload, 0x3f, 0x00)),
+	} {
+		eps, err := decodeTrustTunnel(body)
 		if err != nil {
-			t.Errorf("%s: %v", c.name, err)
+			t.Errorf("%s: %v", name, err)
 			continue
 		}
-		if l.Host != "1.2.3.4" || l.User != "alice" {
-			t.Errorf("%s: unexpected link %+v", c.name, l)
+		if eps[0].Host != "1.2.3.4" || eps[0].User != "alice" {
+			t.Errorf("%s: unexpected endpoint %+v", name, eps[0])
 		}
 	}
-	l, _ := ParseLink(baseTLV().str(ttTagName, "Embedded").link() + "#Frag%20Name")
-	if l.Name != "Frag Name" {
-		t.Errorf("fragment should override embedded name, got %q", l.Name)
+	m, err := DecodeTrustTunnel(strings.TrimPrefix(baseTLV().str(ttTagName, "Embedded").link(), "tt://"), "Frag Name")
+	if err != nil || m[0]["name"] != "Frag Name" {
+		t.Errorf("the fragment's name should override the embedded one: %v %v", m, err)
 	}
 }
 
-func TestParseTrustTunnelMultiAddress(t *testing.T) {
+func TestDecodeTrustTunnelMultiAddress(t *testing.T) {
 	raw := baseTLV().
 		str(ttTagAddresses, "5.6.7.8").
 		str(ttTagAddresses, "[2001:db8::1]:443").
 		str(ttTagAddresses, "edge.example.com:9443").
 		link()
-	links := ParseLinks([]string{raw})
+	ms, err := DecodeTrustTunnel(strings.TrimPrefix(raw, "tt://"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := []struct {
 		host string
 		port int
 	}{{"1.2.3.4", 8443}, {"5.6.7.8", 443}, {"2001:db8::1", 443}, {"edge.example.com", 9443}}
-	if len(links) != len(want) {
-		t.Fatalf("got %d links, want %d", len(links), len(want))
+	if len(ms) != len(want) {
+		t.Fatalf("got %d endpoints, want %d", len(ms), len(want))
 	}
 	for i, w := range want {
-		if links[i].Host != w.host || links[i].Port != w.port {
-			t.Errorf("link %d: got %s:%d want %s:%d", i, links[i].Host, links[i].Port, w.host, w.port)
+		if ms[i]["address"] != w.host || ms[i]["port"] != w.port {
+			t.Errorf("endpoint %d: got %v:%v want %s:%d", i, ms[i]["address"], ms[i]["port"], w.host, w.port)
 		}
-		// Each expanded link's Raw must round-trip to exactly that address.
-		again, err := parseAll(links[i].Raw)
-		if err != nil || len(again) != 1 || again[0].Key() != links[i].Key() {
-			t.Errorf("link %d: Raw does not round-trip (err=%v)", i, err)
+		// Each expanded endpoint's raw link must hold exactly that address.
+		again, err := decodeTT(ms[i]["raw"].(string))
+		if err != nil || len(again) != 1 || again[0].Host != w.host || again[0].Port != w.port {
+			t.Errorf("endpoint %d: raw does not round-trip (err=%v)", i, err)
 		}
 	}
-	if first, _ := ParseLink(raw); first.Host != "1.2.3.4" {
-		t.Errorf("ParseLink should return the first address, got %s", first.Host)
+	if one, _ := DecodeTrustTunnel(strings.TrimPrefix(baseTLV().link(), "tt://"), ""); one[0]["raw"] != "" {
+		t.Error("a single-address link keeps its own raw")
 	}
 }
 
-func TestParseTrustTunnelErrors(t *testing.T) {
+func TestDecodeTrustTunnelErrors(t *testing.T) {
 	cases := []struct {
 		name string
 		raw  string
@@ -191,7 +189,7 @@ func TestParseTrustTunnelErrors(t *testing.T) {
 		{"bad port", baseTLV().str(ttTagAddresses, "host:99999").link()},
 	}
 	for _, c := range cases {
-		if _, err := ParseLink(c.raw); err == nil {
+		if _, err := decodeTT(c.raw); err == nil {
 			t.Errorf("%s: expected error", c.name)
 		}
 	}
@@ -199,7 +197,7 @@ func TestParseTrustTunnelErrors(t *testing.T) {
 
 func TestEncodeTrustTunnelRoundTrip(t *testing.T) {
 	cert := testCertDER(t)
-	orig, err := ParseLink(baseTLV().
+	eps, err := decodeTT(baseTLV().
 		str(ttTagCustomSNI, "sni.example").
 		str(ttTagCertificate, string(cert)).
 		num(ttTagUpstreamProtocol, 2).
@@ -209,17 +207,18 @@ func TestEncodeTrustTunnelRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := ParseLink(EncodeTrustTunnel(orig))
+	orig := eps[0]
+	again, err := decodeTT(orig.encode())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again.Key() != orig.Key() || again.Name != orig.Name {
-		t.Errorf("identity mismatch: %+v vs %+v", again, orig)
+	a, b := again[0], orig
+	if a.Host != b.Host || a.Port != b.Port || a.User != b.User || a.Name != b.Name {
+		t.Errorf("identity mismatch: %+v vs %+v", a, b)
 	}
-	a, b := *again.TT, *orig.TT
 	if a.CertificatePEM != b.CertificatePEM || a.CustomSNI != b.CustomSNI || a.UpstreamProtocol != b.UpstreamProtocol ||
 		strings.Join(a.DNSUpstreams, ",") != strings.Join(b.DNSUpstreams, ",") {
-		t.Errorf("tt params mismatch:\n got %+v\nwant %+v", a, b)
+		t.Errorf("tt params mismatch:\n got %+v\nwant %+v", a.TrustTunnelParams, b.TrustTunnelParams)
 	}
 }
 

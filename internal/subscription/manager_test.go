@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"kudzu/internal/config"
+	"kudzu/internal/cores"
 	"kudzu/internal/filter"
 	"kudzu/internal/link"
 )
@@ -33,7 +34,7 @@ func TestFetchLinksNoFilter(t *testing.T) {
 	srv := serveSub(t, sampleLinks, true)
 	defer srv.Close()
 
-	links, err := FetchLinks(context.Background(), srv.Client(), config.SubscriptionConfig{URL: srv.URL})
+	links, err := FetchLinks(context.Background(), srv.Client(), config.SubscriptionConfig{URL: srv.URL}, catalog(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +52,7 @@ func TestRefreshAppliesFilter(t *testing.T) {
 		URL:    srv.URL,
 		Filter: &filter.Filter{Field: "name", Op: "prefix", Value: "US"},
 	}
-	m := New("p", []config.SubscriptionConfig{sub}, nil, nil, OpenStore(filepath.Join(t.TempDir(), "cache.json")))
+	m := New("p", []config.SubscriptionConfig{sub}, nil, nil, OpenStore(filepath.Join(t.TempDir(), "cache.json")), catalog(t))
 
 	links, err := m.Refresh(context.Background())
 	if err != nil {
@@ -75,8 +76,8 @@ func TestPoolsShareCacheFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cache.json")
 	store := OpenStore(path)
 	sub := config.SubscriptionConfig{Name: "s", URL: srv.URL}
-	us := New("us", []config.SubscriptionConfig{sub}, []string{"trojan://pw@extra.example:443#EXTRA"}, &filter.Filter{Field: "name", Op: "prefix", Value: "US"}, store)
-	jp := New("jp", []config.SubscriptionConfig{sub}, nil, &filter.Filter{Field: "name", Op: "prefix", Value: "JP"}, store)
+	us := New("us", []config.SubscriptionConfig{sub}, []string{"trojan://pw@extra.example:443#EXTRA"}, &filter.Filter{Field: "name", Op: "prefix", Value: "US"}, store, catalog(t))
+	jp := New("jp", []config.SubscriptionConfig{sub}, nil, &filter.Filter{Field: "name", Op: "prefix", Value: "JP"}, store, catalog(t))
 	got, err := us.Refresh(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +91,7 @@ func TestPoolsShareCacheFile(t *testing.T) {
 
 	srv.Close()
 	again := OpenStore(path)
-	if l := New("jp", nil, nil, &filter.Filter{Field: "name", Op: "prefix", Value: "JP"}, again).Current(); len(l) != 1 || l[0].Name != "JP-01" {
+	if l := New("jp", nil, nil, &filter.Filter{Field: "name", Op: "prefix", Value: "JP"}, again, catalog(t)).Current(); len(l) != 1 || l[0].Name != "JP-01" {
 		t.Fatalf("jp from cache = %v", names(l))
 	}
 }
@@ -98,7 +99,7 @@ func TestPoolsShareCacheFile(t *testing.T) {
 func TestOldCacheFormatIgnored(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cache.json")
 	os.WriteFile(path, []byte(`{"fetched_at":"2026-01-01T00:00:00Z","links":["vless://a@b:1"]}`), 0o600)
-	if l := New("default", nil, nil, nil, OpenStore(path)).Current(); len(l) != 0 {
+	if l := New("default", nil, nil, nil, OpenStore(path), catalog(t)).Current(); len(l) != 0 {
 		t.Fatalf("old cache loaded: %v", names(l))
 	}
 }
@@ -109,4 +110,14 @@ func names(ls []*link.ProxyLink) []string {
 		out = append(out, l.Name)
 	}
 	return out
+}
+
+// catalog is the built-in cores, which parse the links.
+func catalog(t *testing.T) *cores.Catalog {
+	t.Helper()
+	c, err := cores.Load(config.CoresConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
 }

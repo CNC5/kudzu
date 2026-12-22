@@ -12,7 +12,7 @@ func mk(name, proto, host string, port int) *link.ProxyLink {
 
 func TestMatchLeafOps(t *testing.T) {
 	l := mk("🇺🇸 US-West 01", "vless", "us1.example.com", 443)
-	l.Params.Network = "ws"
+	l.Outbound = &link.Outbound{Settings: map[string]any{"network": "ws"}}
 
 	cases := []struct {
 		name string
