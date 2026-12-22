@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -25,7 +26,9 @@ func TestSkeletonConfigLoadsLoopbackAndPrivate(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("skeleton does not validate: %v", err)
 	}
-	assertLoopbackListeners(t, cfg)
+	// The runtime's listener is on the docker bridge, which only containers
+	// reach; every other one stays on loopback.
+	assertLoopbackListeners(t, cfg, dockerBridgeGW)
 	// Paths in the config are the host's, not under the bootstrap root.
 	if want := filepath.Dir(host); cfg.DataDir != want {
 		t.Fatalf("dataDir = %q, want %q", cfg.DataDir, want)
@@ -33,8 +36,8 @@ func TestSkeletonConfigLoadsLoopbackAndPrivate(t *testing.T) {
 }
 
 // assertLoopbackListeners fails when an enabled http or socks listener binds
-// anything but loopback: the inbounds are unauthenticated.
-func assertLoopbackListeners(t *testing.T, cfg *config.Config) {
+// anything but loopback or one of allowed: the inbounds are unauthenticated.
+func assertLoopbackListeners(t *testing.T, cfg *config.Config, allowed ...string) {
 	t.Helper()
 	if len(cfg.EnabledListeners()) == 0 {
 		t.Fatal("no enabled listeners")
@@ -44,6 +47,9 @@ func assertLoopbackListeners(t *testing.T, cfg *config.Config) {
 			continue
 		}
 		host, _, err := net.SplitHostPort(l.Listen)
+		if err == nil && slices.Contains(allowed, host) {
+			continue
+		}
 		if ip := net.ParseIP(host); err != nil || ip == nil || !ip.IsLoopback() {
 			t.Errorf("listener %s binds %q, want loopback", l.Name, l.Listen)
 		}

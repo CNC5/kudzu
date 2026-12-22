@@ -153,6 +153,13 @@ services:
 - DNS lookups are routed by CIDR or the default, not by domain.
 - Routing fails closed: if the container's proxy can't start, the container
   gets no direct path.
+- Containers reach kudzu over the Docker bridge, so `bootstrap docker` needs
+  a socks listener that isn't on loopback. The installer's skeleton config
+  adds one named `docker` on `172.17.0.1:1080`. It is unauthenticated, so any
+  container on the default bridge can use it.
+- `--network host` is refused: the runtime never touches the host's routes.
+  A container started with `--network container:X` uses X's proxy and loses
+  it (without leaking) when X stops.
 
 ## Development
 

@@ -50,9 +50,14 @@ func runBootstrapDocker(root, kudzuConfigPath string) error {
 		return fmt.Errorf("failed to load kudzu config %q: %w", kudzuConfigPath, err)
 	}
 
-	httpL, socksL := cfg.FirstListener(config.ListenerHTTP), cfg.FirstListener(config.ListenerSOCKS)
-	if httpL == nil || socksL == nil {
-		return fmt.Errorf("docker integration needs an http and a socks listener enabled in %q", kudzuConfigPath)
+	httpL := cfg.FirstListener(config.ListenerHTTP)
+	if httpL == nil {
+		return fmt.Errorf("docker integration needs an http listener enabled in %q", kudzuConfigPath)
+	}
+	// Containers reach kudzu over the bridge, never over its loopback.
+	socksL := containerSocksListener(cfg)
+	if socksL == nil {
+		return fmt.Errorf("docker integration needs a socks listener containers can reach in %q: add one on %s:1080 (or 0.0.0.0:1080); a loopback one is unreachable from containers", kudzuConfigPath, dockerBridgeGW)
 	}
 	httpAddr, socksAddr := httpL.Listen, socksL.Listen
 	httpHost, httpPort, err := net.SplitHostPort(httpAddr)
@@ -70,12 +75,6 @@ func runBootstrapDocker(root, kudzuConfigPath string) error {
 	daemonHTTP      := net.JoinHostPort(hostAddr(httpHost), httpPort)
 	containerHTTP   := net.JoinHostPort(containerAddr(httpHost), httpPort)
 	containerSocks5 := net.JoinHostPort(containerAddr(socks5Host), socks5Port)
-
-	ipS := net.ParseIP(socks5Host)
-	if ipS != nil && ipS.IsLoopback() {
-		fmt.Fprintf(os.Stderr, "warning: kudzu SOCKS5 is bound to %s — containers cannot reach it.\n", socksAddr)
-		fmt.Fprintf(os.Stderr, "         Change the socks listener's listen to 0.0.0.0:%s or %s:%s for transparent proxy to work.\n\n", socks5Port, dockerBridgeGW, socks5Port)
-	}
 
 	if err := writeDaemonJSON(root+daemonJSONPath, daemonHTTP, containerHTTP); err != nil {
 		return err
@@ -108,6 +107,31 @@ func runBootstrapDocker(root, kudzuConfigPath string) error {
 		return err
 	}
 	return nil
+}
+
+// containerSocksListener returns the first enabled socks listener that is
+// not bound to loopback, or nil.
+func containerSocksListener(cfg *config.Config) *config.ListenerConfig {
+	for i := range cfg.Listeners {
+		l := &cfg.Listeners[i]
+		if !l.IsEnabled() || l.Type != config.ListenerSOCKS {
+			continue
+		}
+		host, _, err := net.SplitHostPort(l.Listen)
+		if err != nil || isLoopbackHost(host) {
+			continue
+		}
+		return l
+	}
+	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // hostAddr maps a listen bind address to the address the Docker daemon (a host

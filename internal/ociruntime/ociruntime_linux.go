@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -257,6 +258,24 @@ func cmdHook() error {
 		return fmt.Errorf("OCI state has no pid")
 	}
 
+	// The sidecar takes over the netns's default route, which must never be
+	// the host's. A container joining a netns another kudzu container already
+	// proxies (--network container:X) shares that sidecar instead of starting
+	// a second one that would fight it over the TUN and the fwmark rule.
+	ns, err := netnsID(state.Pid)
+	if err != nil {
+		return fmt.Errorf("container netns: %w", err)
+	}
+	if self, err := netnsID(os.Getpid()); err != nil {
+		return fmt.Errorf("host netns: %w", err)
+	} else if ns == self {
+		return fmt.Errorf("kudzu runtime cannot proxy a container sharing the host network namespace (pid=%d)", state.Pid)
+	}
+	if owner := netnsOwner(sidecarConfDir, state.Pid, ns); owner != 0 {
+		log.Printf("container pid=%d joins the netns of kudzu container pid=%d; sharing its sidecar", state.Pid, owner)
+		return nil
+	}
+
 	socks5Addr, xrayBinary, err := readRuntimeConf()
 	if err != nil {
 		return fmt.Errorf("read runtime conf: %w", err)
@@ -347,6 +366,10 @@ func cmdSidecar(args []string) error {
 	if err != nil {
 		return fmt.Errorf("read sidecar conf: %w", err)
 	}
+	// Another sidecar owns this netns; never touch its TUN or routes.
+	if _, err := net.InterfaceByName(tunName); err == nil {
+		return fmt.Errorf("%s already exists in the container netns", tunName)
+	}
 
 	// Fail-closed: bring up the local split-routing xray and confirm it accepts
 	// connections BEFORE installing any routes. If it never comes up we return
@@ -366,6 +389,9 @@ func cmdSidecar(args []string) error {
 
 	localAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(localSocksPort))
 	readyFile := fmt.Sprintf("/tmp/kudzu-sidecar-%d.ready", pid)
+	// routed is set once this sidecar has installed its routes; only then
+	// does it own the TUN and the rules it tears down on exit.
+	var routed atomic.Bool
 
 	// Probe the container's network namespace. prestart hooks fire during runc
 	// create, BEFORE Docker attaches the veth and configures eth0/routes. The
@@ -375,7 +401,11 @@ func cmdSidecar(args []string) error {
 		// Network already configured (hook ran after Docker's network setup).
 		// Bring up the engine and routes now so the container starts proxied.
 		startEngine(localAddr)
+		routed.Store(true)
 		if err := setupTUNRoutes(conf.HostSocksAddr, gwIP, origDev); err != nil {
+			engine.Stop()
+			teardownTUNRoutes()
+			killProc(xrayCmd)
 			return fmt.Errorf("setup TUN routes: %w", err)
 		}
 		os.WriteFile(readyFile, []byte{}, 0o600)
@@ -394,6 +424,7 @@ func cmdSidecar(args []string) error {
 				gwIP, origDev, err := discoverDefaultRoute()
 				if err == nil {
 					startEngine(localAddr)
+					routed.Store(true)
 					if err := setupTUNRoutes(conf.HostSocksAddr, gwIP, origDev); err != nil {
 						log.Printf("setup TUN routes: %v", err)
 					} else {
@@ -430,10 +461,10 @@ func cmdSidecar(args []string) error {
 	}()
 
 	<-ctx.Done()
-	if _, err := net.InterfaceByName(tunName); err == nil {
+	if routed.Load() {
 		engine.Stop()
+		teardownTUNRoutes()
 	}
-	teardownTUNRoutes()
 	return nil
 }
 
@@ -481,16 +512,11 @@ func superviseXray(ctx context.Context, cancel context.CancelFunc, cmd *exec.Cmd
 }
 
 // startEngine creates the kudzu0 TUN via /dev/net/tun + TUNSETIFF, attaches
-// gVisor's netstack, and starts the tun2socks forwarding goroutines. It is a
-// no-op if kudzu0 already exists (a prior hook invocation created it). Must be
+// gVisor's netstack, and starts the tun2socks forwarding goroutines. Must be
 // called only after Docker has finished configuring the container's netns,
 // otherwise the new device stalls Docker's network setup. engine.Start calls
 // log.Fatalf on failure.
 func startEngine(socks5Addr string) {
-	if _, err := net.InterfaceByName(tunName); err == nil {
-		log.Printf("%s already exists; skipping engine start", tunName)
-		return
-	}
 	engine.Insert(&engine.Key{
 		Device:     "tun://" + tunName,
 		Proxy:      "socks5://" + socks5Addr,
@@ -551,8 +577,8 @@ func setupTUNRoutes(hostSocksAddr, gwIP, origDev string) error {
 		{"addr", "add", tunCIDR, "dev", tunName},
 	} {
 		if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
-			// "File exists" is fine — the first sidecar invocation already
-			// configured the interface; just proceed to route setup.
+			// "File exists" is fine: the address is already there; just
+			// proceed to route setup.
 			if !strings.Contains(string(out), "File exists") {
 				return fmt.Errorf("ip %v: %w\n%s", args, err, out)
 			}
@@ -612,6 +638,39 @@ func setupTUNRoutes(hostSocksAddr, gwIP, origDev string) error {
 func teardownTUNRoutes() {
 	exec.Command("ip", "rule", "del", "fwmark", fmt.Sprintf("0x%x", kudzuFwmark), "table", strconv.Itoa(kudzuRouteTable)).Run()
 	exec.Command("ip", "route", "flush", "table", strconv.Itoa(kudzuRouteTable)).Run()
+}
+
+// nsID identifies a network namespace (the nsfs inode of /proc/<pid>/ns/net).
+type nsID struct{ dev, ino uint64 }
+
+func netnsID(pid int) (nsID, error) {
+	fi, err := os.Stat(fmt.Sprintf("/proc/%d/ns/net", pid))
+	if err != nil {
+		return nsID{}, err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nsID{}, fmt.Errorf("no stat for /proc/%d/ns/net", pid)
+	}
+	return nsID{dev: uint64(st.Dev), ino: st.Ino}, nil
+}
+
+// netnsOwner returns the pid of another kudzu container in netns ns, or 0. A
+// container's sidecar conf (dir/sidecar-<pid>.json) exists for as long as its
+// sidecar runs, and the sidecar runs for as long as the container pid lives,
+// so a live pid with a conf in the same netns means that netns is proxied.
+func netnsOwner(dir string, pid int, ns nsID) int {
+	matches, _ := filepath.Glob(filepath.Join(dir, "sidecar-*.json"))
+	for _, m := range matches {
+		p, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(filepath.Base(m), "sidecar-"), ".json"))
+		if err != nil || p == pid {
+			continue
+		}
+		if id, err := netnsID(p); err == nil && id == ns {
+			return p
+		}
+	}
+	return 0
 }
 
 // sidecarLogPath is where a container's sidecar writes its logs. Kept per-pid

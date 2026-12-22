@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"kudzu/internal/config"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,7 +21,7 @@ const (
 
 const unitTemplate = `[Unit]
 Description=kudzu xray-core failover proxy client
-After=network-online.target
+After=network-online.target docker.service
 Wants=network-online.target
 
 [Service]
@@ -184,11 +185,25 @@ func installConfig(srcPath, destPath string) error {
 }
 
 // skeletonConfig builds the config bootstrap writes when none is given: the
-// same defaults `kudzu use` writes for a config at hostPath, with a
+// same defaults `kudzu use` writes for a config at hostPath, plus a socks
+// listener on the docker bridge for the container runtime, with a
 // placeholder subscription.
 func skeletonConfig(hostPath string) (string, error) {
 	cfg := &useConfigFile{}
 	cfg.backfillDefaults(hostPath)
+	var d config.Config
+	d.Defaults()
+	for i := range d.Listeners {
+		d.Listeners[i].Route = ""
+	}
+	d.Listeners = append(d.Listeners, config.ListenerConfig{
+		Name:   "docker",
+		Type:   config.ListenerSOCKS,
+		Listen: net.JoinHostPort(dockerBridgeGW, "1080"),
+	})
+	if err := cfg.Listeners.Encode(d.Listeners); err != nil {
+		return "", err
+	}
 	cfg.Subscriptions = append(cfg.Subscriptions, config.SubscriptionConfig{
 		Name: "my-provider",
 		URL:  "https://example.com/your-subscription-url",

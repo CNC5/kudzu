@@ -35,6 +35,9 @@ spec:
     - name: socks
       type: socks
       listen: "127.0.0.1:1080"
+    # - name: docker          # for `--runtime=kudzu` containers (bootstrap docker)
+    #   type: socks
+    #   listen: "172.17.0.1:1080"
     # - name: socks-entry     # with chains below: leave after the entry hop only
     #   type: socks
     #   listen: "127.0.0.1:1081"
