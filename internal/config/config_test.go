@@ -72,90 +72,161 @@ func TestListenersValidate(t *testing.T) {
 	}
 }
 
-func bridgeCfg(mut func(*BridgeConfig)) *Config {
-	b := &BridgeConfig{
-		Name:    "br-kz",
+func bridgeCfg(mut func(*ListenerConfig)) *Config {
+	b := ListenerConfig{
+		Type:    ListenerBridge,
+		Device:  "br-kz",
 		Address: "10.77.0.1/24",
 		DHCP:    &DHCPConfig{Range: "10.77.0.100-10.77.0.200"},
 	}
 	if mut != nil {
-		mut(b)
+		mut(&b)
 	}
-	c := &Config{Links: []string{"x"}, Listeners: []ListenerConfig{{Type: ListenerTUN}}, Bridge: b}
+	c := &Config{Links: []string{"x"}, Listeners: []ListenerConfig{b}}
 	c.Defaults()
 	return c
 }
 
 func TestBridgeValidation(t *testing.T) {
-	if err := bridgeCfg(nil).Validate(); err != nil {
+	// A bridge alone is a complete listener: no tun listener needed.
+	c := bridgeCfg(nil)
+	if err := c.Validate(); err != nil {
 		t.Fatalf("valid bridge rejected: %v", err)
 	}
-	c := bridgeCfg(nil)
-	if d := c.Bridge.DHCP; d.Lease != 12*time.Hour || len(d.DNS) != 1 {
+	b := c.Listeners[0]
+	if b.Name != "bridge" || b.Route != DefaultChain || b.MTU != 1500 || b.Tun != "kzb-br-kz" || b.RouteTable != DefaultRouteTable {
+		t.Errorf("bridge defaults not applied: %+v", b)
+	}
+	if d := b.DHCP; d.Lease != 12*time.Hour || len(d.DNS) != 1 {
 		t.Errorf("dhcp defaults not applied: %+v", d)
 	}
 
-	bad := map[string]func(*BridgeConfig){
-		"no name":          func(b *BridgeConfig) { b.Name = "" },
-		"bad address":      func(b *BridgeConfig) { b.Address = "10.77.0.1" },
-		"ipv6 address":     func(b *BridgeConfig) { b.Address = "fd00::1/64" },
-		"no range":         func(b *BridgeConfig) { b.DHCP.Range = "" },
-		"reversed range":   func(b *BridgeConfig) { b.DHCP.Range = "10.77.0.200-10.77.0.100" },
-		"range off subnet": func(b *BridgeConfig) { b.DHCP.Range = "10.78.0.100-10.78.0.200" },
-		"range has gw":     func(b *BridgeConfig) { b.DHCP.Range = "10.77.0.1-10.77.0.200" },
-		"short lease":      func(b *BridgeConfig) { b.DHCP.Lease = time.Second },
-		"bad dns":          func(b *BridgeConfig) { b.DHCP.DNS = []string{"nope"} },
-		"bad mac":          func(b *BridgeConfig) { b.DHCP.Reservations = map[string]string{"zz": "10.77.0.50"} },
-		"reservation gw":   func(b *BridgeConfig) { b.DHCP.Reservations = map[string]string{"aa:bb:cc:dd:ee:ff": "10.77.0.1"} },
-		"reservation off":  func(b *BridgeConfig) { b.DHCP.Reservations = map[string]string{"aa:bb:cc:dd:ee:ff": "10.9.0.5"} },
-		"reservation dup ip": func(b *BridgeConfig) {
+	bad := map[string]func(*ListenerConfig){
+		"no device":        func(b *ListenerConfig) { b.Device = "" },
+		"long device":      func(b *ListenerConfig) { b.Device = "a-very-long-bridge" },
+		"bad tun":          func(b *ListenerConfig) { b.Tun = "a/b" },
+		"tun is bridge":    func(b *ListenerConfig) { b.Tun = "br-kz" },
+		"listen":           func(b *ListenerConfig) { b.Listen = "127.0.0.1:1" },
+		"bad address":      func(b *ListenerConfig) { b.Address = "10.77.0.1" },
+		"ipv6 address":     func(b *ListenerConfig) { b.Address = "fd00::1/64" },
+		"no range":         func(b *ListenerConfig) { b.DHCP.Range = "" },
+		"reversed range":   func(b *ListenerConfig) { b.DHCP.Range = "10.77.0.200-10.77.0.100" },
+		"range off subnet": func(b *ListenerConfig) { b.DHCP.Range = "10.78.0.100-10.78.0.200" },
+		"range has gw":     func(b *ListenerConfig) { b.DHCP.Range = "10.77.0.1-10.77.0.200" },
+		"short lease":      func(b *ListenerConfig) { b.DHCP.Lease = time.Second },
+		"bad dns":          func(b *ListenerConfig) { b.DHCP.DNS = []string{"nope"} },
+		"bad mac":          func(b *ListenerConfig) { b.DHCP.Reservations = map[string]string{"zz": "10.77.0.50"} },
+		"reservation gw":   func(b *ListenerConfig) { b.DHCP.Reservations = map[string]string{"aa:bb:cc:dd:ee:ff": "10.77.0.1"} },
+		"reservation off":  func(b *ListenerConfig) { b.DHCP.Reservations = map[string]string{"aa:bb:cc:dd:ee:ff": "10.9.0.5"} },
+		"reservation dup ip": func(b *ListenerConfig) {
 			b.DHCP.Reservations = map[string]string{"aa:bb:cc:dd:ee:01": "10.77.0.50", "aa:bb:cc:dd:ee:02": "10.77.0.50"}
 		},
-		"unknown tun": func(b *BridgeConfig) { b.Tun = "nope" },
 	}
 	for name, mut := range bad {
 		if err := bridgeCfg(mut).Validate(); err == nil {
 			t.Errorf("%s: expected validation error", name)
 		}
 	}
+	// Bridge fields on other listeners are refused.
+	c = &Config{Links: []string{"x"}, Listeners: []ListenerConfig{{Type: ListenerTUN, Create: true}}}
+	c.Defaults()
+	if err := c.Validate(); err == nil {
+		t.Errorf("create on a tun listener validated")
+	}
 }
 
-func TestBridgeRouteTableAndTun(t *testing.T) {
-	c := bridgeCfg(nil)
-	if got := c.Bridge.RouteTable; got != DefaultRouteTable {
-		t.Errorf("routeTable default = %d, want %d", got, DefaultRouteTable)
-	}
-	if c.Bridge.Tun != "tun" || c.BridgeTun() == nil {
-		t.Errorf("bridge tun default = %q", c.Bridge.Tun)
-	}
+func TestBridgeRouteTable(t *testing.T) {
 	for _, tbl := range []int{-1, 253, 254, 255, 32765, 40000} {
-		c := bridgeCfg(func(b *BridgeConfig) { b.RouteTable = tbl })
+		c := bridgeCfg(func(b *ListenerConfig) { b.RouteTable = tbl })
 		if err := c.Validate(); err == nil {
 			t.Errorf("routeTable %d should be rejected", tbl)
 		}
 	}
-	if err := bridgeCfg(func(b *BridgeConfig) { b.RouteTable = 9000 }).Validate(); err != nil {
+	if err := bridgeCfg(func(b *ListenerConfig) { b.RouteTable = 9000 }).Validate(); err != nil {
 		t.Errorf("routeTable 9000 should be fine: %v", err)
 	}
+}
 
-	// The bridge is always sealed into a tun device, so one is mandatory.
-	noTun := &Config{Links: []string{"x"}, Bridge: &BridgeConfig{Name: "br0", Address: "10.0.0.1/24"}}
-	noTun.Defaults()
-	if err := noTun.Validate(); err == nil || !strings.Contains(err.Error(), "tun") {
-		t.Errorf("bridge without tun must be rejected with a tun hint, got %v", err)
+// twoBridges is two bridge listeners and a tun listener, before Defaults.
+func twoBridges() *Config {
+	return &Config{Links: []string{"x"}, Listeners: []ListenerConfig{
+		{Name: "a", Type: ListenerBridge, Device: "br-a", Address: "10.77.0.1/24"},
+		{Name: "b", Type: ListenerBridge, Device: "br-b", Address: "10.78.0.1/24"},
+		{Name: "t", Type: ListenerTUN},
+	}}
+}
+
+func TestSeveralBridges(t *testing.T) {
+	c := twoBridges()
+	c.Defaults()
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
 	}
-	off := false
-	offTun := bridgeCfg(nil)
-	offTun.Listeners[0].Enabled = &off
-	offTun.Listeners = append(offTun.Listeners, ListenerConfig{Name: "http", Type: ListenerHTTP, Listen: "127.0.0.1:8080", Route: DefaultChain})
-	if err := offTun.Validate(); err == nil {
-		t.Errorf("bridge with tun disabled must be rejected")
+	a, b := c.Listeners[0], c.Listeners[1]
+	if a.Tun != "kzb-br-a" || b.Tun != "kzb-br-b" || a.RouteTable != 7100 || b.RouteTable != 7102 {
+		t.Errorf("a %s/%d, b %s/%d", a.Tun, a.RouteTable, b.Tun, b.RouteTable)
 	}
-	// Two tuns: the bridge must say which.
-	two := &Config{Links: []string{"x"}, Listeners: []ListenerConfig{{Name: "a", Type: ListenerTUN}, {Name: "b", Type: ListenerTUN, Device: "tun1", Address: "10.1.0.1/24"}}, Bridge: &BridgeConfig{Name: "br0", Address: "10.0.0.1/24"}}
-	two.Defaults()
-	if err := two.Validate(); err == nil {
-		t.Errorf("bridge with two tuns and no bridge.tun must be rejected")
+
+	// An explicit table steers the automatic ones around it.
+	c = twoBridges()
+	c.Listeners[1].RouteTable = 7101
+	c.Defaults()
+	if got := c.Listeners[0].RouteTable; got != 7104 {
+		t.Errorf("auto table next to 7101 = %d, want 7104", got)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, edit := range map[string]func(*Config){
+		"tables too close":  func(c *Config) { c.Listeners[0].RouteTable, c.Listeners[1].RouteTable = 9000, 9001 },
+		"same subnet":       func(c *Config) { c.Listeners[1].Address = "10.77.0.2/24" },
+		"nested subnet":     func(c *Config) { c.Listeners[1].Address = "10.77.0.129/25" },
+		"tun subnet":        func(c *Config) { c.Listeners[2].Address = "10.78.0.5/16" },
+		"same device":       func(c *Config) { c.Listeners[1].Device = "br-a" },
+		"explicit tun dupe": func(c *Config) { c.Listeners[1].Tun = "tun0" },
+	} {
+		c := twoBridges()
+		edit(c)
+		c.Defaults()
+		if err := c.Validate(); err == nil {
+			t.Errorf("%s: validated", name)
+		}
+	}
+}
+
+func TestBridgeTunNames(t *testing.T) {
+	// A tun listener already called kzb-br-a pushes the bridge's tun on.
+	c := twoBridges()
+	c.Listeners[2].Device = "kzb-br-a"
+	c.Defaults()
+	if got := c.Listeners[0].Tun; got != "kzb-br-a-2" {
+		t.Errorf("tun next to a taken name = %q", got)
+	}
+	// Long bridge names are cut to 15 characters, suffix included, and two
+	// bridges cut to the same prefix still get distinct tuns.
+	c = &Config{Links: []string{"x"}, Listeners: []ListenerConfig{
+		{Name: "a", Type: ListenerBridge, Device: "bridge-guests-1", Address: "10.77.0.1/24"},
+		{Name: "b", Type: ListenerBridge, Device: "bridge-guests-2", Address: "10.78.0.1/24"},
+	}}
+	c.Defaults()
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if a, b := c.Listeners[0].Tun, c.Listeners[1].Tun; a != "kzb-bridge-gues" || b != "kzb-bridge-gu-2" {
+		t.Errorf("tuns %q %q", a, b)
+	}
+	for _, n := range TunCandidates("bridge-guests-1") {
+		if len(n) > 15 {
+			t.Fatalf("candidate %q too long", n)
+		}
+	}
+}
+
+func TestTopLevelBridgeRefused(t *testing.T) {
+	_, err := Parse([]byte("apiVersion: kudzu/v1alpha1\nkind: NodeConfig\nmetadata: {name: n}\nspec:\n  links: [x]\n  bridge: {name: br0, address: 10.0.0.1/24}\n"))
+	if err == nil || !strings.Contains(err.Error(), "bridge") {
+		t.Errorf("top-level bridge: %v", err)
 	}
 }
 

@@ -166,7 +166,6 @@ func defaultSubscription(url string) config.SubscriptionConfig {
 type useConfigFile struct {
 	Cores                yaml.Node                   `yaml:"cores,omitempty"`
 	Listeners            yaml.Node                   `yaml:"listeners,omitempty"`
-	Bridge               yaml.Node                   `yaml:"bridge,omitempty"`
 	Subscriptions        []config.SubscriptionConfig `yaml:"subscriptions,omitempty"`
 	Links                []string                    `yaml:"links,omitempty"`
 	Pools                yaml.Node                   `yaml:"pools,omitempty"`

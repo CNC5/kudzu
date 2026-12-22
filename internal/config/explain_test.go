@@ -61,10 +61,10 @@ func TestDocsCoverConfig(t *testing.T) {
 
 func TestExplain(t *testing.T) {
 	doc, kids, err := Explain("listeners", false)
-	if err != nil || doc.Path != "listeners" || len(kids) != 8 {
+	if err != nil || doc.Path != "listeners" || len(kids) != 12 {
 		t.Fatalf("listeners: doc=%v kids=%d err=%v", doc, len(kids), err)
 	}
-	if _, rec, _ := Explain("bridge", true); len(rec) <= 6 {
+	if _, rec, _ := Explain("listeners.dhcp", true); len(rec) != 5 {
 		t.Errorf("recursive should include dhcp descendants, got %d", len(rec))
 	}
 	if d, kids, _ := Explain("subscriptions[].filter", false); d == nil || len(kids) != 6 {

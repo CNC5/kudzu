@@ -97,7 +97,9 @@ func (o *overview) view(m *Model) string {
 		}
 		row(l.Name, line)
 	}
-	row("bridge", control.BridgeLine(s))
+	for _, br := range s.Bridges {
+		row("bridge "+br.Name, control.BridgeLine(br))
+	}
 	row("subscriptions", fmt.Sprintf("%d · standalone links %d", s.Subscriptions, s.Links))
 	lr := "never"
 	if !s.LastRefresh.IsZero() {

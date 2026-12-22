@@ -333,6 +333,68 @@ func TestConfigEditorListeners(t *testing.T) {
 	}
 }
 
+func TestConfigEditorBridge(t *testing.T) {
+	f := newFake()
+	m := start(f)
+	keys(m, "5", "left")
+	// A bridge needs no tun listener: it brings its own tun device.
+	keys(m, "a", "b")
+	in := m.cfg.form.inputs
+	if len(in) != 13 {
+		t.Fatalf("bridge form has %d fields", len(in))
+	}
+	in[0].SetValue("guests")
+	in[1].SetValue("br-kz")
+	in[2].SetValue("10.77.0.1/24")
+	in[7].SetValue("10.78.0.100-10.78.0.200") // outside the bridge subnet
+	in[9].SetValue("6h")
+	keys(m, "enter")
+	if m.cfg.form == nil || !strings.Contains(m.cfg.form.err, "dhcp range") {
+		t.Fatalf("bad dhcp range accepted (form %v)", m.cfg.form)
+	}
+	m.cfg.form.inputs[7].SetValue("10.77.0.100-10.77.0.200")
+	keys(m, "enter")
+	if m.cfg.form != nil {
+		t.Fatalf("bridge form still open: %s", m.cfg.form.err)
+	}
+	if m.cfg.verr != nil {
+		t.Fatalf("invalid: %v\n%s", m.cfg.verr, m.cfg.content)
+	}
+	b := m.cfg.listeners[2]
+	if b.DHCP == nil || len(b.DHCP.DNS) != 0 || b.Tun != "" || b.RouteTable != 0 {
+		t.Fatalf("defaults leaked into the edit: %+v %+v", b, b.DHCP)
+	}
+	for _, unwanted := range []string{"lease: 0s", "routeTable", "tun:", "6h0m0s", "create:"} {
+		if strings.Contains(m.cfg.content, unwanted) {
+			t.Errorf("wrote %q:\n%s", unwanted, m.cfg.content)
+		}
+	}
+	// Switching it off writes enabled: false; on again drops it.
+	m.cfg.cur[paneListeners] = 2
+	keys(m, "t")
+	if m.cfg.listeners[2].IsEnabled() || !strings.Contains(m.cfg.content, "enabled: false") {
+		t.Fatalf("toggle:\n%s", m.cfg.content)
+	}
+	keys(m, "t")
+	keys(m, "w", "y")
+	cfg, err := config.Parse([]byte(f.put))
+	if err != nil {
+		t.Fatalf("%v\n%s", err, f.put)
+	}
+	cfg.Defaults()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("%v\n%s", err, f.put)
+	}
+	g := cfg.Listeners[2]
+	if g.Type != config.ListenerBridge || g.Name != "guests" || g.Device != "br-kz" || g.Tun != "kzb-br-kz" || g.DHCP.Lease != 6*time.Hour {
+		t.Fatalf("written: %+v", g)
+	}
+	if !strings.Contains(f.put, "# keep me") {
+		t.Errorf("lost a comment:\n%s", f.put)
+	}
+
+}
+
 func TestChainRenameRewritesRoutes(t *testing.T) {
 	f := newFake()
 	m := start(f)

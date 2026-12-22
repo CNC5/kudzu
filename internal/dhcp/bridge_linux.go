@@ -20,22 +20,22 @@ import (
 //
 // It reports whether this call created the bridge, so the caller can record that
 // kudzu owns it (and may delete it on `kudzu unseal`).
-func EnsureBridge(ctx context.Context, b *config.BridgeConfig) (created bool, err error) {
+func EnsureBridge(ctx context.Context, b config.ListenerConfig) (created bool, err error) {
 	if _, _, err := b.ParseAddress(); err != nil {
 		return false, err
 	}
-	if !linkExists(ctx, b.Name) {
+	if !linkExists(ctx, b.Device) {
 		if !b.Create {
-			return false, fmt.Errorf("bridge %s does not exist (set bridge.create: true to let kudzu create it)", b.Name)
+			return false, fmt.Errorf("bridge %s does not exist (set create: true on the bridge listener to let kudzu create it)", b.Device)
 		}
-		if err := netutil.IP(ctx, "link", "add", "name", b.Name, "type", "bridge"); err != nil {
+		if err := netutil.IP(ctx, "link", "add", "name", b.Device, "type", "bridge"); err != nil {
 			return false, err
 		}
 		created = true
 	}
 	for _, args := range [][]string{
-		{"addr", "replace", b.Address, "dev", b.Name},
-		{"link", "set", b.Name, "up"},
+		{"addr", "replace", b.Address, "dev", b.Device},
+		{"link", "set", b.Device, "up"},
 	} {
 		if err := netutil.IP(ctx, args...); err != nil {
 			return created, err
@@ -43,10 +43,10 @@ func EnsureBridge(ctx context.Context, b *config.BridgeConfig) (created bool, er
 	}
 	// Guests are routed through an IPv4 tunnel; an unmanaged v6 path on the bridge
 	// would bypass it, so keep the bridge v4-only.
-	v6 := filepath.Join("/proc/sys/net/ipv6/conf", b.Name, "disable_ipv6")
+	v6 := filepath.Join("/proc/sys/net/ipv6/conf", b.Device, "disable_ipv6")
 	if _, err := os.Stat(v6); err == nil {
 		if err := os.WriteFile(v6, []byte("1"), 0o644); err != nil {
-			return created, fmt.Errorf("disable ipv6 on %s: %w", b.Name, err)
+			return created, fmt.Errorf("disable ipv6 on %s: %w", b.Device, err)
 		}
 	}
 	return created, nil

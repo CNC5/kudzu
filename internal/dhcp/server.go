@@ -26,12 +26,12 @@ type Options struct {
 	LeaseFile    string
 }
 
-// OptionsFromConfig resolves a bridge's DHCP block. tunMTU is the MTU of the TUN
-// device guests are routed into (0 if the tun listener is off); it is advertised
-// when dhcp.mtu is unset so guests do not send packets the tunnel would drop.
+// OptionsFromConfig resolves a bridge listener's DHCP block. The MTU of the
+// bridge's tun device is advertised when dhcp.mtu is unset, so guests do not
+// send packets the tunnel would drop. Leases persist to LeaseFile(dataDir, b).
 // It returns (nil, nil) when the bridge has no dhcp block.
-func OptionsFromConfig(b *config.BridgeConfig, tunMTU int, dataDir string) (*Options, error) {
-	if b == nil || b.DHCP == nil {
+func OptionsFromConfig(b config.ListenerConfig, dataDir string) (*Options, error) {
+	if b.DHCP == nil {
 		return nil, nil
 	}
 	gw, subnet, err := b.ParseAddress()
@@ -47,7 +47,7 @@ func OptionsFromConfig(b *config.BridgeConfig, tunMTU int, dataDir string) (*Opt
 		return nil, err
 	}
 	o := &Options{
-		Interface:    b.Name,
+		Interface:    b.Device,
 		Gateway:      gw,
 		Subnet:       subnet,
 		First:        first,
@@ -55,15 +55,20 @@ func OptionsFromConfig(b *config.BridgeConfig, tunMTU int, dataDir string) (*Opt
 		Lease:        b.DHCP.Lease,
 		MTU:          b.DHCP.MTU,
 		Reservations: res,
-		LeaseFile:    filepath.Join(dataDir, "dhcp-leases.json"),
+		LeaseFile:    LeaseFile(dataDir, b.Name),
 	}
 	if o.MTU == 0 {
-		o.MTU = tunMTU
+		o.MTU = b.MTU
 	}
 	for _, s := range b.DHCP.DNS {
 		o.DNS = append(o.DNS, net.ParseIP(s).To4())
 	}
 	return o, nil
+}
+
+// LeaseFile is where the bridge listener named listener keeps its leases.
+func LeaseFile(dataDir, listener string) string {
+	return filepath.Join(dataDir, "dhcp-leases-"+listener+".json")
 }
 
 // Server answers DHCPv4 requests on one interface.

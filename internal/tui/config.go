@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"gopkg.in/yaml.v3"
@@ -161,7 +162,11 @@ func (c *configEditor) render() {
 		c.content, c.verr = c.base, err
 		return
 	}
-	set := map[string]any{"links": c.links, "pools": c.pools, "chains": c.chains, "listeners": c.listeners}
+	ls := make([]listenerYAML, len(c.listeners))
+	for i, l := range c.listeners {
+		ls[i] = toListenerYAML(l)
+	}
+	set := map[string]any{"links": c.links, "pools": c.pools, "chains": c.chains, "listeners": ls}
 	subs := make([]subYAML, len(c.subs))
 	for i, s := range c.subs {
 		subs[i] = subYAML{URL: s.URL, Name: s.Name, UserAgent: s.UserAgent, Headers: s.Headers, Filter: s.Filter}
@@ -700,8 +705,8 @@ func (c *configEditor) add(m *Model) {
 		open := func(typ string) tea.Cmd {
 			return func() tea.Msg { return editDone{func() { c.listenerForm("new "+typ+" listener", -1, typ) }} }
 		}
-		m.prompt = &prompt{text: "listener type: [h]ttp [s]ocks [t]un", keys: map[string]tea.Cmd{
-			"h": open(config.ListenerHTTP), "s": open(config.ListenerSOCKS), "t": open(config.ListenerTUN),
+		m.prompt = &prompt{text: "listener type: [h]ttp [s]ocks [t]un [b]ridge", keys: map[string]tea.Cmd{
+			"h": open(config.ListenerHTTP), "s": open(config.ListenerSOCKS), "t": open(config.ListenerTUN), "b": open(config.ListenerBridge),
 		}}
 	}
 }
@@ -784,6 +789,9 @@ func (c *configEditor) del(m *Model) {
 		}
 	case paneListeners:
 		what = "listener " + c.listeners[i].Name
+		if c.listeners[i].Type == config.ListenerBridge {
+			what += " (its bridge stays sealed until kudzu unseal)"
+		}
 		do = func() {
 			c.listeners = slices.Delete(c.listeners, i, i+1)
 			c.touch("listeners")
@@ -922,7 +930,14 @@ func (c *configEditor) view(m *Model) string {
 			if route == "" && len(chains) == 1 {
 				route = chains[0] + dimStyle.Render(" (default)")
 			}
-			row := pad(l.Name, 16) + " " + pad(l.Type, 5) + " " + pad(listenerBind(l), 24) + " ─▶ " + control.OrOff(route)
+			row := pad(l.Name, 16) + " " + pad(l.Type, 6) + " " + pad(listenerBind(l), 24) + " ─▶ " + control.OrOff(route)
+			if l.Type == config.ListenerBridge {
+				extra := "tun " + cmp.Or(l.Tun, "auto")
+				if l.DHCP != nil {
+					extra += " · dhcp " + l.DHCP.Range
+				}
+				row += dimStyle.Render("  " + extra)
+			}
 			if !l.IsEnabled() {
 				row = dimStyle.Render(row + "  (off)")
 			}
@@ -976,10 +991,110 @@ func listenerBind(l config.ListenerConfig) string {
 	case config.ListenerTUN:
 		dev, addr := cmp.Or(l.Device, "tun0"), cmp.Or(l.Address, "10.0.0.1/24")
 		return dev + " " + addr
+	case config.ListenerBridge:
+		return l.Device + " " + l.Address
 	case config.ListenerSOCKS:
 		return cmp.Or(l.Listen, "127.0.0.1:1080")
 	}
 	return cmp.Or(l.Listen, "127.0.0.1:8080")
+}
+
+// listenerYAML writes a listener without its unset keys, a DHCP lease as
+// written by hand.
+type listenerYAML struct {
+	Name       string    `yaml:"name,omitempty"`
+	Type       string    `yaml:"type"`
+	Enabled    *bool     `yaml:"enabled,omitempty"`
+	Listen     string    `yaml:"listen,omitempty"`
+	Device     string    `yaml:"device,omitempty"`
+	Address    string    `yaml:"address,omitempty"`
+	MTU        int       `yaml:"mtu,omitempty"`
+	Tun        string    `yaml:"tun,omitempty"`
+	Create     bool      `yaml:"create,omitempty"`
+	RouteTable int       `yaml:"routeTable,omitempty"`
+	DHCP       *dhcpYAML `yaml:"dhcp,omitempty"`
+	Route      string    `yaml:"route,omitempty"`
+}
+
+type dhcpYAML struct {
+	Range        string            `yaml:"range"`
+	DNS          []string          `yaml:"dns,omitempty,flow"`
+	Lease        string            `yaml:"lease,omitempty"`
+	MTU          int               `yaml:"mtu,omitempty"`
+	Reservations map[string]string `yaml:"reservations,omitempty"`
+}
+
+func toListenerYAML(l config.ListenerConfig) listenerYAML {
+	out := listenerYAML{Name: l.Name, Type: l.Type, Enabled: l.Enabled, Listen: l.Listen, Device: l.Device, Address: l.Address, MTU: l.MTU,
+		Tun: l.Tun, Create: l.Create, RouteTable: l.RouteTable, Route: l.Route}
+	if d := l.DHCP; d != nil {
+		out.DHCP = &dhcpYAML{Range: d.Range, DNS: d.DNS, Lease: durationText(d.Lease), MTU: d.MTU, Reservations: d.Reservations}
+	}
+	return out
+}
+
+// durationText writes d as it would be written by hand: 12h, not 12h0m0s.
+func durationText(d time.Duration) string {
+	if d == 0 {
+		return ""
+	}
+	s := d.String()
+	if strings.HasSuffix(s, "m0s") {
+		s = strings.TrimSuffix(s, "0s")
+	}
+	if strings.HasSuffix(s, "h0m") {
+		s = strings.TrimSuffix(s, "0m")
+	}
+	return s
+}
+
+// parseYesNo reads a yes/no field; "" is def.
+func parseYesNo(label, v string, def bool) (bool, error) {
+	switch strings.ToLower(v) {
+	case "":
+		return def, nil
+	case "yes", "y", "true", "on":
+		return true, nil
+	case "no", "n", "false", "off":
+		return false, nil
+	}
+	return false, fmt.Errorf("%s: yes or no", label)
+}
+
+// optInt reads an optional number field in [lo, hi]; "" is 0.
+func optInt(label, v string, lo, hi int) (int, error) {
+	if v == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < lo || n > hi {
+		return 0, fmt.Errorf("%s: a number from %d to %d", label, lo, hi)
+	}
+	return n, nil
+}
+
+func yesNo(b bool) string {
+	if b {
+		return "yes"
+	}
+	return "no"
+}
+
+func numText(n int) string {
+	if n == 0 {
+		return ""
+	}
+	return strconv.Itoa(n)
+}
+
+func validDevice(label, dev string, required bool) error {
+	if dev == "" && !required {
+		return nil
+	}
+	if dev == "" || len(dev) > 15 || strings.ContainsAny(dev, "/ \t") {
+		return fmt.Errorf("%s: 1-15 characters without spaces or slashes", label)
+	}
+	return nil
 }
 
 // listenerForm adds (i < 0) or edits listener i of type typ. Fields left
@@ -995,26 +1110,43 @@ func (c *configEditor) listenerForm(title string, i int, typ string) {
 	if len(chains) == 1 {
 		routeHint = "default " + chains[0] + "; or <chain>/<hop>"
 	}
-	enabled := "yes"
-	if !l.IsEnabled() {
-		enabled = "no"
-	}
 	fields := []field{{"name", l.Name, "a lowercase DNS label, default " + typ}}
-	if typ == config.ListenerTUN {
-		mtu := ""
-		if l.MTU != 0 {
-			mtu = strconv.Itoa(l.MTU)
-		}
+	switch typ {
+	case config.ListenerTUN:
 		fields = append(fields,
 			field{"device", l.Device, "tun0"},
 			field{"address", l.Address, "10.0.0.1/24"},
-			field{"mtu", mtu, "1500"})
-	} else {
+			field{"mtu", numText(l.MTU), "1500"})
+	case config.ListenerBridge:
+		var d config.DHCPConfig
+		if l.DHCP != nil {
+			d = *l.DHCP
+		}
+		dhcpHint := "first-last, e.g. 10.77.0.100-10.77.0.250; empty: no DHCP"
+		if len(d.Reservations) > 0 {
+			dhcpHint += fmt.Sprintf(" (%d reservations: E edits them)", len(d.Reservations))
+		}
+		fields = append(fields,
+			field{"bridge device", l.Device, "e.g. br-kz"},
+			field{"address", l.Address, "kudzu's address on the bridge, e.g. 10.77.0.1/24"},
+			field{"create bridge", yesNo(l.Create), "yes: create it when missing"},
+			field{"tun device", l.Tun, "auto: kzb-<bridge device>"},
+			field{"tun mtu", numText(l.MTU), "1500"},
+			field{"route table", numText(l.RouteTable), "auto: 7100, 7102, ..."},
+			field{"dhcp range", d.Range, dhcpHint},
+			field{"dhcp dns", strings.Join(d.DNS, ", "), "1.1.1.1"},
+			field{"dhcp lease", durationText(d.Lease), "12h"},
+			field{"dhcp mtu", numText(d.MTU), "the tun mtu"})
+	default:
 		fields = append(fields, field{"listen", l.Listen, listenerBind(config.ListenerConfig{Type: typ})})
 	}
-	fields = append(fields, field{"route", l.Route, routeHint}, field{"enabled", enabled, "yes or no"})
-	c.form = newForm(title, fields, func(v []string) error {
-		nl := config.ListenerConfig{Type: typ, Name: v[0]}
+	fields = append(fields, field{"route", l.Route, routeHint}, field{"enabled", yesNo(l.IsEnabled()), "yes or no"})
+	c.form = newForm(title, fields, func(vals []string) error {
+		v := make(map[string]string, len(fields))
+		for j, f := range fields {
+			v[f.label] = vals[j]
+		}
+		nl := config.ListenerConfig{Type: typ, Name: v["name"]}
 		name := cmp.Or(nl.Name, typ)
 		if !config.NameRE.MatchString(name) {
 			return fmt.Errorf("name: %q is not a lowercase DNS label", name)
@@ -1024,35 +1156,89 @@ func (c *configEditor) listenerForm(title string, i int, typ string) {
 				return fmt.Errorf("name: listener %q exists", name)
 			}
 		}
-		rest := v[1:]
-		if typ == config.ListenerTUN {
-			nl.Device, nl.Address = rest[0], rest[1]
-			if len(nl.Device) > 15 || strings.ContainsAny(nl.Device, "/ \t") {
-				return errors.New("device: 1-15 characters without spaces or slashes")
+		var err error
+		switch typ {
+		case config.ListenerTUN:
+			nl.Device, nl.Address = v["device"], v["address"]
+			if err := validDevice("device", nl.Device, false); err != nil {
+				return err
 			}
 			if nl.Address != "" {
 				if _, _, err := net.ParseCIDR(nl.Address); err != nil {
 					return fmt.Errorf("address: want a CIDR such as 10.0.0.1/24")
 				}
 			}
-			if rest[2] != "" {
-				mtu, err := strconv.Atoi(rest[2])
-				if err != nil || mtu < 576 || mtu > 65535 {
-					return errors.New("mtu: a number from 576 to 65535")
-				}
-				nl.MTU = mtu
+			if nl.MTU, err = optInt("mtu", v["mtu"], 576, 65535); err != nil {
+				return err
 			}
-			rest = rest[3:]
-		} else {
-			nl.Listen = rest[0]
+		case config.ListenerBridge:
+			nl.Device, nl.Address, nl.Tun = v["bridge device"], v["address"], v["tun device"]
+			if err := validDevice("bridge device", nl.Device, true); err != nil {
+				return err
+			}
+			if err := validDevice("tun device", nl.Tun, false); err != nil {
+				return err
+			}
+			if ip, _, err := net.ParseCIDR(nl.Address); err != nil || ip.To4() == nil {
+				return fmt.Errorf("address: want an IPv4 CIDR such as 10.77.0.1/24")
+			}
+			if nl.Create, err = parseYesNo("create bridge", v["create bridge"], false); err != nil {
+				return err
+			}
+			if nl.MTU, err = optInt("tun mtu", v["tun mtu"], 576, 65535); err != nil {
+				return err
+			}
+			if nl.RouteTable, err = optInt("route table", v["route table"], 1, 32764); err != nil {
+				return err
+			}
+			if r := v["dhcp range"]; r != "" {
+				d := &config.DHCPConfig{Range: r, DNS: splitList(v["dhcp dns"])}
+				if l.DHCP != nil {
+					d.Reservations = l.DHCP.Reservations
+				}
+				for _, s := range d.DNS {
+					if net.ParseIP(s) == nil {
+						return fmt.Errorf("dhcp dns: %q is not an IP address", s)
+					}
+				}
+				if s := v["dhcp lease"]; s != "" {
+					if d.Lease, err = time.ParseDuration(s); err != nil || d.Lease < time.Minute {
+						return errors.New("dhcp lease: a duration of at least 1m, e.g. 12h")
+					}
+				}
+				if d.MTU, err = optInt("dhcp mtu", v["dhcp mtu"], 576, 65535); err != nil {
+					return err
+				}
+				nl.DHCP = d
+			}
+			// The rest (dhcp range against the subnet, overlaps with other
+			// listeners) is the config's own check.
+			// Defaults fills in DHCP blocks, so it gets copies.
+			check := c.resolved()
+			for j, o := range append(slices.Clone(c.listeners), nl) {
+				if j == i {
+					continue
+				}
+				if o.DHCP != nil {
+					d := *o.DHCP
+					o.DHCP = &d
+				}
+				check.Listeners = append(check.Listeners, o)
+			}
+			check.Defaults()
+			if err := check.Validate(); err != nil && strings.Contains(err.Error(), "listeners."+name+":") {
+				_, msg, _ := strings.Cut(err.Error(), "listeners."+name+": ")
+				return errors.New(msg)
+			}
+		default:
+			nl.Listen = v["listen"]
 			if nl.Listen != "" {
 				if _, _, err := net.SplitHostPort(nl.Listen); err != nil {
 					return fmt.Errorf("listen: want host:port: %w", err)
 				}
 			}
-			rest = rest[1:]
 		}
-		nl.Route = rest[0]
+		nl.Route = v["route"]
 		if nl.Route != "" {
 			if _, err := c.resolved().ParseRoute(nl.Route); err != nil {
 				return fmt.Errorf("route: %w", err)
@@ -1060,12 +1246,12 @@ func (c *configEditor) listenerForm(title string, i int, typ string) {
 		} else if len(chains) != 1 {
 			return fmt.Errorf("route: required with several chains (%s)", strings.Join(chains, ", "))
 		}
-		switch strings.ToLower(rest[1]) {
-		case "", "yes", "y", "true", "on":
-		case "no", "n", "false", "off":
+		on, err := parseYesNo("enabled", v["enabled"], true)
+		if err != nil {
+			return err
+		}
+		if !on {
 			nl.Enabled = new(bool)
-		default:
-			return errors.New("enabled: yes or no")
 		}
 		if i < 0 {
 			c.listeners = append(c.listeners, nl)

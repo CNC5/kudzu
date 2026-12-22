@@ -14,17 +14,13 @@ type Status struct {
 	// standalone links.
 	Subscriptions int `json:"subscriptions"`
 	Links         int `json:"links"`
-	// Bridge is the bridge device ("" when off) and BridgeTun the tun
-	// listener it is sealed into.
-	Bridge         string      `json:"bridge"`
-	BridgeTun      string      `json:"bridge_tun,omitempty"`
-	BridgeAttached bool        `json:"bridge_attached"`
-	DHCPLeases     []DHCPLease `json:"dhcp_leases,omitempty"`
-	StartTime      time.Time   `json:"start_time"`
-	LastRefresh    time.Time   `json:"last_refresh"`
-	Uptime         string      `json:"uptime"`
-	Traffic        Traffic     `json:"traffic"`
-	ProbeEnabled   bool        `json:"probe_enabled"`
+	// Bridges are the running bridge listeners, by name.
+	Bridges      []BridgeStatus `json:"bridges,omitempty"`
+	StartTime    time.Time      `json:"start_time"`
+	LastRefresh  time.Time      `json:"last_refresh"`
+	Uptime       string         `json:"uptime"`
+	Traffic      Traffic        `json:"traffic"`
+	ProbeEnabled bool           `json:"probe_enabled"`
 }
 
 // ChainStatus is one named chain: its hops entry first, its probe, and the
@@ -96,7 +92,18 @@ func (s *Status) Chain(name string) *ChainStatus {
 	return nil
 }
 
-// DHCPLease is a lease of the bridge's DHCP server.
+// BridgeStatus is one running bridge listener: its bridge device, the tun
+// device it is sealed into, whether the seal routes into that tun right now,
+// and its DHCP server's leases.
+type BridgeStatus struct {
+	Name     string      `json:"name"`
+	Device   string      `json:"device"`
+	Tun      string      `json:"tun"`
+	Attached bool        `json:"attached"`
+	Leases   []DHCPLease `json:"leases,omitempty"`
+}
+
+// DHCPLease is a lease of a bridge's DHCP server.
 type DHCPLease struct {
 	MAC      string    `json:"mac"`
 	IP       string    `json:"ip"`

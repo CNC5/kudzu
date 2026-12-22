@@ -27,16 +27,13 @@ func OrOff(v string) string {
 	return v
 }
 
-// BridgeLine renders the bridge listener and its lease count.
-func BridgeLine(s *Status) string {
-	if s.Bridge == "" {
-		return "off"
-	}
+// BridgeLine renders a bridge listener and its lease count.
+func BridgeLine(b BridgeStatus) string {
 	state := "sealed, tunnel down (no connectivity)"
-	if s.BridgeAttached {
-		state = "sealed into " + OrOff(s.BridgeTun)
+	if b.Attached {
+		state = "sealed into " + OrOff(b.Tun)
 	}
-	return fmt.Sprintf("%s %s (%d dhcp leases)", s.Bridge, state, len(s.DHCPLeases))
+	return fmt.Sprintf("%s %s (%d dhcp leases)", b.Device, state, len(b.Leases))
 }
 
 // ProbeLine renders a chain's liveness probe state.

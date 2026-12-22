@@ -234,20 +234,22 @@ func leasesView(m *Model) string {
 	if s == nil {
 		return ""
 	}
-	if s.Bridge == "" {
-		return dimStyle.Render("\n  no bridge configured (bridge): no DHCP leases")
+	if len(s.Bridges) == 0 {
+		return dimStyle.Render("\n  no bridge listener running: no DHCP leases")
 	}
 	var b strings.Builder
-	b.WriteString("\n  " + control.BridgeLine(s) + "\n\n")
-	if len(s.DHCPLeases) == 0 {
-		b.WriteString(dimStyle.Render("  no leases"))
-		return b.String()
-	}
-	b.WriteString("  " + titleStyle.Render(pad("MAC", 19)+pad("IP", 17)+pad("HOSTNAME", 24)+"EXPIRES") + "\n")
-	ls := append([]control.DHCPLease(nil), s.DHCPLeases...)
-	sort.Slice(ls, func(i, j int) bool { return ls[i].IP < ls[j].IP })
-	for _, l := range ls {
-		b.WriteString("  " + pad(l.MAC, 19) + pad(l.IP, 17) + pad(l.Hostname, 24) + l.Expires.Local().Format("2006-01-02 15:04:05") + "\n")
+	for _, br := range s.Bridges {
+		b.WriteString("\n  " + titleStyle.Render(br.Name) + "  " + control.BridgeLine(br) + "\n\n")
+		if len(br.Leases) == 0 {
+			b.WriteString(dimStyle.Render("  no leases") + "\n")
+			continue
+		}
+		b.WriteString("  " + titleStyle.Render(pad("MAC", 19)+pad("IP", 17)+pad("HOSTNAME", 24)+"EXPIRES") + "\n")
+		ls := append([]control.DHCPLease(nil), br.Leases...)
+		sort.Slice(ls, func(i, j int) bool { return ls[i].IP < ls[j].IP })
+		for _, l := range ls {
+			b.WriteString("  " + pad(l.MAC, 19) + pad(l.IP, 17) + pad(l.Hostname, 24) + l.Expires.Local().Format("2006-01-02 15:04:05") + "\n")
+		}
 	}
 	return b.String()
 }

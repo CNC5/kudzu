@@ -77,7 +77,9 @@ func printStatus(s *control.Status) {
 	for _, l := range s.Listeners {
 		fmt.Printf("listener %s:  %s\n", l.Name, control.ListenerLine(l))
 	}
-	fmt.Printf("bridge:        %s\n", control.BridgeLine(s))
+	for _, b := range s.Bridges {
+		fmt.Printf("bridge %s:  %s\n", b.Name, control.BridgeLine(b))
+	}
 	fmt.Printf("uptime:        %s\n", s.Uptime)
 	if !s.LastRefresh.IsZero() {
 		fmt.Printf("last refresh:  %s\n", s.LastRefresh.Format(time.RFC3339))

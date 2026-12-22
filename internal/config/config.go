@@ -38,7 +38,6 @@ type Config struct {
 
 	Cores                CoresConfig           `yaml:"cores,omitempty"`
 	Listeners            []ListenerConfig      `yaml:"listeners,omitempty"`
-	Bridge               *BridgeConfig         `yaml:"bridge,omitempty"`
 	Subscriptions        []SubscriptionConfig  `yaml:"subscriptions"`
 	Links                []string              `yaml:"links,omitempty"`
 	Pools                map[string]PoolConfig `yaml:"pools,omitempty"`
@@ -67,41 +66,69 @@ type CoresConfig struct {
 }
 
 // ListenerConfig is one user-facing inbound: an http or socks proxy on a
-// host:port, or a tun device kudzu owns. Route picks where its traffic leaves:
-// a chain's exit ("<chain>") or the hop after which it leaves ("<chain>/<i>").
+// host:port, a tun device kudzu owns, or a host bridge sealed into a tun
+// device of its own. Route picks where its traffic leaves: a chain's exit
+// ("<chain>") or the hop after which it leaves ("<chain>/<i>").
 type ListenerConfig struct {
 	Name    string `yaml:"name"`
 	Type    string `yaml:"type"`
 	Enabled *bool  `yaml:"enabled,omitempty"`
 	// Listen is the host:port of an http or socks listener.
 	Listen string `yaml:"listen,omitempty"`
-	// Device, Address and MTU configure a tun listener.
+	// Device, Address and MTU configure a tun listener. On a bridge they are
+	// the bridge device, kudzu's address on it (the guests' gateway) and the
+	// MTU of the bridge's tun device.
 	Device  string `yaml:"device,omitempty"`
 	Address string `yaml:"address,omitempty"`
 	MTU     int    `yaml:"mtu,omitempty"`
 	Route   string `yaml:"route,omitempty"`
+
+	// The rest is for bridges. Tun is the bridge's own tun device, named
+	// from the bridge when unset (see bridgeDefaults). Create makes the
+	// bridge if it does not exist. RouteTable holds the bridge's default route
+	// via the tun; the ip rules use RouteTable and RouteTable+1 as priorities.
+	Tun        string      `yaml:"tun,omitempty"`
+	Create     bool        `yaml:"create,omitempty"`
+	RouteTable int         `yaml:"routeTable,omitempty"`
+	DHCP       *DHCPConfig `yaml:"dhcp,omitempty"`
 }
 
 // Listener types.
 const (
-	ListenerHTTP  = "http"
-	ListenerSOCKS = "socks"
-	ListenerTUN   = "tun"
+	ListenerHTTP   = "http"
+	ListenerSOCKS  = "socks"
+	ListenerTUN    = "tun"
+	ListenerBridge = "bridge"
 )
 
 // IsEnabled reports whether the listener is not switched off.
 func (l *ListenerConfig) IsEnabled() bool { return l != nil && (l.Enabled == nil || *l.Enabled) }
 
-// Addr returns what the listener binds: the listen address, or the tun
-// device, or "" when the listener is off.
+// Addr returns what the listener binds: the listen address, or the tun or
+// bridge device, or "" when the listener is off.
 func (l *ListenerConfig) Addr() string {
 	switch {
 	case !l.IsEnabled():
 		return ""
-	case l.Type == ListenerTUN:
+	case l.IsDevice():
 		return l.Device
 	}
 	return l.Listen
+}
+
+// IsDevice reports a listener that owns network devices (tun, bridge) rather
+// than binding a host:port.
+func (l *ListenerConfig) IsDevice() bool { return l.Type == ListenerTUN || l.Type == ListenerBridge }
+
+// devices returns the network device names the listener owns.
+func (l *ListenerConfig) devices() []string {
+	switch l.Type {
+	case ListenerTUN:
+		return []string{l.Device}
+	case ListenerBridge:
+		return []string{l.Device, l.Tun}
+	}
+	return nil
 }
 
 // EnabledListeners returns the listeners that are on, in config order.
@@ -154,43 +181,25 @@ func (c *Config) ParseRoute(s string) (Route, error) {
 	return r, nil
 }
 
-// DefaultRouteTable is the policy-routing table (and ip rule priority) used to
-// route a sealed bridge into the tun device when routeTable is unset.
+// DefaultRouteTable is the first policy-routing table (and ip rule priority)
+// given to a bridge listener whose routeTable is unset; later bridges take the
+// next free even one.
 const DefaultRouteTable = 7100
 
-// BridgeConfig makes kudzu an L3 endpoint on a host bridge: it owns the bridge
-// address (the gateway for guests) and optionally serves DHCP on it. The bridge
-// is always sealed into the tun device (see internal/seal), so it requires
-// a tun listener. It is not a proxy inbound, so it does not count towards the
-// "at least one listener" rule.
-type BridgeConfig struct {
-	Enabled *bool  `yaml:"enabled,omitempty"`
-	Name    string `yaml:"name"`
-	Address string `yaml:"address"`
-	Create  bool   `yaml:"create,omitempty"`
-	// Tun names the tun listener the bridge is sealed into; it defaults to the
-	// only one.
-	Tun string `yaml:"tun,omitempty"`
-	// RouteTable is the routing table holding the bridge's default route via the
-	// tun device. The ip rules use RouteTable and RouteTable+1 as priorities.
-	RouteTable int         `yaml:"routeTable,omitempty"`
-	DHCP       *DHCPConfig `yaml:"dhcp,omitempty"`
-}
+// bridgeTunPrefix starts the names given to bridges' tun devices.
+const bridgeTunPrefix = "kzb-"
 
-// DHCPConfig configures the DHCP server bound to the bridge.
+// DHCPConfig configures the DHCP server bound to a bridge.
 type DHCPConfig struct {
 	Range        string            `yaml:"range"`
 	DNS          []string          `yaml:"dns,omitempty"`
-	Lease        time.Duration     `yaml:"lease"`
+	Lease        time.Duration     `yaml:"lease,omitempty"`
 	MTU          int               `yaml:"mtu,omitempty"`
 	Reservations map[string]string `yaml:"reservations,omitempty"`
 }
 
-// IsEnabled reports whether the bridge listener is configured and not switched off.
-func (b *BridgeConfig) IsEnabled() bool { return b != nil && (b.Enabled == nil || *b.Enabled) }
-
-// ParseAddress returns the bridge's own IP and its subnet.
-func (b *BridgeConfig) ParseAddress() (net.IP, *net.IPNet, error) {
+// ParseAddress returns a bridge's own IP and its subnet.
+func (b *ListenerConfig) ParseAddress() (net.IP, *net.IPNet, error) {
 	ip, subnet, err := net.ParseCIDR(b.Address)
 	if err != nil {
 		return nil, nil, fmt.Errorf("bridge address %q must be a valid CIDR: %w", b.Address, err)
@@ -443,33 +452,79 @@ func (c *Config) Defaults() {
 			if l.MTU == 0 {
 				l.MTU = 1500
 			}
-		}
-	}
-	if b := c.Bridge; b.IsEnabled() {
-		if b.RouteTable == 0 {
-			b.RouteTable = DefaultRouteTable
-		}
-		if b.Tun == "" {
-			var tuns []string
-			for _, l := range c.EnabledListeners() {
-				if l.Type == ListenerTUN {
-					tuns = append(tuns, l.Name)
+		case ListenerBridge:
+			if l.MTU == 0 {
+				l.MTU = 1500
+			}
+			if d := l.DHCP; d != nil {
+				if d.Lease == 0 {
+					d.Lease = 12 * time.Hour
+				}
+				if len(d.DNS) == 0 {
+					d.DNS = []string{"1.1.1.1"}
 				}
 			}
-			if len(tuns) == 1 {
-				b.Tun = tuns[0]
+		}
+	}
+	c.bridgeDefaults()
+	c.Probe.defaults()
+}
+
+// bridgeDefaults names the bridges' tun devices and picks their route tables
+// where the config leaves them unset. Both only depend on the config (every
+// listener counts, switched off or not), so a restart or an unrelated edit
+// picks the same ones and the seals stay as they are. A tun name the host
+// already uses for something else is bumped at runtime (TunCandidates).
+func (c *Config) bridgeDefaults() {
+	taken, tables := map[string]bool{}, map[int]bool{}
+	for _, l := range c.Listeners {
+		for _, dev := range l.devices() {
+			taken[dev] = true
+		}
+		if l.Type == ListenerBridge && l.RouteTable != 0 {
+			tables[l.RouteTable] = true
+		}
+	}
+	for i := range c.Listeners {
+		l := &c.Listeners[i]
+		if l.Type != ListenerBridge {
+			continue
+		}
+		if l.Tun == "" && l.Device != "" {
+			for _, name := range TunCandidates(l.Device) {
+				if !taken[name] {
+					l.Tun, taken[name] = name, true
+					break
+				}
 			}
 		}
-	}
-	if d := c.Bridge.dhcp(); d != nil {
-		if d.Lease == 0 {
-			d.Lease = 12 * time.Hour
+		if l.RouteTable == 0 {
+			t := DefaultRouteTable
+			for tables[t-1] || tables[t] || tables[t+1] {
+				t += 2
+			}
+			l.RouteTable, tables[t] = t, true
 		}
-		if len(d.DNS) == 0 {
-			d.DNS = []string{"1.1.1.1"}
-		}
 	}
-	c.Probe.defaults()
+}
+
+// TunCandidates returns the names a bridge's tun device may take, in order:
+// kzb-<bridge>, then kzb-<bridge>-2, -3, ..., each cut to the 15 characters
+// of a device name.
+func TunCandidates(bridge string) []string {
+	out := make([]string, 0, 99)
+	for n := 1; n < 100; n++ {
+		suffix := ""
+		if n > 1 {
+			suffix = "-" + strconv.Itoa(n)
+		}
+		base := bridgeTunPrefix + bridge
+		if len(base)+len(suffix) > 15 {
+			base = base[:15-len(suffix)]
+		}
+		out = append(out, base+suffix)
+	}
+	return out
 }
 
 func (p *ProbeConfig) defaults() {
@@ -513,15 +568,6 @@ func (c *Config) Validate() error {
 	if err := c.validateListeners(); err != nil {
 		return err
 	}
-	if b := c.Bridge; b.IsEnabled() {
-		tun := c.BridgeTun()
-		if tun == nil {
-			return fmt.Errorf("bridge: is always sealed into a tun device; bridge.tun must name an enabled tun listener (required when there are several)")
-		}
-		if err := b.validate(); err != nil {
-			return fmt.Errorf("bridge: %w", err)
-		}
-	}
 	for _, sub := range c.Subscriptions {
 		if err := sub.Filter.Validate(); err != nil {
 			return fmt.Errorf("subscription %q filter: %w", sub.Name, err)
@@ -533,21 +579,14 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-// BridgeTun returns the enabled tun listener the bridge is sealed into, or nil.
-func (c *Config) BridgeTun() *ListenerConfig {
-	if !c.Bridge.IsEnabled() {
-		return nil
-	}
-	for i := range c.Listeners {
-		if l := &c.Listeners[i]; l.IsEnabled() && l.Type == ListenerTUN && l.Name == c.Bridge.Tun {
-			return l
-		}
-	}
-	return nil
-}
-
 func (c *Config) validateListeners() error {
 	names, binds := map[string]bool{}, map[string]string{}
+	type sub struct {
+		name string
+		net  *net.IPNet
+	}
+	var subnets []sub
+	tables := map[int]string{}
 	on := 0
 	for i, l := range c.Listeners {
 		where := fmt.Sprintf("listeners[%d]", i)
@@ -561,29 +600,40 @@ func (c *Config) validateListeners() error {
 			return fmt.Errorf("listeners: name %q used twice", l.Name)
 		}
 		names[l.Name] = true
+		if l.Type != ListenerBridge && (l.Tun != "" || l.Create || l.RouteTable != 0 || l.DHCP != nil) {
+			return fmt.Errorf("%s: tun, create, routeTable and dhcp are for bridge listeners", where)
+		}
 		switch l.Type {
 		case ListenerHTTP, ListenerSOCKS:
 			if l.Device != "" || l.Address != "" || l.MTU != 0 {
-				return fmt.Errorf("%s: device, address and mtu are for tun listeners", where)
+				return fmt.Errorf("%s: device, address and mtu are for tun and bridge listeners", where)
 			}
 			if _, _, err := net.SplitHostPort(l.Listen); err != nil {
 				return fmt.Errorf("%s: invalid listen address %q: %w", where, l.Listen, err)
 			}
-		case ListenerTUN:
+		case ListenerTUN, ListenerBridge:
 			if l.Listen != "" {
 				return fmt.Errorf("%s: listen is for http and socks listeners", where)
 			}
-			if l.Device == "" || len(l.Device) > 15 || strings.ContainsAny(l.Device, "/ \t") {
-				return fmt.Errorf("%s: device %q must be 1-15 characters without spaces or slashes", where, l.Device)
+			for what, dev := range map[string]string{"device": l.Device, "tun": l.Tun} {
+				if (what == "device" || l.Type == ListenerBridge) && !validDevice(dev) {
+					return fmt.Errorf("%s: %s %q must be 1-15 characters without spaces or slashes", where, what, dev)
+				}
 			}
-			if _, _, err := net.ParseCIDR(l.Address); err != nil {
-				return fmt.Errorf("%s: address %q must be a valid CIDR: %w", where, l.Address, err)
+			if l.Type == ListenerTUN {
+				if _, _, err := net.ParseCIDR(l.Address); err != nil {
+					return fmt.Errorf("%s: address %q must be a valid CIDR: %w", where, l.Address, err)
+				}
+			} else if l.Tun == l.Device {
+				return fmt.Errorf("%s: tun %q is the bridge device", where, l.Tun)
+			} else if err := l.validateBridge(); err != nil {
+				return fmt.Errorf("%s: %w", where, err)
 			}
 			if l.MTU < 576 || l.MTU > 65535 {
 				return fmt.Errorf("%s: mtu %d must be between 576 and 65535", where, l.MTU)
 			}
 		default:
-			return fmt.Errorf("%s: type %q, want http, socks or tun", where, l.Type)
+			return fmt.Errorf("%s: type %q, want http, socks, tun or bridge", where, l.Type)
 		}
 		if l.Route == "" {
 			return fmt.Errorf("%s: route is required when there are several chains (one of %s)", where, strings.Join(c.ChainNames(), ", "))
@@ -595,36 +645,52 @@ func (c *Config) validateListeners() error {
 			continue
 		}
 		on++
-		key := l.Type + " " + l.Addr()
-		if l.Type != ListenerTUN {
-			key = "tcp " + l.Listen
+		if !l.IsDevice() {
+			key := "tcp " + l.Listen
+			if other, dup := binds[key]; dup {
+				return fmt.Errorf("listeners %s and %s both bind %s", other, l.Name, l.Listen)
+			}
+			binds[key] = l.Name
+			if !isLoopbackAddr(l.Listen) {
+				slog.Warn("listener is not loopback-only; the proxy inbound is unauthenticated, so anyone who can reach it can relay traffic", "listener", l.Name, "addr", l.Listen)
+			}
+			continue
 		}
-		if other, dup := binds[key]; dup {
-			return fmt.Errorf("listeners %s and %s both bind %s", other, l.Name, l.Addr())
+		// Tun devices, bridges and bridges' tuns share one namespace.
+		for _, dev := range l.devices() {
+			key := "dev " + dev
+			if other, dup := binds[key]; dup {
+				return fmt.Errorf("listeners %s and %s both use device %s", other, l.Name, dev)
+			}
+			binds[key] = l.Name
 		}
-		binds[key] = l.Name
-		if l.Type != ListenerTUN && !isLoopbackAddr(l.Listen) {
-			slog.Warn("listener is not loopback-only; the proxy inbound is unauthenticated, so anyone who can reach it can relay traffic", "listener", l.Name, "addr", l.Listen)
+		_, subnet, _ := net.ParseCIDR(l.Address)
+		for _, o := range subnets {
+			if o.net.Contains(subnet.IP) || subnet.Contains(o.net.IP) {
+				return fmt.Errorf("listeners %s and %s have overlapping subnets %s and %s", o.name, l.Name, o.net, subnet)
+			}
+		}
+		subnets = append(subnets, sub{l.Name, subnet})
+		if l.Type == ListenerBridge {
+			for _, t := range []int{l.RouteTable - 1, l.RouteTable, l.RouteTable + 1} {
+				if other, dup := tables[t]; dup {
+					return fmt.Errorf("bridges %s and %s: routeTables %d and %d are less than 2 apart (each uses two ip rule priorities)", other, l.Name, t, l.RouteTable)
+				}
+			}
+			tables[l.RouteTable] = l.Name
 		}
 	}
 	if on == 0 {
-		return fmt.Errorf("listeners: at least one http, socks or tun listener must be enabled; the bridge is not a proxy inbound")
+		return fmt.Errorf("listeners: at least one listener must be enabled")
 	}
 	return nil
 }
 
-// dhcp returns the DHCP block of a possibly nil or disabled bridge.
-func (b *BridgeConfig) dhcp() *DHCPConfig {
-	if !b.IsEnabled() {
-		return nil
-	}
-	return b.DHCP
+func validDevice(name string) bool {
+	return name != "" && len(name) <= 15 && !strings.ContainsAny(name, "/ \t")
 }
 
-func (b *BridgeConfig) validate() error {
-	if b.Name == "" || len(b.Name) > 15 || strings.ContainsAny(b.Name, "/ \t") {
-		return fmt.Errorf("name %q must be 1-15 characters without spaces or slashes", b.Name)
-	}
+func (b *ListenerConfig) validateBridge() error {
 	gw, subnet, err := b.ParseAddress()
 	if err != nil {
 		return err

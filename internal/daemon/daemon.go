@@ -71,13 +71,18 @@ type Daemon struct {
 	// configMu serialises config writes through the control socket.
 	configMu sync.Mutex
 
-	bridge     *bridgeService              // seal watcher + DHCP; only touched by the main loop
-	dhcpSrv    atomic.Pointer[dhcp.Server] // mirror of bridge's server for the control server
-	bridgeSeal atomic.Pointer[seal.Seal]   // mirror of bridge's seal for status
+	// bridges are the running bridge listeners by name (tun, seal watcher,
+	// DHCP); only touched by the main loop. bridgesView mirrors them for the
+	// control server.
+	bridges     map[string]*bridgeService
+	bridgesView atomic.Pointer[[]bridgeView]
 
 	// Seams so tests can drive the daemon without root, `ip`, `nft` or cores.
 	newSeal      func(seal.Spec, string) *seal.Seal
-	ensureBridge func(context.Context, *config.BridgeConfig) (bool, error)
+	ensureBridge func(context.Context, config.ListenerConfig) (bool, error)
+	serveTUN     func(name string, mtu uint32, via string) (io.Closer, error)
+	tunUp        func(context.Context, config.ListenerConfig) error
+	ifaceExists  func(string) bool
 	startUnit    func(context.Context, string, *cores.Placed) (hopUnit, error)
 	probeHop     func(context.Context, string, int) error
 }
@@ -100,6 +105,7 @@ func New(cfg *config.Config, configPath, controlSocket string, cat *cores.Catalo
 		pools:          map[string]*pool{},
 		chains:         map[string]*chainRun{},
 		lns:            map[string]*runningListener{},
+		bridges:        map[string]*bridgeService{},
 		retired:        map[hopUnit]bool{},
 		refreshCh:      make(chan string, config.MaxHops),
 		deathCh:        make(chan hopDeath, config.MaxHops),
@@ -109,7 +115,10 @@ func New(cfg *config.Config, configPath, controlSocket string, cat *cores.Catalo
 		reloadInterval: make(chan time.Duration, 1),
 		newSeal:        seal.New,
 		ensureBridge:   dhcp.EnsureBridge,
+		ifaceExists:    ifaceExists,
 	}
+	d.serveTUN = d.rt.ServeTUN
+	d.tunUp = d.configureTUN
 	d.startUnit = d.startCoreUnit
 	d.probeHop = d.probeHopHTTP
 	d.unitKey = make([]byte, 32)
@@ -167,7 +176,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if err := d.reconcileListeners(ctx); err != nil {
 		return err
 	}
-	d.reconcileBridge(ctx)
+	d.reconcileBridges(ctx)
 	d.applyChains(ctx, defs, nil, true)
 
 	reloadCh := make(chan *config.Config, 1)
@@ -182,7 +191,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			slog.Info("shutting down kudzu")
-			d.stopBridge()
+			d.stopBridges()
 			d.rt.Close()
 			for _, cr := range d.chains {
 				for _, h := range cr.hops {
@@ -294,6 +303,9 @@ func (d *Daemon) reconcileListeners(ctx context.Context) error {
 	first := len(d.lns) == 0
 	want := map[string]bool{}
 	for _, l := range c.EnabledListeners() {
+		if l.Type == config.ListenerBridge {
+			continue // reconcileBridges
+		}
 		want[l.Name] = true
 		r, err := c.ParseRoute(l.Route)
 		if err != nil {
@@ -335,11 +347,9 @@ func (d *Daemon) serveListener(ctx context.Context, l config.ListenerConfig, tar
 		if err != nil {
 			return nil, err
 		}
-		if err := d.configureTUN(ctx, l); err != nil {
+		if err := d.tunUp(ctx, l); err != nil {
 			slog.Error("failed to configure tun interface", "listener", l.Name, "err", err)
 		}
-		// The device was just created, taking any bridge route with it.
-		d.attachSeal(ctx)
 		slog.Info("listening", "listener", l.Name, "type", l.Type, "device", l.Device, "address", l.Address, "route", l.Route)
 		return c, nil
 	}
@@ -606,7 +616,7 @@ func (d *Daemon) applyReload(ctx context.Context, newCfg *config.Config) {
 	if err := d.reconcileListeners(ctx); err != nil {
 		slog.Error("listeners", "err", err)
 	}
-	d.reconcileBridge(ctx)
+	d.reconcileBridges(ctx)
 
 	coresChanged := !reflect.DeepEqual(old.Cores, newCfg.Cores)
 	defs, changed := d.buildPools(newCfg)
@@ -632,15 +642,16 @@ func hashFile(path string) ([32]byte, error) {
 	return sha256.Sum256(data), nil
 }
 
-// configureTUN assigns the address and brings the device up. Each step
-// retries briefly until the device appears. All steps are idempotent. (A TUN
-// device is L3 and cannot be a bridge port; guests on a bridge reach it by
-// routing, see bridge.)
+// configureTUN assigns the address (if any: a bridge's tun has none) and
+// brings the device up. Each step retries briefly until the device appears.
+// All steps are idempotent. (A TUN device is L3 and cannot be a bridge port;
+// guests on a bridge reach its tun by routing, see bridge.)
 func (d *Daemon) configureTUN(ctx context.Context, t config.ListenerConfig) error {
-	steps := [][]string{
-		{"addr", "replace", t.Address, "dev", t.Device},
-		{"link", "set", t.Device, "mtu", strconv.Itoa(t.MTU), "up"},
+	var steps [][]string
+	if t.Address != "" {
+		steps = append(steps, []string{"addr", "replace", t.Address, "dev", t.Device})
 	}
+	steps = append(steps, []string{"link", "set", t.Device, "mtu", strconv.Itoa(t.MTU), "up"})
 	for _, args := range steps {
 		var err error
 		for i := 0; i < 25; i++ {

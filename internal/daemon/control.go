@@ -17,9 +17,10 @@ import (
 
 // Status, HopStatus and DHCPLease are the control socket's wire types.
 type (
-	Status    = control.Status
-	HopStatus = control.HopStatus
-	DHCPLease = control.DHCPLease
+	Status       = control.Status
+	HopStatus    = control.HopStatus
+	DHCPLease    = control.DHCPLease
+	BridgeStatus = control.BridgeStatus
 )
 
 // publishStatus snapshots the current daemon state into d.status. Must be called
@@ -33,9 +34,6 @@ func (d *Daemon) publishStatus() {
 		StartTime:     d.startTime,
 		LastRefresh:   d.lastRefresh,
 		ProbeEnabled:  c.Probe.IsEnabled(),
-	}
-	if b := c.Bridge; b.IsEnabled() {
-		s.Bridge, s.BridgeTun = b.Name, b.Tun
 	}
 	for _, name := range d.chainNames() {
 		cr := d.chains[name]
@@ -65,7 +63,7 @@ func (d *Daemon) publishStatus() {
 	}
 	for _, l := range c.EnabledListeners() {
 		ls := control.ListenerStatus{Name: l.Name, Type: l.Type, Addr: l.Addr(), Route: l.Route}
-		if rl := d.lns[l.Name]; rl != nil && reflect.DeepEqual(rl.cfg, l) {
+		if rl := d.lns[l.Name]; rl != nil && reflect.DeepEqual(rl.cfg, l) || d.bridgeRunning(l) {
 			ls.Running = true
 		}
 		s.Listeners = append(s.Listeners, ls)
@@ -183,10 +181,7 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	out.Traffic = control.Traffic{UserUp: cn.UserUp, UserDown: cn.UserDown, ProbeUp: cn.ProbeUp, ProbeDown: cn.ProbeDown}
 	out.Uptime = time.Since(s.StartTime).Round(time.Second).String()
-	// Leases change far more often than the snapshot is republished.
-	out.DHCPLeases = d.dhcpLeases()
-	if sl := d.bridgeSeal.Load(); sl != nil {
-		out.BridgeAttached = sl.Attached()
-	}
+	// Leases and seals change far more often than the snapshot is republished.
+	out.Bridges = d.bridgeStatuses()
 	writeJSON(w, &out)
 }
