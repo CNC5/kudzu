@@ -216,7 +216,7 @@ func (cfg *useConfigFile) backfillDefaults(outPath string) {
 
 // loadForMerge reads outPath's NodeConfig spec into a write-view for
 // merging. A missing or unparseable file yields an empty config (the caller
-// starts fresh); a flat config from before manifests is refused, since a fresh
+// starts fresh); a file without a NodeConfig is refused, since a fresh
 // one would lose its settings.
 func loadForMerge(outPath string) *useConfigFile {
 	data, err := os.ReadFile(outPath)

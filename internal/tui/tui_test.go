@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -282,6 +283,70 @@ func TestConfigEditorBuildsAChain(t *testing.T) {
 		if !strings.Contains(f.put, want) {
 			t.Errorf("lost %q:\n%s", want, f.put)
 		}
+	}
+}
+
+func TestConfigEditorListeners(t *testing.T) {
+	f := newFake()
+	m := start(f)
+	keys(m, "5", "left")
+	if m.cfg.pane != paneListeners || !m.cfg.implicit || len(m.cfg.listeners) != 2 {
+		t.Fatalf("pane %d implicit %v listeners %+v", m.cfg.pane, m.cfg.implicit, m.cfg.listeners)
+	}
+	// Add a socks listener; a bad address keeps the form open.
+	keys(m, "a", "s")
+	typeText(m, "socks2")
+	keys(m, "tab")
+	typeText(m, "nope")
+	keys(m, "enter")
+	if m.cfg.form == nil || !strings.Contains(m.cfg.form.err, "listen") {
+		t.Fatalf("bad listen accepted (form %v)", m.cfg.form)
+	}
+	m.cfg.form.inputs[1].SetValue("127.0.0.1:1081")
+	keys(m, "tab")
+	typeText(m, "elsewhere")
+	keys(m, "enter")
+	if m.cfg.form == nil || !strings.Contains(m.cfg.form.err, "route") {
+		t.Fatalf("bad route accepted (form %v)", m.cfg.form)
+	}
+	m.cfg.form.inputs[2].SetValue("")
+	keys(m, "enter")
+	if m.cfg.form != nil {
+		t.Fatalf("listener form still open: %s", m.cfg.form.err)
+	}
+	// Switch the http listener off.
+	m.cfg.cur[paneListeners] = 0
+	keys(m, "t")
+	if m.cfg.verr != nil {
+		t.Fatalf("invalid: %v\n%s", m.cfg.verr, m.cfg.content)
+	}
+	keys(m, "w", "y")
+	cfg, err := config.Parse([]byte(f.put))
+	if err != nil {
+		t.Fatalf("%v\n%s", err, f.put)
+	}
+	if len(cfg.Listeners) != 3 || cfg.Listeners[0].IsEnabled() || cfg.Listeners[2].Name != "socks2" || cfg.Listeners[2].Listen != "127.0.0.1:1081" {
+		t.Fatalf("written: %+v", cfg.Listeners)
+	}
+	if !strings.Contains(f.put, "# keep me") {
+		t.Errorf("lost a comment:\n%s", f.put)
+	}
+}
+
+func TestChainRenameRewritesRoutes(t *testing.T) {
+	f := newFake()
+	m := start(f)
+	keys(m, "5")
+	c := &m.cfg
+	c.pools = map[string]config.PoolConfig{"default": {Subscriptions: []string{"a"}}}
+	c.chains = map[string][]string{"main": {"default"}, "alt": {"default"}}
+	c.listeners = []config.ListenerConfig{{Name: "http", Type: "http", Route: "main/0"}, {Name: "socks", Type: "socks", Route: "alt"}}
+	c.pane, c.cur[paneChains] = paneChains, slices.Index(c.chainNames(), "main")
+	keys(m, "e")
+	c.form.inputs[0].SetValue("primary")
+	keys(m, "enter")
+	if c.form != nil || c.listeners[0].Route != "primary/0" || c.listeners[1].Route != "alt" || !c.changed["listeners"] {
+		t.Fatalf("routes %+v (form %v)", c.listeners, c.form)
 	}
 }
 

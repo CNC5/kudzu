@@ -1,13 +1,16 @@
 package tui
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -41,16 +44,17 @@ const (
 	paneLinks
 	panePools
 	paneChains
+	paneListeners
 	numPanes
 )
 
-var paneNames = [numPanes]string{"Subscriptions", "Links", "Pools", "Chains"}
+var paneNames = [numPanes]string{"Subscriptions", "Links", "Pools", "Chains", "Listeners"}
 
-// configEditor is the Config tab. It edits the four spec keys that make the
-// chains (subscriptions, links, pools, chains) as typed values and writes only
-// the keys that changed back into the file as read, so every other key,
-// comment and inline Core document stays as it was. Anything else is edited
-// as text in $EDITOR.
+// configEditor is the Config tab. It edits the spec keys that make the chains
+// (subscriptions, links, pools, chains) and the listeners feeding them as
+// typed values and writes only the keys that changed back into the file as
+// read, so every other key, comment and inline Core document stays as it
+// was. Anything else is edited as text in $EDITOR.
 type configEditor struct {
 	loaded, loading bool
 	loadErr         error
@@ -68,6 +72,10 @@ type configEditor struct {
 	pools   map[string]config.PoolConfig
 	chains  map[string][]string
 	changed map[string]bool
+	// listeners are the file's, or the defaults when it has none (implicit);
+	// the defaults are written out on the first listener edit.
+	listeners []config.ListenerConfig
+	implicit  bool
 
 	content string // what a write sends
 	verr    error  // content's validation error
@@ -104,13 +112,22 @@ func (c *configEditor) open(text string) error {
 	var links []string
 	var pools map[string]config.PoolConfig
 	var chains map[string][]string
-	for key, v := range map[string]any{"subscriptions": &subs, "links": &links, "pools": &pools, "chains": &chains} {
+	var listeners []config.ListenerConfig
+	for key, v := range map[string]any{"subscriptions": &subs, "links": &links, "pools": &pools, "chains": &chains, "listeners": &listeners} {
 		if _, err := ed.Get(key, v); err != nil {
 			return fmt.Errorf("spec.%s: %w", key, err)
 		}
 	}
 	c.base, c.raw, c.rawErr = text, "", nil
 	c.subs, c.links, c.pools, c.chains = subs, links, pools, chains
+	c.listeners, c.implicit = listeners, listeners == nil
+	if c.implicit {
+		// What Config.Defaults runs when the file has no listeners.
+		c.listeners = []config.ListenerConfig{
+			{Name: config.ListenerHTTP, Type: config.ListenerHTTP},
+			{Name: config.ListenerSOCKS, Type: config.ListenerSOCKS},
+		}
+	}
 	if c.pools == nil {
 		c.pools = map[string]config.PoolConfig{}
 	}
@@ -144,7 +161,7 @@ func (c *configEditor) render() {
 		c.content, c.verr = c.base, err
 		return
 	}
-	set := map[string]any{"links": c.links, "pools": c.pools, "chains": c.chains}
+	set := map[string]any{"links": c.links, "pools": c.pools, "chains": c.chains, "listeners": c.listeners}
 	subs := make([]subYAML, len(c.subs))
 	for i, s := range c.subs {
 		subs[i] = subYAML{URL: s.URL, Name: s.Name, UserAgent: s.UserAgent, Headers: s.Headers, Filter: s.Filter}
@@ -261,6 +278,8 @@ func (c *configEditor) hints() string {
 		if len(c.pools) == 0 {
 			h += " · c create pools"
 		}
+	case paneListeners:
+		h += " · t on/off"
 	}
 	return h + " · w write · E $EDITOR · u reload"
 }
@@ -323,6 +342,16 @@ func (c *configEditor) key(m *Model, k tea.KeyMsg) tea.Cmd {
 	case "c":
 		if c.pane == panePools && len(c.pools) == 0 {
 			c.toPools(m)
+		}
+	case "t", " ":
+		if c.pane == paneListeners && c.cur[c.pane] < len(c.listeners) {
+			l := &c.listeners[c.cur[c.pane]]
+			if l.IsEnabled() {
+				l.Enabled = new(bool)
+			} else {
+				l.Enabled = nil
+			}
+			c.touch("listeners")
 		}
 	}
 	c.clamp()
@@ -388,6 +417,8 @@ func (c *configEditor) size(p pane) int {
 		return len(c.links)
 	case panePools:
 		return len(c.pools)
+	case paneListeners:
+		return len(c.listeners)
 	}
 	return len(c.chains)
 }
@@ -442,12 +473,16 @@ func (c *configEditor) chainForm(title, name string) {
 				return fmt.Errorf("pools: no pool %q (have: %s)", p, strings.Join(c.poolNames(), ", "))
 			}
 		}
+		keys := []string{"chains"}
 		if name != "" && name != v[0] {
 			delete(c.chains, name)
+			if c.renameRoutes(name, v[0]) {
+				keys = append(keys, "listeners")
+			}
 		}
 		c.chains[v[0]] = pools
 		c.cur[paneChains] = slices.Index(c.chainNames(), v[0])
-		c.touch("chains")
+		c.touch(keys...)
 		return nil
 	})
 }
@@ -661,6 +696,13 @@ func (c *configEditor) add(m *Model) {
 			return
 		}
 		c.chainForm("new chain", "")
+	case paneListeners:
+		open := func(typ string) tea.Cmd {
+			return func() tea.Msg { return editDone{func() { c.listenerForm("new "+typ+" listener", -1, typ) }} }
+		}
+		m.prompt = &prompt{text: "listener type: [h]ttp [s]ocks [t]un", keys: map[string]tea.Cmd{
+			"h": open(config.ListenerHTTP), "s": open(config.ListenerSOCKS), "t": open(config.ListenerTUN),
+		}}
 	}
 }
 
@@ -687,6 +729,9 @@ func (c *configEditor) editItem(m *Model) {
 	case paneChains:
 		name := c.chainNames()[i]
 		c.chainForm("edit chain "+name, name)
+	case paneListeners:
+		l := c.listeners[i]
+		c.listenerForm("edit "+l.Type+" listener "+l.Name, i, l.Type)
 	}
 }
 
@@ -736,6 +781,12 @@ func (c *configEditor) del(m *Model) {
 		do = func() {
 			delete(c.chains, name)
 			c.touch("chains")
+		}
+	case paneListeners:
+		what = "listener " + c.listeners[i].Name
+		do = func() {
+			c.listeners = slices.Delete(c.listeners, i, i+1)
+			c.touch("listeners")
 		}
 	}
 	m.prompt = &prompt{text: "delete " + what + "? [y/N]", keys: map[string]tea.Cmd{"y": func() tea.Msg {
@@ -861,6 +912,22 @@ func (c *configEditor) view(m *Model) string {
 		for _, n := range c.chainNames() {
 			rows = append(rows, pad(n, 16)+" "+strings.Join(c.chains[n], " ─▶ "))
 		}
+	case paneListeners:
+		if c.implicit && !c.changed["listeners"] {
+			b.WriteString(dimStyle.Render("  no listeners in the file: these are the defaults; any edit writes them out") + "\n")
+		}
+		chains := c.resolved().ChainNames()
+		for _, l := range c.listeners {
+			route := l.Route
+			if route == "" && len(chains) == 1 {
+				route = chains[0] + dimStyle.Render(" (default)")
+			}
+			row := pad(l.Name, 16) + " " + pad(l.Type, 5) + " " + pad(listenerBind(l), 24) + " ─▶ " + control.OrOff(route)
+			if !l.IsEnabled() {
+				row = dimStyle.Render(row + "  (off)")
+			}
+			rows = append(rows, row)
+		}
 	}
 	if len(rows) == 0 {
 		b.WriteString(dimStyle.Render("  (empty) a adds one") + "\n")
@@ -875,6 +942,140 @@ func (c *configEditor) view(m *Model) string {
 		b.WriteString(row + "\n")
 	}
 	return b.String()
+}
+
+// resolved is the chains part of the config being edited, for resolving
+// listener routes.
+func (c *configEditor) resolved() *config.Config {
+	return &config.Config{Subscriptions: c.subs, Links: c.links, Pools: c.pools, Chains: c.chains}
+}
+
+// renameRoutes points the listeners routed to chain from (its exit or one of
+// its hops) at chain to, reporting whether any were.
+func (c *configEditor) renameRoutes(from, to string) bool {
+	found := false
+	for i := range c.listeners {
+		l := &c.listeners[i]
+		name, hop, hasHop := strings.Cut(l.Route, "/")
+		if name != from {
+			continue
+		}
+		l.Route = to
+		if hasHop {
+			l.Route += "/" + hop
+		}
+		found = true
+	}
+	return found
+}
+
+// listenerBind is what a listener binds, with the default filled in when the
+// file leaves it unset.
+func listenerBind(l config.ListenerConfig) string {
+	switch l.Type {
+	case config.ListenerTUN:
+		dev, addr := cmp.Or(l.Device, "tun0"), cmp.Or(l.Address, "10.0.0.1/24")
+		return dev + " " + addr
+	case config.ListenerSOCKS:
+		return cmp.Or(l.Listen, "127.0.0.1:1080")
+	}
+	return cmp.Or(l.Listen, "127.0.0.1:8080")
+}
+
+// listenerForm adds (i < 0) or edits listener i of type typ. Fields left
+// empty keep their defaults; the type is fixed, so changing it is a delete
+// and an add.
+func (c *configEditor) listenerForm(title string, i int, typ string) {
+	l := config.ListenerConfig{Type: typ}
+	if i >= 0 {
+		l = c.listeners[i]
+	}
+	chains := c.resolved().ChainNames()
+	routeHint := "<chain> or <chain>/<hop>: " + strings.Join(chains, ", ")
+	if len(chains) == 1 {
+		routeHint = "default " + chains[0] + "; or <chain>/<hop>"
+	}
+	enabled := "yes"
+	if !l.IsEnabled() {
+		enabled = "no"
+	}
+	fields := []field{{"name", l.Name, "a lowercase DNS label, default " + typ}}
+	if typ == config.ListenerTUN {
+		mtu := ""
+		if l.MTU != 0 {
+			mtu = strconv.Itoa(l.MTU)
+		}
+		fields = append(fields,
+			field{"device", l.Device, "tun0"},
+			field{"address", l.Address, "10.0.0.1/24"},
+			field{"mtu", mtu, "1500"})
+	} else {
+		fields = append(fields, field{"listen", l.Listen, listenerBind(config.ListenerConfig{Type: typ})})
+	}
+	fields = append(fields, field{"route", l.Route, routeHint}, field{"enabled", enabled, "yes or no"})
+	c.form = newForm(title, fields, func(v []string) error {
+		nl := config.ListenerConfig{Type: typ, Name: v[0]}
+		name := cmp.Or(nl.Name, typ)
+		if !config.NameRE.MatchString(name) {
+			return fmt.Errorf("name: %q is not a lowercase DNS label", name)
+		}
+		for j, o := range c.listeners {
+			if j != i && cmp.Or(o.Name, o.Type) == name {
+				return fmt.Errorf("name: listener %q exists", name)
+			}
+		}
+		rest := v[1:]
+		if typ == config.ListenerTUN {
+			nl.Device, nl.Address = rest[0], rest[1]
+			if len(nl.Device) > 15 || strings.ContainsAny(nl.Device, "/ \t") {
+				return errors.New("device: 1-15 characters without spaces or slashes")
+			}
+			if nl.Address != "" {
+				if _, _, err := net.ParseCIDR(nl.Address); err != nil {
+					return fmt.Errorf("address: want a CIDR such as 10.0.0.1/24")
+				}
+			}
+			if rest[2] != "" {
+				mtu, err := strconv.Atoi(rest[2])
+				if err != nil || mtu < 576 || mtu > 65535 {
+					return errors.New("mtu: a number from 576 to 65535")
+				}
+				nl.MTU = mtu
+			}
+			rest = rest[3:]
+		} else {
+			nl.Listen = rest[0]
+			if nl.Listen != "" {
+				if _, _, err := net.SplitHostPort(nl.Listen); err != nil {
+					return fmt.Errorf("listen: want host:port: %w", err)
+				}
+			}
+			rest = rest[1:]
+		}
+		nl.Route = rest[0]
+		if nl.Route != "" {
+			if _, err := c.resolved().ParseRoute(nl.Route); err != nil {
+				return fmt.Errorf("route: %w", err)
+			}
+		} else if len(chains) != 1 {
+			return fmt.Errorf("route: required with several chains (%s)", strings.Join(chains, ", "))
+		}
+		switch strings.ToLower(rest[1]) {
+		case "", "yes", "y", "true", "on":
+		case "no", "n", "false", "off":
+			nl.Enabled = new(bool)
+		default:
+			return errors.New("enabled: yes or no")
+		}
+		if i < 0 {
+			c.listeners = append(c.listeners, nl)
+			c.cur[paneListeners] = len(c.listeners) - 1
+		} else {
+			c.listeners[i] = nl
+		}
+		c.touch("listeners")
+		return nil
+	})
 }
 
 func (c *configEditor) diffView(m *Model) string {

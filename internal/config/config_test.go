@@ -159,17 +159,6 @@ func TestBridgeRouteTableAndTun(t *testing.T) {
 	}
 }
 
-func TestMovedKeysRejected(t *testing.T) {
-	for src, want := range map[string]string{
-		"  links: [\"vless://u@h:1\"]\n  listeners:\n    http: {listen: 127.0.0.1:8080}\n": "list of named listeners",
-		"  links: [\"vless://u@h:1\"]\n  chain: [a, b]\n":                                  "chains: {default: [a, b]}",
-	} {
-		if _, err := Parse([]byte(manifest(src))); err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("err = %v, want %q", err, want)
-		}
-	}
-}
-
 func TestExampleConfigLoads(t *testing.T) {
 	c, err := Load("../../example-config.yaml")
 	if err != nil {
@@ -188,17 +177,6 @@ func manifest(spec string) string {
 	return "apiVersion: kudzu/v1alpha1\nkind: NodeConfig\nmetadata: {name: test}\nspec:\n" + spec
 }
 
-// The xray_* and trusttunnel_* keys are gone (cores replaced them), and so
-// are the snake_case spellings; a config still carrying one is refused rather
-// than silently ignored.
-func TestLegacyKeysRejected(t *testing.T) {
-	for _, key := range []string{"xray_binary", "xray_version", "xray_sha256", "trusttunnel_binary", "trusttunnel_version", "trusttunnel_sha256", "refresh_interval", "data_dir"} {
-		if _, err := Parse([]byte(manifest("  " + key + ": x\n  links: [\"vless://u@h:1\"]\n"))); err == nil || !strings.Contains(err.Error(), key) {
-			t.Errorf("%s: err = %v", key, err)
-		}
-	}
-}
-
 func TestManifest(t *testing.T) {
 	coreDoc := "apiVersion: kudzu/v1alpha1\nkind: Core\nmetadata: {name: mine}\nspec: {version: v1}\n"
 	cfg, err := Parse([]byte(manifest("  links: [\"vless://u@h:1\"]\n  refreshInterval: 2h\n  dataDir: /d\n") + "---\n" + coreDoc))
@@ -213,7 +191,7 @@ func TestManifest(t *testing.T) {
 	}
 
 	for name, tc := range map[string]struct{ src, want string }{
-		"flat":            {"links: [\"vless://u@h:1\"]\nrefresh_interval: 6h\n", "flat config"},
+		"no envelope":     {"links: [\"vless://u@h:1\"]\n", "field links not found"},
 		"no NodeConfig":   {coreDoc, "no NodeConfig"},
 		"two NodeConfigs": {manifest("  links: []\n") + "---\n" + manifest("  links: []\n"), "second NodeConfig"},
 		"unknown kind":    {"apiVersion: kudzu/v1alpha1\nkind: Pool\nmetadata: {name: p}\nspec: {}\n", `kind "Pool"`},

@@ -361,7 +361,7 @@ func (c *Config) validatePools() error {
 	}
 	inChain := map[string]bool{}
 	for cn, hops := range c.Chains {
-		if !nameRE.MatchString(cn) {
+		if !NameRE.MatchString(cn) {
 			return fmt.Errorf("chains: name %q: want a lowercase DNS label", cn)
 		}
 		if len(hops) == 0 {
@@ -554,7 +554,7 @@ func (c *Config) validateListeners() error {
 		if l.Name != "" {
 			where = "listeners." + l.Name
 		}
-		if !nameRE.MatchString(l.Name) {
+		if !NameRE.MatchString(l.Name) {
 			return fmt.Errorf("%s: name %q: want a lowercase DNS label", where, l.Name)
 		}
 		if names[l.Name] {
@@ -785,10 +785,8 @@ type envelope struct {
 	Spec yaml.Node `yaml:"spec"`
 }
 
-var nameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
-
-// errFlat explains how to convert a config from before manifests.
-var errFlat = fmt.Errorf("this is a flat config; wrap it as a manifest (apiVersion: %s, kind: %s, metadata: {name: ...}, spec: <the old content, keys in camelCase>; see example-config.yaml)", APIVersion, KindNodeConfig)
+// NameRE matches a lowercase DNS label, the shape of every name in a config.
+var NameRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 // Parse reads a config file: exactly one NodeConfig document, and any number
 // of Core and CoreConfig documents, which go to Cores.Inline unparsed.
@@ -805,9 +803,6 @@ func Parse(raw []byte) (*Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("document %d: %w", i, err)
 		}
-		if isFlat(&n) {
-			return nil, errFlat
-		}
 		var env envelope
 		if err := decodeStrict(&n, &env); err != nil {
 			return nil, fmt.Errorf("document %d: %w", i, err)
@@ -818,7 +813,7 @@ func Parse(raw []byte) (*Config, error) {
 		if env.APIVersion != APIVersion {
 			return nil, fmt.Errorf("document %d: apiVersion %q, want %s", i, env.APIVersion, APIVersion)
 		}
-		if !nameRE.MatchString(env.Metadata.Name) {
+		if !NameRE.MatchString(env.Metadata.Name) {
 			return nil, fmt.Errorf("document %d: metadata.name %q: want a lowercase DNS label", i, env.Metadata.Name)
 		}
 		switch env.Kind {
@@ -827,9 +822,6 @@ func Parse(raw []byte) (*Config, error) {
 				return nil, fmt.Errorf("document %d: a second %s; a file holds one", i, KindNodeConfig)
 			}
 			cfg = &Config{}
-			if err := checkMoved(&env.Spec); err != nil {
-				return nil, fmt.Errorf("%s %q: spec: %w", KindNodeConfig, env.Metadata.Name, err)
-			}
 			if err := decodeStrict(&env.Spec, cfg); err != nil {
 				return nil, fmt.Errorf("%s %q: spec: %w", KindNodeConfig, env.Metadata.Name, err)
 			}
@@ -851,54 +843,6 @@ func Parse(raw []byte) (*Config, error) {
 		cfg.Cores.Inline = bytes.Join(inline, []byte("---\n"))
 	}
 	return cfg, nil
-}
-
-// checkMoved explains keys whose shape changed: the old fixed listeners
-// mapping (listeners.http/socks/tun/bridge) and the single chain.
-func checkMoved(spec *yaml.Node) error {
-	if spec.Kind != yaml.MappingNode {
-		return nil
-	}
-	for i := 0; i+1 < len(spec.Content); i += 2 {
-		k, v := spec.Content[i].Value, spec.Content[i+1]
-		switch {
-		case k == "chain":
-			return fmt.Errorf("chain: replaced by named chains; write chains: {default: [%s]}", flowList(v))
-		case k == "listeners" && v.Kind == yaml.MappingNode:
-			return fmt.Errorf("listeners: now a list of named listeners, e.g. listeners: [{name: http, type: http, listen: 127.0.0.1:8080}, {name: socks, type: socks, listen: 127.0.0.1:1080}]; a tun block becomes {name: tun, type: tun, device: tun0, address: ..., mtu: ...} and listeners.bridge moves to the top-level bridge key")
-		}
-	}
-	return nil
-}
-
-func flowList(n *yaml.Node) string {
-	var out []string
-	for _, c := range n.Content {
-		out = append(out, c.Value)
-	}
-	return strings.Join(out, ", ")
-}
-
-// isFlat reports whether a document is a config from before manifests: a
-// mapping with config keys and no apiVersion or kind.
-func isFlat(n *yaml.Node) bool {
-	if n.Kind == yaml.DocumentNode && len(n.Content) == 1 {
-		n = n.Content[0]
-	}
-	if n.Kind != yaml.MappingNode {
-		return false
-	}
-	flat := false
-	for i := 0; i+1 < len(n.Content); i += 2 {
-		switch n.Content[i].Value {
-		case "apiVersion", "kind":
-			return false
-		case "listeners", "subscriptions", "links", "pools", "chain", "cores", "probe",
-			"refresh_interval", "cache_file", "data_dir", "log_level", "refreshInterval", "dataDir":
-			flat = true
-		}
-	}
-	return flat
 }
 
 // decodeStrict decodes n into v refusing unknown fields, which
