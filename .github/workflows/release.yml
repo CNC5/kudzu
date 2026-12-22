@@ -1,0 +1,121 @@
+# Release on a vX.Y.Z-stable tag (a commit on main): tests, then the
+# multi-arch image on ghcr.io and the bundled binaries on a GitHub release.
+#
+# Hardening, keep it when editing:
+#   - triggered by tag pushes only: never pull_request(_target), workflow_run
+#     or comments, so no PR or fork can run it
+#   - every action pinned to a full commit SHA (version in the comment)
+#   - no caches (actions/cache, type=gha, setup-go's), so nothing poisoned by
+#     another run is ever restored
+#   - least-privilege GITHUB_TOKEN per job, never persisted into .git
+#   - no ${{ }} expressions inside run: scripts; values go in as env
+name: release
+
+on:
+  push:
+    tags: ['v*-stable']
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go test ./...
+      - run: make e2e
+
+  release:
+    needs: test
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write # the GitHub release
+      packages: write # the ghcr.io image
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the tag and derive versions
+        id: v
+        run: |
+          set -eu
+          if ! printf '%s' "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+-stable$'; then
+            echo "tag $GITHUB_REF_NAME is not vX.Y.Z-stable" >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "tag $GITHUB_REF_NAME is not on main" >&2
+            exit 1
+          fi
+          v=${GITHUB_REF_NAME#v}
+          v=${v%-stable}
+          major=${v%%.*}
+          minor=${v#*.}
+          minor=${minor%%.*}
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          {
+            echo "version=$v"
+            echo "image=$image"
+            echo "tags<<EOF"
+            echo "$image:$v"
+            echo "$image:$major.$minor"
+            echo "$image:$major"
+            echo "$image:latest"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.v.outputs.tags }}
+          push: true
+          provenance: mode=max
+          sbom: true
+
+      # The same build (this builder's state, no shared cache), exporting the
+      # bundled binary instead of the image.
+      - name: Export the bundled binaries
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          target: binary
+          outputs: type=local,dest=dist
+
+      # Never strip the binaries: the bundle sits past the ELF end.
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          set -eu
+          mkdir out
+          cp dist/linux_amd64/kudzu out/kudzu-linux-amd64
+          cp dist/linux_arm64/kudzu out/kudzu-linux-arm64
+          (cd out && sha256sum kudzu-linux-* > sha256sums.txt)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "v$VERSION" --generate-notes out/*

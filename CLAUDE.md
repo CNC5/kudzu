@@ -15,6 +15,8 @@ make test                     # go test ./...
 make e2e                      # e2e/ (build tag e2e) against the built ./kudzu
 ```
 
+Releases: pushing `vX.Y.Z-stable` (a commit on main) runs `.github/workflows/release.yml`: tests and e2e, then the multi-arch image to `ghcr.io/<owner>/kudzu` (`:X.Y.Z`, `:X.Y`, `:X`, `:latest`) and the Dockerfile's `binary` stage exported as `kudzu-linux-{amd64,arm64}` + `sha256sums.txt` on a GitHub release. Keep its hardening when editing it: triggered by tag pushes only (never `pull_request(_target)`, `workflow_run` or comments), the tag checked against `vX.Y.Z-stable` and to be on main, every action pinned to a full commit SHA, no caches of any kind, least-privilege per-job `GITHUB_TOKEN` with `persist-credentials: false`, and no `${{ }}` inside `run:` scripts.
+
 ## Run
 
 ```
@@ -93,4 +95,4 @@ Format: `type: short description` (conventional commits, imperative mood, lowerc
 
 Types: `feat` `fix` `refactor` `chore` `docs` `test`
 
-No co-author trailers. Tag releases as `vMAJOR.MINOR.PATCH`.
+No co-author trailers. Tag versions as `vMAJOR.MINOR.PATCH`; push `vMAJOR.MINOR.PATCH-stable` on the same commit (on main) to release it.

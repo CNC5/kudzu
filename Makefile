@@ -1,5 +1,5 @@
 VERSION := $(shell git describe --tags --always)
-IMAGE   ?= harbor.lolava.xyz/kudzu/kudzu
+IMAGE   ?= ghcr.io/cnc5/kudzu
 
 TAG := $(shell git tag --points-at HEAD --sort=-version:refname | head -1)
 ifeq ($(TAG),)

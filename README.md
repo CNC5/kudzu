@@ -18,7 +18,7 @@ docker run --rm --privileged --pid=host \
   -v /etc/docker:/host/etc/docker \
   -v /etc/kudzu:/host/etc/kudzu \
   -v /etc/systemd/system:/host/etc/systemd/system \
-  registry.you.com/kudzu:v0.8.0 \
+  ghcr.io/cnc5/kudzu:latest \
   bootstrap install --root /host --restart
 # add -v /path/to/config.yaml:/kudzu/config.yaml:ro and
 # --config /kudzu/config.yaml to install your own config
@@ -28,8 +28,10 @@ Then add your subscriptions to `/etc/kudzu/config.yaml` and
 `sudo systemctl restart kudzu`. An existing config is never overwritten
 without `--force`.
 
-Or build it yourself: `go build -o kudzu ./cmd/kudzu`. kudzu downloads and
-verifies its proxy cores on first run.
+Or grab a prebuilt binary (linux amd64/arm64, cores bundled, checksums in
+`sha256sums.txt`) from the GitHub releases, or build it yourself:
+`go build -o kudzu ./cmd/kudzu`. An unbundled kudzu downloads and verifies its
+proxy cores on first run.
 
 ## Quick start
 
@@ -155,8 +157,12 @@ make build            # ./kudzu
 make build-bundled    # ./kudzu-bundled: cores packed in, installs offline (don't strip it)
 make test
 make e2e              # end-to-end against local xray servers
-IMAGE=registry.you.com/kudzu make docker-push
+make docker-push      # multi-arch image to $IMAGE (default ghcr.io/cnc5/kudzu)
 ```
+
+Pushing a `vX.Y.Z-stable` tag on a commit on `main` releases it: tests, the
+image on ghcr.io and the bundled binaries on a GitHub release
+(`.github/workflows/release.yml`).
 
 Architecture notes are in [`CLAUDE.md`](CLAUDE.md).
 
