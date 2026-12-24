@@ -51,6 +51,13 @@ type LocalHealth struct {
 	Hold *Fault `json:"hold,omitempty"`
 }
 
+// DiagnoseResult is an on-demand diagnosis of a chain.
+type DiagnoseResult struct {
+	Chain string       `json:"chain"`
+	Fault Fault        `json:"fault"`
+	Local *LocalHealth `json:"local,omitempty"`
+}
+
 // Fault is a diagnosis: what failed (Cause, at Layer), on which hop (-1:
 // the host), how sure, and the evidence. Server is the address checked,
 // shown only to the daemon's owner.

@@ -73,6 +73,8 @@ func TestControlOwnerGate(t *testing.T) {
 		{"GET", "/status", stranger, 200},
 		{"GET", "/pools", stranger, 200},
 		{"GET", "/logs", stranger, 200},
+		{"GET", "/history", stranger, 503}, // history off
+		{"POST", "/diagnose", stranger, 403},
 		{"GET", "/config", stranger, 403},
 		{"POST", "/failover?hop=0", stranger, 403},
 		{"POST", "/refresh", -1, 403},

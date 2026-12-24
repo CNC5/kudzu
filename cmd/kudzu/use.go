@@ -27,10 +27,11 @@ func useCmd(args []string) {
 	fs := flag.NewFlagSet("use", flag.ExitOnError)
 	output := fs.String("output", "", "config file to write (default: /etc/kudzu/config.yaml if root, ~/.config/kudzu/config.yaml otherwise)")
 	noTUI := fs.Bool("no-tui", false, "skip the interactive picker and write a config that uses every link")
+	visibility := fs.String("visibility", "", "network visibility profile for a new config (asked on a terminal otherwise): "+visibilityNames())
 	fs.Parse(args)
 
 	if fs.NArg() < 1 {
-		fmt.Fprintln(os.Stderr, "usage: kudzu use [--output <path>] [--no-tui] <subscription-url|proxy-link>")
+		fmt.Fprintln(os.Stderr, "usage: kudzu use [--output <path>] [--no-tui] [--visibility <profile>] <subscription-url|proxy-link>")
 		fmt.Fprintln(os.Stderr, "")
 		fmt.Fprintln(os.Stderr, "  subscription URL:  https://example.com/sub")
 		fmt.Fprintln(os.Stderr, "  proxy link:        vless://uuid@host:443?security=tls")
@@ -55,7 +56,7 @@ func useCmd(args []string) {
 	// Interactive path: fetch the subscription live and let the user pick which
 	// links to keep, then merge the subscription + filter into config.
 	if isSub && outPath != "-" && !*noTUI && isatty.IsTerminal(os.Stdout.Fd()) {
-		useInteractive(input, outPath, cat)
+		useInteractive(input, outPath, cat, *visibility)
 		return
 	}
 
@@ -71,6 +72,7 @@ func useCmd(args []string) {
 		cfg := &useConfigFile{}
 		cfg.backfillDefaults(etcConfigPath)
 		addEntry(cfg, sub, input, isSub)
+		pickVisibility(cfg, *visibility)
 		content, err := marshalUseConfig(cfg)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: build config: %v\n", err)
@@ -85,6 +87,7 @@ func useCmd(args []string) {
 	refuseWithPools(cfg, outPath)
 	cfg.backfillDefaults(outPath)
 	addEntry(cfg, sub, input, isSub)
+	pickVisibility(cfg, *visibility)
 
 	content, err := marshalUseConfig(cfg)
 	if err != nil {
@@ -101,7 +104,7 @@ func useCmd(args []string) {
 
 // useInteractive fetches the subscription, runs the affinity picker, and merges
 // the resulting subscription (with its filter) into outPath.
-func useInteractive(url, outPath string, cat *cores.Catalog) {
+func useInteractive(url, outPath string, cat *cores.Catalog, visibility string) {
 	sub := defaultSubscription(url)
 
 	filt, confirmed, err := runUseTUI(sub, cat)
@@ -119,6 +122,7 @@ func useInteractive(url, outPath string, cat *cores.Catalog) {
 	refuseWithPools(cfg, outPath)
 	cfg.backfillDefaults(outPath)
 	mergeSubscription(cfg, sub)
+	pickVisibility(cfg, visibility)
 
 	content, err := marshalUseConfig(cfg)
 	if err != nil {
@@ -131,6 +135,23 @@ func useInteractive(url, outPath string, cat *cores.Catalog) {
 	}
 
 	reportWritten(outPath)
+}
+
+// pickVisibility sets the network visibility profile of a new config (one
+// not read from a file) from flagValue or the operator's answer; an existing
+// config only changes with the flag.
+func pickVisibility(cfg *useConfigFile, flagValue string) {
+	if cfg.ed != nil && flagValue == "" {
+		return
+	}
+	v, err := chooseVisibility(flagValue)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+	if v != "" {
+		setVisibility(&cfg.Diagnostics, v)
+	}
 }
 
 // useCatalog is the core catalog that parses links for the config at
@@ -201,6 +222,7 @@ type useConfigFile struct {
 	DataDir              string                      `yaml:"dataDir,omitempty"`
 	ControlSocket        string                      `yaml:"controlSocket,omitempty"`
 	Probe                yaml.Node                   `yaml:"probe,omitempty"`
+	Diagnostics          yaml.Node                   `yaml:"diagnostics,omitempty"`
 
 	// ed is the file the spec was read from, written back around the merged
 	// spec so the envelope and any inline Core/CoreConfig documents survive;

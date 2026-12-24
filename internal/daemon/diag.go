@@ -197,8 +197,10 @@ func (d *Daemon) investigate(ctx context.Context, cr *chainRun, f failReq, n int
 		return localized{chain: cr.name, hop: -1, diag: &dg, hold: true}
 	}
 
+	// Prefix probes belong to failover; an on-demand diagnosis sends them
+	// only when the profile allows checks of its own.
 	k := n - 1
-	if n > 1 && vis.Probes() {
+	if n > 1 && vis.Probes() && (f.trigger != "manual" || vis.InTunnel()) {
 		k, ev.Prefix = d.localize(ctx, cr.name, n)
 	}
 	ev.Hop = k

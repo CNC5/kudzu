@@ -2,6 +2,7 @@ package control
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -48,7 +49,11 @@ func ProbeLine(enabled bool, p ProbeStatus) string {
 	if p.OK {
 		return fmt.Sprintf("ok via %s%s", p.Dest, age)
 	}
-	return fmt.Sprintf("failing %d via %s%s", p.FailStreak, p.Dest, age)
+	how := ""
+	if p.Stage != "" {
+		how = fmt.Sprintf(" at %s (%s)", p.Stage, p.Outcome)
+	}
+	return fmt.Sprintf("failing %d via %s%s%s", p.FailStreak, p.Dest, how, age)
 }
 
 // ListenerLine renders one listener: its address, route and bytes.
@@ -65,4 +70,65 @@ func HopLine(h HopStatus) string {
 		return fmt.Sprintf("down (pool %s, %d links)", h.Pool, h.Size)
 	}
 	return fmt.Sprintf("%s (%d of %d in %s) via %s, %s up / %s down", OrOff(h.Link), h.Index+1, h.Size, h.Pool, h.Core, BytesHuman(h.Bytes.Up), BytesHuman(h.Bytes.Down))
+}
+
+// FaultLine renders a diagnosis: its cause, where, how sure and how long
+// ago.
+func FaultLine(f *Fault) string {
+	where := fmt.Sprintf("hop %d", f.Hop)
+	if f.Hop < 0 {
+		where = "this host"
+	}
+	line := fmt.Sprintf("%s at %s (%s confidence): %s", f.Cause, where, f.Confidence, f.Summary)
+	if !f.Time.IsZero() {
+		line += fmt.Sprintf(" (%s ago)", time.Since(f.Time).Round(time.Second))
+	}
+	return line
+}
+
+// LocalLine renders the host's own network.
+func LocalLine(l *LocalHealth) string {
+	if l == nil || !l.Checked {
+		return "unknown"
+	}
+	if l.NoRoute {
+		return "no route towards the servers"
+	}
+	line := l.Iface
+	if l.Wireless {
+		line += " (wifi"
+		if l.Quality >= 0 {
+			line += fmt.Sprintf(" %d%%", l.Quality)
+		}
+		line += ")"
+	}
+	if l.Oper != "" {
+		line += " " + l.Oper
+	}
+	if l.Gateway != "" {
+		line += ", gateway " + l.Gateway
+		if l.Neigh != "" {
+			line += " " + strings.ToLower(l.Neigh)
+		}
+		if l.GatewayRTT > 0 {
+			line += fmt.Sprintf(" %s", l.GatewayRTT.Round(100*time.Microsecond))
+		}
+	}
+	return line
+}
+
+// HoldLine renders a failover hold, or "" when there is none.
+func HoldLine(l *LocalHealth) string {
+	if l == nil || !l.Held || l.Hold == nil {
+		return ""
+	}
+	return fmt.Sprintf("failover held since %s: %s (%s)", l.Hold.Time.Format(time.TimeOnly), l.Hold.Cause, l.Hold.Summary)
+}
+
+// VisibilityLine renders the network visibility profile.
+func VisibilityLine(v string) string {
+	if v == "" {
+		return "not chosen (diagnosis sends nothing); choose with `kudzu diag profile`"
+	}
+	return v
 }

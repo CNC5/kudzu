@@ -19,6 +19,10 @@ func main() {
 		useCmd(os.Args[2:])
 	case "status":
 		statusCmd(os.Args[2:])
+	case "diag":
+		diagCmd(os.Args[2:])
+	case "history":
+		historyCmd(os.Args[2:])
 	case "tui":
 		tuiCmd(os.Args[2:])
 	case "unseal":
@@ -50,6 +54,8 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "commands:")
 	fmt.Fprintln(os.Stderr, "  run                start the proxy manager daemon")
 	fmt.Fprintln(os.Stderr, "  status             query a running daemon over its control socket")
+	fmt.Fprintln(os.Stderr, "  diag [profile]     diagnose which hop fails and why, or set the visibility profile")
+	fmt.Fprintln(os.Stderr, "  history            show recorded diagnoses and per-hop stats")
 	fmt.Fprintln(os.Stderr, "  tui                watch, steer and reconfigure a running daemon full-screen")
 	fmt.Fprintln(os.Stderr, "  unseal             remove the bridge seal(s) left behind by a stopped daemon")
 	fmt.Fprintln(os.Stderr, "  use <url>          configure from subscription URL or proxy link")

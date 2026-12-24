@@ -50,6 +50,8 @@ func (d *Daemon) controlMux() *http.ServeMux {
 	mux.HandleFunc("GET /status", d.handleStatus)
 	mux.HandleFunc("GET /pools", d.handlePools)
 	mux.HandleFunc("GET /logs", d.handleLogs)
+	mux.HandleFunc("GET /history", d.handleHistory)
+	mux.HandleFunc("POST /diagnose", owner(d.handleDiagnose))
 	mux.HandleFunc("POST /failover", owner(d.handleHopAction("failover")))
 	mux.HandleFunc("POST /restart", owner(d.handleHopAction("restart")))
 	mux.HandleFunc("POST /select", owner(d.handleSelect))

@@ -71,7 +71,15 @@ func printStatus(s *control.Status) {
 			fmt.Printf("  hop %d:       %s\n", i, control.HopLine(h))
 		}
 		fmt.Printf("  probe:       %s\n", control.ProbeLine(s.ProbeEnabled, c.Probe))
+		if c.Fault != nil {
+			fmt.Printf("  fault:       %s\n", control.FaultLine(c.Fault))
+		}
 	}
+	fmt.Printf("local:         %s\n", control.LocalLine(s.Local))
+	if h := control.HoldLine(s.Local); h != "" {
+		fmt.Printf("               %s\n", h)
+	}
+	fmt.Printf("visibility:    %s\n", control.VisibilityLine(s.Visibility))
 	fmt.Printf("subscriptions: %d\n", s.Subscriptions)
 	fmt.Printf("links:         %d\n", s.Links)
 	for _, l := range s.Listeners {

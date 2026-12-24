@@ -44,9 +44,10 @@ func bootstrapSystemdCmd(args []string) {
 	binPath    := fs.String("bin-path", systemdBinPath, "canonical binary install path")
 	unitPath   := fs.String("unit-path", systemdUnitPath, "canonical unit file path")
 	force      := fs.Bool("force", false, "overwrite an existing config without prompting")
+	visibility := fs.String("visibility", "", "network visibility profile, for a config that has none (asked on a terminal otherwise): "+visibilityNames())
 	fs.Parse(args)
 
-	if err := runBootstrapSystemd(*root, *configPath, *binPath, *configDest, *unitPath, *force); err != nil {
+	if err := runBootstrapSystemd(*root, *configPath, *binPath, *configDest, *unitPath, *force, *visibility); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
@@ -70,7 +71,7 @@ func bootstrapSystemdCmd(args []string) {
 // root is prepended to all write paths; canonical paths (used in unit content) are unaffected.
 // An existing config at the destination is preserved unless force is set or the
 // user confirms an overwrite on an interactive terminal.
-func runBootstrapSystemd(root, configSrc, binCanon, configCanon, unitCanon string, force bool) error {
+func runBootstrapSystemd(root, configSrc, binCanon, configCanon, unitCanon string, force bool, visibility string) error {
 	writeBin    := root + binCanon
 	writeConfig := root + configCanon
 	writeUnit   := root + unitCanon
@@ -88,6 +89,10 @@ func runBootstrapSystemd(root, configSrc, binCanon, configCanon, unitCanon strin
 		if err := writeSkeletonConfig(writeConfig, configCanon); err != nil {
 			return fmt.Errorf("write skeleton config: %w", err)
 		}
+	}
+	// A first config is asked for its network visibility profile.
+	if err := ensureVisibility(writeConfig, visibility); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("visibility profile: %w", err)
 	}
 
 	if err := installBinary(writeBin); err != nil {

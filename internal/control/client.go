@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"kudzu/internal/history"
 )
 
 // Client talks to a daemon over its control socket.
@@ -27,7 +29,6 @@ func NewClient(socket string) *Client {
 	return &Client{
 		Socket: socket,
 		hc: &http.Client{
-			Timeout: 15 * time.Second,
 			Transport: &http.Transport{
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 					return (&net.Dialer{}).DialContext(ctx, "unix", socket)
@@ -36,6 +37,9 @@ func NewClient(socket string) *Client {
 		},
 	}
 }
+
+// callTimeout bounds a call whose context sets no deadline.
+const callTimeout = 15 * time.Second
 
 // ErrUnreachable is returned when no daemon answers on the socket.
 var ErrUnreachable = errors.New("daemon not reachable")
@@ -65,6 +69,11 @@ func (c *Client) Raw(ctx context.Context, path string) ([]byte, error) {
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body any) ([]byte, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, callTimeout)
+		defer cancel()
+	}
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -171,4 +180,71 @@ func (c *Client) Config(ctx context.Context) (*ConfigDoc, error) {
 // longer hashes to baseHash and 422 when content is invalid.
 func (c *Client) PutConfig(ctx context.Context, content, baseHash string) (ActionResult, error) {
 	return c.post(ctx, http.MethodPut, "/config", PutConfigRequest{Content: content, BaseHash: baseHash})
+}
+
+// HistoryQuery selects history records (zero fields: everything); Step
+// sums samples into buckets of that length.
+type HistoryQuery struct {
+	From, To time.Time
+	Chain    string
+	Hop      *int
+	Kind     string
+	Causes   []string
+	Step     time.Duration
+	Limit    int
+}
+
+func (q HistoryQuery) values() url.Values {
+	v := url.Values{}
+	if !q.From.IsZero() {
+		v.Set("from", q.From.UTC().Format(time.RFC3339))
+	}
+	if !q.To.IsZero() {
+		v.Set("to", q.To.UTC().Format(time.RFC3339))
+	}
+	if q.Chain != "" {
+		v.Set("chain", q.Chain)
+	}
+	if q.Hop != nil {
+		v.Set("hop", strconv.Itoa(*q.Hop))
+	}
+	if q.Kind != "" {
+		v.Set("kind", q.Kind)
+	}
+	if len(q.Causes) > 0 {
+		v.Set("cause", strings.Join(q.Causes, ","))
+	}
+	if q.Step > 0 {
+		v.Set("step", q.Step.String())
+	}
+	if q.Limit > 0 {
+		v.Set("limit", strconv.Itoa(q.Limit))
+	}
+	return v
+}
+
+// History returns the daemon's history records matching q, oldest first.
+func (c *Client) History(ctx context.Context, q HistoryQuery) ([]history.Record, error) {
+	var out []history.Record
+	return out, c.get(ctx, "/history?"+q.values().Encode(), &out)
+}
+
+// Diagnose diagnoses a chain now (hop < 0: the whole chain), without
+// failing anything over.
+func (c *Client) Diagnose(ctx context.Context, chain string, hop int) (*DiagnoseResult, error) {
+	path := "/diagnose?chain=" + url.QueryEscape(chain)
+	if hop >= 0 {
+		path += "&hop=" + strconv.Itoa(hop)
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+	}
+	b, err := c.do(ctx, http.MethodPost, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	var r DiagnoseResult
+	return &r, json.Unmarshal(b, &r)
 }

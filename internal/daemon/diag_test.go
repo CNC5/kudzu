@@ -2,6 +2,9 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -9,6 +12,7 @@ import (
 	"time"
 
 	"kudzu/internal/config"
+	"kudzu/internal/control"
 	"kudzu/internal/diag"
 	"kudzu/internal/history"
 )
@@ -188,5 +192,57 @@ func TestDiagnosisHistory(t *testing.T) {
 	}
 	if s := recs[3].Series; s.Chain != "main" || s.Hop != 0 || s.Link == "" {
 		t.Errorf("fault series %+v", s)
+	}
+}
+
+// /history serves the records, without server addresses unless the reader
+// owns the daemon; /diagnose reports without failing anything over.
+func TestHistoryAndDiagnoseEndpoints(t *testing.T) {
+	d, _ := chainDaemon(t, map[string][]string{"p": {"a", "b"}}, "p")
+	d.config().DataDir = t.TempDir()
+	d.openHistory(d.config())
+	d.start(context.Background())
+	d.localCheck = routerDown
+	mux := d.controlMux()
+	stranger, me := os.Geteuid()+4242, os.Geteuid()
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, asPeer(httptest.NewRequest("POST", "/diagnose", nil), me))
+	var res control.DiagnoseResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); rec.Code != 200 || err != nil {
+		t.Fatalf("diagnose: %d %s", rec.Code, rec.Body)
+	}
+	if res.Chain != "main" || res.Fault.Cause != "gateway-unreachable" || res.Local == nil || res.Local.Iface != "wlan0" {
+		t.Fatalf("diagnose: %+v", res)
+	}
+	if got := strings.Join(d.running(), ","); got != "a" || d.held.Load() != nil {
+		t.Fatalf("diagnose acted: running %s, held %v", got, d.held.Load())
+	}
+
+	d.record(history.Record{Kind: history.Event, Series: d.seriesOf(d.main(), 0), What: "fault",
+		Cause: "server-unreachable", Addr: "203.0.113.9:443"})
+	get := func(path string, uid int) []history.Record {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, asPeer(httptest.NewRequest("GET", path, nil), uid))
+		if rec.Code != 200 {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
+		}
+		var out []history.Record
+		json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+	if r := get("/history?cause=server-unreachable", me); len(r) != 1 || r[0].Addr != "203.0.113.9:443" {
+		t.Errorf("owner: %+v", r)
+	}
+	if r := get("/history?cause=server-unreachable", stranger); len(r) != 1 || r[0].Addr != "" {
+		t.Errorf("stranger: %+v", r)
+	}
+	if r := get("/history?kind=event", stranger); len(r) != 2 || r[0].What != "diagnose" {
+		t.Errorf("events: %+v", r)
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/history?cause=bogus", nil))
+	if rec.Code != 400 {
+		t.Errorf("bad cause: %d", rec.Code)
 	}
 }
