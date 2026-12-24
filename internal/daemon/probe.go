@@ -107,6 +107,24 @@ var probeDestinations = []string{
 	"https://www.amazon.com/",
 }
 
+// Probe body reads: most stop at a random point up to readBound, like a
+// partial page load; one in deepReadEvery reads up to deepRead, past the
+// 16-20 KB a volume cut-off lets through.
+const (
+	readBound     = 48 * 1024
+	deepRead      = 128 * 1024
+	deepReadEvery = 4
+)
+
+// probeReadBound is how much of a response body a probe reads (a variable
+// for tests).
+var probeReadBound = func() int64 {
+	if rand.IntN(deepReadEvery) == 0 {
+		return deepRead
+	}
+	return int64(rand.IntN(readBound))
+}
+
 // probeUserAgents is a small pool of realistic browser User-Agent strings, picked
 // at random per request so the tunnelled requests don't share one signature.
 var probeUserAgents = []string{
@@ -222,11 +240,13 @@ func (d *Daemon) livenessProbe(ctx context.Context, cr *chainRun, triggerFailove
 	}
 }
 
-// doProbe issues a single GET through the proxy and reports whether any HTTP
-// response came back, how far the request got otherwise, and its timings.
-// The status code is irrelevant: a response at all proves the tunnel and the
-// far side are reachable. On success it reads a random bounded slice of the
-// body so the tunnelled volume varies like a partial page load.
+// doProbe issues a single GET through the proxy and reports whether an HTTP
+// response came back and its body read on, how far the request got
+// otherwise, and its timings. The status code is irrelevant: a response at
+// all proves the tunnel and the far side are reachable. It reads a random
+// bounded slice of the body, so the tunnelled volume varies like a partial
+// page load, and a body that stops short of it (a cut-off freezing the flow)
+// fails the request.
 func (d *Daemon) doProbe(ctx context.Context, client *http.Client, dest string) diag.ProbeResult {
 	res := diag.ProbeResult{Dest: dest, Stage: diag.StageDial}
 	reqCtx, cancel := context.WithTimeout(ctx, client.Timeout)
@@ -248,6 +268,9 @@ func (d *Daemon) doProbe(ctx context.Context, client *http.Client, dest string) 
 	req.Header.Set("User-Agent", probeUserAgents[rand.IntN(len(probeUserAgents))])
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	// As a browser asks; set by hand, the transport leaves the body as
+	// sent, so Body counts what crossed the tunnel.
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br, zstd")
 
 	resp, err := client.Do(req)
 	res.At = time.Now()
@@ -276,9 +299,13 @@ func (d *Daemon) doProbe(ctx context.Context, client *http.Client, dest string) 
 		return res
 	}
 	defer resp.Body.Close()
+	res.Body, err = io.CopyN(io.Discard, resp.Body, probeReadBound())
+	res.At = time.Now()
+	if err != nil && err != io.EOF {
+		res.Stage, res.Outcome = diag.StageBody, diag.Classify(err)
+		return res
+	}
 	res.OK, res.Stage, res.Outcome = true, diag.StageDone, diag.OK
-	// Read a random bounded amount to vary tunnel volume, then discard.
-	_, _ = io.CopyN(io.Discard, resp.Body, int64(rand.IntN(48*1024)))
 	return res
 }
 

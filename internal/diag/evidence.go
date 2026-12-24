@@ -19,6 +19,9 @@ const (
 	StageTLS Stage = "tls"
 	// StageHTTP: after the handshake, waiting for the response.
 	StageHTTP Stage = "http"
+	// StageBody: the response began, its body stopped (a volume cut-off
+	// freezes it here).
+	StageBody Stage = "body"
 	StageDone Stage = "done"
 )
 
@@ -34,6 +37,8 @@ type ProbeResult struct {
 	// SOCKS handshake), TLS the handshake, TTFB request written to the
 	// first response byte.
 	Connect, TLS, TTFB time.Duration
+	// Body is the response body bytes read, as sent (not decompressed).
+	Body int64
 }
 
 // LocalEvidence is the host's own network towards a server, as Local found
