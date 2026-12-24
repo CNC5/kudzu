@@ -3,6 +3,7 @@ package router
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -591,5 +592,60 @@ func TestServeSOCKS5Auth(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("no udp reply")
+	}
+}
+
+// Ended user flows are remembered per target with their byte counts, and a
+// refused request keeps the ingress's reply code.
+func TestRecentFlows(t *testing.T) {
+	r := New(0)
+	defer r.Close()
+	f := newFakeIngress(t)
+	r.Flip(exit, f.target())
+	echo := echoServer(t)
+	c, err := r.Dial(context.Background(), User, exit, Addr{Host: "localhost", Port: echo.Port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip(t, c, "hello")
+	c.Close()
+
+	// The fake ingress answers a closed port with general failure.
+	closed := listen(t)
+	port := uint16(closed.Addr().(*net.TCPAddr).Port)
+	closed.Close()
+	_, err = r.Dial(context.Background(), User, exit, Addr{Host: "localhost", Port: port})
+	var re *SOCKSReplyError
+	if !errors.As(err, &re) || re.Code != socksGeneralFailure {
+		t.Fatalf("err = %v", err)
+	}
+
+	// Probe flows are not remembered.
+	p, _ := r.Dial(context.Background(), Probe, exit, Addr{Host: "localhost", Port: echo.Port})
+	p.Close()
+
+	fl := r.RecentFlows(exit)
+	if len(fl) != 2 {
+		t.Fatalf("flows = %+v", fl)
+	}
+	if fl[0].Failed || fl[0].Up != 5 || fl[0].Down != 5 || fl[0].Dur <= 0 {
+		t.Errorf("first = %+v", fl[0])
+	}
+	if !fl[1].Failed || fl[1].SOCKSCode != socksGeneralFailure {
+		t.Errorf("second = %+v", fl[1])
+	}
+	if r.RecentFlows("nope") != nil {
+		t.Error("unknown target has flows")
+	}
+}
+
+func TestFlowRingWraps(t *testing.T) {
+	var r flowRing
+	for i := 0; i < flowRingSize+5; i++ {
+		r.add(Flow{Up: int64(i)})
+	}
+	l := r.list()
+	if len(l) != flowRingSize || l[0].Up != 5 || l[len(l)-1].Up != flowRingSize+4 {
+		t.Fatalf("ring = %d..%d (%d)", l[0].Up, l[len(l)-1].Up, len(l))
 	}
 }

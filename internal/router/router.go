@@ -97,6 +97,52 @@ type target struct {
 	// cls counts each class's bytes apart (Relay's too, though unreported).
 	cls      [numClasses]struct{ up, down atomic.Int64 }
 	ok, dead atomic.Int64
+	// recent are the last user flows that ended (guarded by Router.mu).
+	recent flowRing
+}
+
+// flowRingSize is how many ended user flows a target remembers.
+const flowRingSize = 32
+
+// Flow is one ended user flow through a target, for fault diagnosis.
+type Flow struct {
+	// End is when the flow closed (or failed to open).
+	End time.Time
+	// Up and Down are its bytes each way.
+	Up, Down int64
+	// Dur is how long it was open; Idle how long it had carried no byte
+	// either way when it closed.
+	Dur, Idle time.Duration
+	// Unanswered is the bytes sent after the last byte back: a flow that
+	// froze waiting has some, one closed idle after its answer none.
+	Unanswered int64
+	// Failed is a flow that never opened; SOCKSCode the ingress's reply
+	// when that was the reason (0 otherwise).
+	Failed    bool
+	SOCKSCode byte
+}
+
+type flowRing struct {
+	buf  [flowRingSize]Flow
+	next int
+	n    int
+}
+
+func (r *flowRing) add(f Flow) {
+	r.buf[r.next] = f
+	r.next = (r.next + 1) % flowRingSize
+	if r.n < flowRingSize {
+		r.n++
+	}
+}
+
+// list returns the flows oldest first.
+func (r *flowRing) list() []Flow {
+	out := make([]Flow, 0, r.n)
+	for i := 0; i < r.n; i++ {
+		out = append(out, r.buf[(r.next-r.n+i+flowRingSize)%flowRingSize])
+	}
+	return out
 }
 
 // New returns a router that drains a replaced target's flows for drain.
@@ -214,6 +260,24 @@ func (r *Router) Counters() Counters {
 	return c
 }
 
+// RecentFlows returns the last user flows through the named target that
+// ended, oldest first.
+func (r *Router) RecentFlows(name string) []Flow {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	tg := r.targets[name]
+	if tg == nil {
+		return nil
+	}
+	return tg.recent.list()
+}
+
+func (r *Router) recordFlow(tg *target, f Flow) {
+	r.mu.Lock()
+	tg.recent.add(f)
+	r.mu.Unlock()
+}
+
 // classCounters returns the router-wide counters of cl (nil for Relay,
 // which only targets count).
 func (r *Router) classCounters(cl Class) (up, down *atomic.Int64) {
@@ -263,6 +327,12 @@ func (r *Router) DialVia(ctx context.Context, cl Class, name string, dst Addr) (
 	if err != nil {
 		if cl == User {
 			tg.dead.Add(1)
+			f := Flow{End: time.Now(), Failed: true}
+			var re *SOCKSReplyError
+			if errors.As(err, &re) {
+				f.SOCKSCode = re.Code
+			}
+			r.recordFlow(tg, f)
 		}
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
@@ -271,6 +341,10 @@ func (r *Router) DialVia(ctx context.Context, cl Class, name string, dst Addr) (
 		Conn: c,
 		up:   counters(&tg.up, &tg.cls[cl].up, up),
 		down: counters(&tg.down, &tg.cls[cl].down, down),
+	}
+	opened := time.Now()
+	if cl == User {
+		cc.last.Store(opened.UnixNano())
 	}
 	cc.onClose = func() {
 		r.untrack(tg, cc)
@@ -282,6 +356,12 @@ func (r *Router) DialVia(ctx context.Context, cl Class, name string, dst Addr) (
 		} else if cc.sent.Load() {
 			tg.dead.Add(1)
 		}
+		now := time.Now()
+		r.recordFlow(tg, Flow{
+			End: now, Up: cc.upN.Load(), Down: cc.downN.Load(),
+			Dur: now.Sub(opened), Idle: now.Sub(time.Unix(0, cc.last.Load())),
+			Unanswered: cc.unanswered.Load(),
+		})
 	}
 	r.track(tg, cc, gen)
 	return cc, nil
@@ -360,16 +440,24 @@ func isPrivate(host string) bool {
 type countConn struct {
 	net.Conn
 	up, down []*atomic.Int64
-	// sent and got are whether any byte went each way.
-	sent, got atomic.Bool
-	once      sync.Once
-	onClose   func()
+	// sent and got are whether any byte went each way; upN and downN how
+	// many, unanswered how many went up since the last came down, and last
+	// when the latest one did (unix ns; only kept when set non-zero at the
+	// start).
+	sent, got              atomic.Bool
+	upN, downN, unanswered atomic.Int64
+	last                   atomic.Int64
+	once                   sync.Once
+	onClose                func()
 }
 
 func (c *countConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		c.got.Store(true)
+		c.downN.Add(int64(n))
+		c.unanswered.Store(0)
+		c.touch()
 	}
 	for _, x := range c.down {
 		x.Add(int64(n))
@@ -381,11 +469,21 @@ func (c *countConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
 	if n > 0 {
 		c.sent.Store(true)
+		c.upN.Add(int64(n))
+		c.unanswered.Add(int64(n))
+		c.touch()
 	}
 	for _, x := range c.up {
 		x.Add(int64(n))
 	}
 	return n, err
+}
+
+// touch notes a byte's time, when the flow keeps it.
+func (c *countConn) touch() {
+	if c.last.Load() != 0 {
+		c.last.Store(time.Now().UnixNano())
+	}
 }
 
 func (c *countConn) Close() error {

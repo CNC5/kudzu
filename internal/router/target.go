@@ -35,6 +35,16 @@ type PacketPath interface {
 	Close()
 }
 
+// SOCKSReplyError is a core's ingress refusing a request: Code is the
+// RFC 1928 reply (1 general failure, 3 network unreachable, 4 host
+// unreachable, 5 connection refused, ...).
+type SOCKSReplyError struct {
+	Dst  Addr
+	Code byte
+}
+
+func (e *SOCKSReplyError) Error() string { return fmt.Sprintf("socks: %s: reply %d", e.Dst, e.Code) }
+
 // socksUserPass is the RFC 1929 username/password method.
 const socksUserPass = 0x02
 
@@ -104,7 +114,7 @@ func (d *dialer) handshake(ctx context.Context, cmd byte, dst Addr) (net.Conn, *
 		return fail(err)
 	}
 	if rep[1] != socksSucceeded {
-		return fail(fmt.Errorf("socks: %s: reply %d", dst, rep[1]))
+		return fail(&SOCKSReplyError{Dst: dst, Code: rep[1]})
 	}
 	if !stop() {
 		return fail(ctx.Err())
