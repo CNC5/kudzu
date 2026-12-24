@@ -87,12 +87,13 @@ func TestAnalyze(t *testing.T) {
 	}
 }
 
-// Keep-alive flows that closed idle after their answer are not a cut-off;
-// frozen ones far apart in size are not one budget.
+// Keep-alive flows idle after their answer are not a cut-off beside a flow
+// that carried far more; frozen ones far apart in size are not one budget.
 func TestNoFalseCutoff(t *testing.T) {
-	var idle []router.Flow
+	now := time.Now()
+	idle := []router.Flow{{End: now, Up: 3 << 10, Down: 2 << 20, Idle: 30 * time.Second, Dur: 50 * time.Second}}
 	for i := 0; i < 6; i++ {
-		idle = append(idle, router.Flow{Up: 800, Down: 20 << 10, Idle: 60 * time.Second})
+		idle = append(idle, router.Flow{End: now, Up: 800, Down: 20 << 10, Idle: 60 * time.Second, Dur: 61 * time.Second})
 	}
 	if d := Analyze(Evidence{Flows: idle}); d.Cause == DPIVolumeCutoff {
 		t.Error("idle keep-alives read as a cut-off")
@@ -140,7 +141,8 @@ func TestVolumeCutoffShapes(t *testing.T) {
 	var uploads, open []router.Flow
 	for i := 0; i < 3; i++ {
 		uploads = append(uploads, router.Flow{End: now, Up: 18<<10 + int64(i*700), Down: 300, Unanswered: 9 << 10, Idle: 20 * time.Second, Dur: 25 * time.Second})
-		open = append(open, router.Flow{End: now, Open: true, Up: 900, Down: 15<<10 + int64(i*900), Unanswered: 120, Idle: 4 * time.Second, Dur: 6 * time.Second})
+		// Downloads frozen mid-response: the client waits, sending nothing.
+		open = append(open, router.Flow{End: now, Open: true, Up: 900, Down: 15<<10 + int64(i*900), Idle: 4 * time.Second, Dur: 6 * time.Second})
 	}
 	// A mux tunnel: three flows of unrelated sizes go quiet within half a
 	// second; one opened after gets data on the tunnel's next connection.

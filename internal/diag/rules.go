@@ -12,13 +12,15 @@ import (
 // Volume cut-off: a middlebox that cannot classify a flow lets a budget of
 // a few kilobytes (about 25 packets either way) through, then silently
 // drops everything. Flows that froze like that carried between cutoffMin
-// and cutoffMax bytes both ways, were still sending, and had gone quiet for
-// cutoffIdle (closed since, or still open).
+// and cutoffMax bytes both ways and had gone quiet for cutoffIdle (closed
+// since, or still open), and none carried more: a flow past cutoffMax
+// within cutoffRecent says the path is not capped.
 const (
 	cutoffMin   = 4 << 10
 	cutoffMax   = 64 << 10
-	cutoffIdle  = 2 * time.Second
-	cutoffFlows = 3
+	cutoffIdle   = 2 * time.Second
+	cutoffFlows  = 3
+	cutoffRecent = 2 * time.Minute
 	// cutoffBand is how far apart (max/min) the frozen flows' sizes may
 	// be: a cut-off is a fixed budget.
 	cutoffBand = 1.5
@@ -185,13 +187,26 @@ func anyAnswered(os []Outcome) bool {
 	return false
 }
 
-// frozenFlows are the sizes (both ways) of the flows that froze after a
-// small exchange, when at least cutoffFlows of them carried about the same
-// amount: a cut-off budget.
+// frozenFlows are the sizes (both ways) of the flows that went quiet after
+// a small exchange, when at least cutoffFlows of them carried about the
+// same amount (a cut-off budget) and no recent flow carried more than
+// cutoffMax. A download that froze waits without sending, so quiet is
+// enough: idle keep-alive flows of a similar size are told apart by the
+// larger flows beside them.
 func frozenFlows(fl []router.Flow) []int64 {
+	var newest time.Time
+	for _, f := range fl {
+		if f.End.After(newest) {
+			newest = f.End
+		}
+	}
 	var downs []int64
 	for _, f := range fl {
-		if n := f.Up + f.Down; frozen(f) && n >= cutoffMin && n <= cutoffMax {
+		n := f.Up + f.Down
+		if !f.Failed && n > cutoffMax && newest.Sub(lastByte(f)) < cutoffRecent {
+			return nil
+		}
+		if !f.Failed && f.Idle >= cutoffIdle && n >= cutoffMin && n <= cutoffMax {
 			downs = append(downs, n)
 		}
 	}
@@ -210,7 +225,7 @@ func frozenFlows(fl []router.Flow) []int64 {
 	return best
 }
 
-// frozen is a flow that stopped while still waiting for an answer.
+// frozen is a flow that stopped while it had sent something unanswered.
 func frozen(f router.Flow) bool {
 	return !f.Failed && f.Unanswered > 0 && f.Idle >= cutoffIdle
 }
