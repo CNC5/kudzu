@@ -182,6 +182,32 @@ spec:
     # destinations: []     # optional override; empty uses a built-in pool of
                            # popular HTTPS sites (apple.com, cloudflare.com, ...)
 
+  # Fault diagnosis: which hop failed and why (the link or Wi-Fi/router, the
+  # path past it, the server, DPI, the core), shown by `kudzu status`,
+  # `kudzu diag` and the TUI's Health tab and kept, with per-hop stats, in
+  # <dataDir>/history (`kudzu history`). While the host's own network is down,
+  # failover holds instead of burning through the pools.
+  diagnostics:
+    # What diagnosis may send (each profile adds to the one before):
+    #   passive            nothing at all; also turns the liveness probe off
+    #   inTunnelHeartbeat  checks through the tunnel, on faults and a heartbeat
+    #   directOnFault      + the router, the internet and hop 0's server
+    #                        directly, while a fault is open
+    #   directHeartbeat    + those direct checks on the heartbeat
+    # Left unset, diagnosis sends nothing and kudzu reminds you to choose;
+    # pick one here or with `kudzu diag profile`.
+    # visibility: directOnFault
+    holdOnLocalFault: true
+    # controlHosts: [1.1.1.1:443, 9.9.9.9:443]  # unrelated hosts for direct checks
+    # benignSNI: ""         # unrelated TLS name; default: a probe destination's
+    # heartbeatMedian: 10m
+    # heartbeatMax: 1h
+    history:
+      enabled: true
+      sampleInterval: 10s
+      retention: 720h
+      maxSizeMB: 64
+
   logLevel: info
 
   # Unix socket the daemon serves status on, queried by `kudzu status`. Omit to use

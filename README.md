@@ -94,9 +94,22 @@ kudzu test --via 'tt://?...' 'vless://uuid@exit.example.com:443?security=tls#exi
 kudzu status          # summary of chains, hops, listeners and traffic
 kudzu status --json
 kudzu tui             # live dashboard: fail over, pick links, read logs, edit config
+kudzu diag            # which hop fails and why: Wi-Fi/router, path, server, DPI, core
+kudzu history --since 48h --kind event   # past diagnoses; --kind sample for per-hop stats
 ```
 
-Both talk to the daemon's control socket (`/run/kudzu/kudzu.sock`, or
+When a chain fails, kudzu works out why before failing over. A fault in the
+host's own network (link down, no route, the router not answering, the uplink
+dead) holds failover until the network is back, rather than cycling every
+pool. What it may send to find out is the `diagnostics.visibility` profile,
+asked for when a config is first written (`kudzu diag profile` changes it):
+`passive` sends nothing, `inTunnelHeartbeat` checks through the tunnel only,
+`directOnFault` adds direct checks of the router, the internet and the entry
+server while a fault is open, and `directHeartbeat` runs those periodically
+too. Diagnoses and per-hop stats are kept in `<dataDir>/history` (compressed
+and indexed, about 300 KB a day for a three-hop chain).
+
+These talk to the daemon's control socket (`/run/kudzu/kudzu.sock`, or
 `$XDG_RUNTIME_DIR/kudzu/kudzu.sock` when not root).
 
 ## OpenVPN and openconnect
