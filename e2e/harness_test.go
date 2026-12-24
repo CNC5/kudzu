@@ -37,10 +37,12 @@ import (
 const (
 	destHost = "e2e.invalid"
 	dest     = "http://" + destHost + "/"
+	bigPath  = "/big"
+	bigSize  = 256 << 10
 )
 
 // server is a local xray vless server whose every connection lands on its own
-// origin, which answers "server=<name>".
+// origin, which answers "server=<name>" (and bigPath with bigSize bytes).
 type server struct {
 	name   string
 	port   int
@@ -52,7 +54,11 @@ type server struct {
 
 func startServer(t *testing.T, name string) *server {
 	t.Helper()
-	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == bigPath {
+			w.Write(bytes.Repeat([]byte("x"), bigSize))
+			return
+		}
 		fmt.Fprintf(w, "server=%s", name)
 	}))
 	t.Cleanup(origin.Close)

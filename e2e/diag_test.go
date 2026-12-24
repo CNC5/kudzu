@@ -7,10 +7,14 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"kudzu/internal/control"
 	"kudzu/internal/history"
 )
 
@@ -104,5 +108,91 @@ func TestDaemonDiagnosesAndRecords(t *testing.T) {
 	table, _ := kudzu(t, "history", "--data-dir", d.dir, "--cause", "dpi-protocol")
 	if !strings.Contains(table, "dpi-protocol") || !strings.Contains(table, "default hop 0 (cut)") {
 		t.Errorf("history table:\n%s", table)
+	}
+}
+
+// freezeBox forwards connections to upstream until one has carried budget
+// bytes either way, then silently drops everything on it: the TSPU volume
+// cut-off.
+func freezeBox(t *testing.T, upstream string, budget int64) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				up, err := net.Dial("tcp", upstream)
+				if err != nil {
+					c.Close()
+					return
+				}
+				t.Cleanup(func() { c.Close(); up.Close() })
+				var used atomic.Int64
+				pass := func(dst, src net.Conn) {
+					buf := make([]byte, 1024)
+					for {
+						n, err := src.Read(buf)
+						if err != nil {
+							return
+						}
+						if used.Add(int64(n)) > budget {
+							continue // dropped, no RST
+						}
+						dst.Write(buf[:n])
+					}
+				}
+				go pass(up, c)
+				pass(c, up)
+			}()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// Downloads through a hop whose connections freeze after 16 KB are
+// diagnosed as a volume cut-off while they hang.
+func TestDaemonDiagnosesVolumeCutoff(t *testing.T) {
+	a, b := startServer(t, "A"), startServer(t, "B")
+	box := freezeBox(t, a.Addr(), 16<<10)
+	capped := strings.Replace(a.link, a.Addr(), box, 1)
+	spec := subscribed(serveSubscription(t, capped, b.link))
+	spec["diagnostics"] = map[string]any{"visibility": "directOnFault", "controlHosts": []any{controlHost(t)}}
+	d := newDaemon(t, spec)
+	d.waitUp("default")
+	expectServer(t, d.listeners["http"], "A", 10*time.Second) // small answers fit the budget
+
+	proxy, _ := url.Parse(d.listeners["http"])
+	for i := 0; i < 3; i++ {
+		c := &http.Client{Timeout: time.Minute, Transport: &http.Transport{Proxy: http.ProxyURL(proxy), DisableKeepAlives: true}}
+		go func() {
+			if resp, err := c.Get(dest + bigPath[1:]); err == nil {
+				io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
+		}()
+	}
+	time.Sleep(4 * time.Second) // past cutoffIdle with the downloads hanging
+
+	out, code := kudzu(t, "diag", "--socket", d.socket, "--json")
+	if code != 0 {
+		t.Fatalf("kudzu diag exit %d:\n%s", code, out)
+	}
+	var res control.DiagnoseResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("diag output: %v\n%s", err, out)
+	}
+	if res.Fault.Cause != "dpi-volume-cutoff" || res.Fault.Hop != 0 {
+		t.Fatalf("diagnosis %+v", res.Fault)
+	}
+	table, _ := kudzu(t, "history", "--socket", d.socket, "--cause", "dpi-volume-cutoff")
+	if !strings.Contains(table, "diagnose") || !strings.Contains(table, "froze after") {
+		t.Errorf("history:\n%s", table)
 	}
 }
