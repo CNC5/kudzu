@@ -13,6 +13,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"kudzu/internal/control"
+	khistory "kudzu/internal/history"
 )
 
 // API is what the TUI needs of the daemon; *control.Client implements it.
@@ -26,6 +27,7 @@ type API interface {
 	Refresh(ctx context.Context, pool string) (control.ActionResult, error)
 	Config(ctx context.Context) (*control.ConfigDoc, error)
 	PutConfig(ctx context.Context, content, baseHash string) (control.ActionResult, error)
+	History(ctx context.Context, q control.HistoryQuery) ([]khistory.Record, error)
 }
 
 // Run shows the TUI until the user quits.
@@ -50,10 +52,11 @@ const (
 	tabLogs
 	tabLeases
 	tabConfig
+	tabHealth
 	numTabs
 )
 
-var tabNames = [numTabs]string{"Overview", "Pools", "Logs", "Leases", "Config"}
+var tabNames = [numTabs]string{"Overview", "Pools", "Logs", "Leases", "Config", "Health"}
 
 // Messages.
 type (
@@ -110,6 +113,7 @@ type Model struct {
 	ov     overview
 	pv     poolsView
 	cfg    configEditor
+	hv     healthView
 	msg    string // footer: last action's outcome
 	msgErr bool
 	prompt *prompt
@@ -268,6 +272,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case configMsg, putMsg, editorDoneMsg:
 		return m, m.cfg.update(m, msg)
 
+	case historyMsg, historyTick:
+		return m, m.hv.update(m, msg)
+
 	case tea.KeyMsg:
 		return m, m.onKey(msg)
 	}
@@ -356,7 +363,7 @@ func (m *Model) onKey(k tea.KeyMsg) tea.Cmd {
 		return m.setTab((m.tab + 1) % numTabs)
 	case "shift+tab":
 		return m.setTab((m.tab + numTabs - 1) % numTabs)
-	case "1", "2", "3", "4", "5":
+	case "1", "2", "3", "4", "5", "6":
 		return m.setTab(tab(key[0] - '1'))
 	}
 	return m.tabKey(k)
@@ -382,6 +389,9 @@ func (m *Model) setTab(t tab) tea.Cmd {
 			m.cfg.loading = true
 			return m.cfg.load(m)
 		}
+	case tabHealth:
+		m.hv.gen++ // a tick left from an earlier visit is superseded
+		return m.fetchHistory()
 	}
 	return nil
 }
@@ -396,6 +406,8 @@ func (m *Model) tabKey(k tea.KeyMsg) tea.Cmd {
 		return m.logs.key(k, m.bodyHeight())
 	case tabConfig:
 		return m.cfg.key(m, k)
+	case tabHealth:
+		return m.hv.key(m, k)
 	}
 	return nil
 }
@@ -423,6 +435,8 @@ func (m *Model) View() string {
 		body = leasesView(m)
 	case tabConfig:
 		body = m.cfg.view(m)
+	case tabHealth:
+		body = m.hv.view(m)
 	}
 	b.WriteString(fit(body, m.width, m.bodyHeight()))
 	b.WriteString("\n")
@@ -523,9 +537,11 @@ func (m *Model) footer() string {
 		hints = ""
 	case tabConfig:
 		hints = m.cfg.hints()
+	case tabHealth:
+		hints = "r reload history"
 	}
 	if !m.typing() {
-		hints = strings.TrimPrefix(hints+" · tab/1-5 switch · q quit", " · ")
+		hints = strings.TrimPrefix(hints+" · tab/1-6 switch · q quit", " · ")
 	}
 	return msg + hintStyle.Render(truncate(" "+hints, m.width))
 }

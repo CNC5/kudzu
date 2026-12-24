@@ -82,6 +82,9 @@ func (o *overview) view(m *Model) string {
 			probe = errStyle.Render(probe)
 		}
 		fmt.Fprintf(&b, "  %s %s\n", titleStyle.Render("chain "+c.Name), dimStyle.Render(fmt.Sprintf("· %d answered · %d dead · probe ", c.OK, c.Dead))+probe)
+		if f := c.Fault; f != nil && f.Hop < 0 {
+			b.WriteString("  " + warnStyle.Render("⚠ "+control.FaultLine(f)) + "\n")
+		}
 		b.WriteString(o.chain(m, c, sel))
 		b.WriteString("\n")
 	}
@@ -148,6 +151,9 @@ func (o *overview) chain(m *Model, c control.ChainStatus, sel hopRef) string {
 			truncate(link, 24),
 			dimStyle.Render(truncate(fmt.Sprintf("%s %d/%d · %s", h.Pool, h.Index+1, h.Size, control.OrOff(h.Core)), 24)),
 			fmt.Sprintf("↑%s ↓%s", rateHuman(m.rates.hopUp[k]), rateHuman(m.rates.hopDown[k])),
+		}
+		if f := c.Fault; f != nil && f.Hop == i {
+			lines = append(lines, warnStyle.Render(truncate("⚠ "+f.Cause, 24)))
 		}
 		boxes[i] = st.Render(strings.Join(lines, "\n"))
 	}

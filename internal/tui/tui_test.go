@@ -12,6 +12,7 @@ import (
 
 	"kudzu/internal/config"
 	"kudzu/internal/control"
+	khistory "kudzu/internal/history"
 )
 
 // fakeAPI is a daemon held in memory.
@@ -23,6 +24,7 @@ type fakeAPI struct {
 	selected []string
 	failed   []string
 	put      string
+	history  []khistory.Record
 }
 
 func (f *fakeAPI) Status(context.Context) (*control.Status, error) { s := f.status; return &s, nil }
@@ -59,6 +61,16 @@ func (f *fakeAPI) PutConfig(_ context.Context, content, base string) (control.Ac
 	}
 	f.put = content
 	return control.ActionResult{Note: "written"}, nil
+}
+
+func (f *fakeAPI) History(_ context.Context, q control.HistoryQuery) ([]khistory.Record, error) {
+	var out []khistory.Record
+	for _, r := range f.history {
+		if q.Kind == "" || r.Kind.String() == q.Kind {
+			out = append(out, r)
+		}
+	}
+	return out, nil
 }
 
 func newFake() *fakeAPI {
@@ -106,6 +118,9 @@ func drive(m *Model, cmd tea.Cmd) {
 			return
 		}
 		if _, tick := msg.(logsMsg); tick {
+			return
+		}
+		if _, tick := msg.(historyMsg); tick {
 			return
 		}
 		drive(m, next)
@@ -431,5 +446,42 @@ func TestLineDiff(t *testing.T) {
 	got := strings.Join(lineDiff("a\nb\nc\nd\ne\nf\ng\nh", "a\nb\nc\nX\ne\nf\ng\nh", 1), "|")
 	if got != "  …|  c|- d|+ X|  e|  …" {
 		t.Fatalf("diff %s", got)
+	}
+}
+
+// The Health tab shows the local network, each chain's fault with its
+// evidence, charts from the sampled history and the recent diagnoses; the
+// overview tags the faulty hop.
+func TestHealthTab(t *testing.T) {
+	f := newFake()
+	f.status.Visibility = "directOnFault"
+	f.status.Local = &control.LocalHealth{Checked: true, Iface: "wlan0", Wireless: true, Quality: 58, Oper: "up",
+		Gateway: "192.168.1.1", Neigh: "REACHABLE"}
+	f.status.Chains[0].Fault = &control.Fault{Cause: "dpi-sni-filter", Hop: 1, Confidence: "high",
+		Summary: "TLS naming the server's SNI is blocked, other names pass", Evidence: []string{"server (through hop 0): TCP ok, TLS with its SNI reset"}}
+	now := time.Now()
+	for i := 0; i < 4; i++ {
+		f.history = append(f.history, khistory.Record{Time: now.Add(time.Duration(i-4) * 15 * time.Minute), Kind: khistory.Sample,
+			Series: khistory.Series{Chain: "main", Hop: 1}, Stats: khistory.Stats{ProbeOK: int64(i), ProbeFail: 1, TTFB: 120 * time.Millisecond}})
+	}
+	f.history = append(f.history, khistory.Record{Time: now.Add(-time.Minute), Kind: khistory.Event,
+		Series: khistory.Series{Chain: "main", Hop: 1}, What: "fault", Cause: "dpi-sni-filter", Confidence: "high"})
+	m := start(f)
+	if v := m.View(); !strings.Contains(v, "⚠ dpi-sni-filter") {
+		t.Errorf("overview does not tag the hop:\n%s", v)
+	}
+	keys(m, "6")
+	v := m.View()
+	for _, want := range []string{"directOnFault", "wlan0 (wifi 58%) up, gateway 192.168.1.1 reachable",
+		"dpi-sni-filter at hop 1 (high confidence)", "TLS with its SNI reset", "main probes", "recent diagnoses", "main hop 1"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("health tab lacks %q:\n%s", want, v)
+		}
+	}
+	f.status.Local.Held = true
+	f.status.Local.Hold = &control.Fault{Time: now, Cause: "gateway-unreachable", Summary: "the local router (gateway) does not answer"}
+	m.Update(statusMsg{s: &f.status, at: now})
+	if v := m.View(); !strings.Contains(v, "failover held since") {
+		t.Errorf("no hold banner:\n%s", v)
 	}
 }
