@@ -17,7 +17,7 @@ func healthyLocal() *LocalEvidence {
 		Quality: -1, Neigh: "REACHABLE", GatewayProbe: OK, GatewayRTT: 2 * time.Millisecond}
 }
 
-func frozen(n int, down int64) []router.Flow {
+func frozenSet(n int, down int64) []router.Flow {
 	var fl []router.Flow
 	for i := 0; i < n; i++ {
 		fl = append(fl, router.Flow{Up: 900, Down: down + int64(i*512), Unanswered: 120, Idle: 10 * time.Second, Dur: 12 * time.Second})
@@ -28,7 +28,7 @@ func frozen(n int, down int64) []router.Flow {
 func silent(n int) []router.Flow {
 	var fl []router.Flow
 	for i := 0; i < n; i++ {
-		fl = append(fl, router.Flow{Up: 517, Unanswered: 517, Idle: 5 * time.Second})
+		fl = append(fl, router.Flow{Up: 517, Unanswered: 517, Idle: 5 * time.Second, Dur: 5 * time.Second})
 	}
 	return fl
 }
@@ -64,7 +64,7 @@ func TestAnalyze(t *testing.T) {
 			Server: &ServerEvidence{Via: -1, TCP: OK, TLSReal: Timeout, TLSBenign: Timeout}}, DPITLSBlock, 0, Medium},
 		{"protocol detected", Evidence{Hop: 0, Trigger: "rst", Local: healthyLocal(), Control: controlOK,
 			Server: &ServerEvidence{Via: -1, TCP: OK, TLSReal: OK, TLSBenign: OK}, Flows: silent(4)}, DPIProtocol, 0, Medium},
-		{"volume cutoff", Evidence{Local: healthyLocal(), Flows: frozen(4, 16<<10)}, DPIVolumeCutoff, 0, Medium},
+		{"volume cutoff", Evidence{Local: healthyLocal(), Flows: frozenSet(4, 16<<10)}, DPIVolumeCutoff, 0, Medium},
 		{"auth", Evidence{Hop: 1, Signals: map[string]int{"auth": 2}}, AuthRejected, 1, High},
 		{"crash", Evidence{Hop: 0, Trigger: "unit-exits", UnitExits: 3}, CoreCrash, 0, High},
 		{"exit egress", Evidence{Hop: 1, Hops: 2, Prefix: []ProbeResult{{OK: true}},
@@ -98,9 +98,9 @@ func TestNoFalseCutoff(t *testing.T) {
 		t.Error("idle keep-alives read as a cut-off")
 	}
 	spread := []router.Flow{
-		{Up: 1, Down: 5 << 10, Unanswered: 1, Idle: 5 * time.Second},
-		{Up: 1, Down: 20 << 10, Unanswered: 1, Idle: 5 * time.Second},
-		{Up: 1, Down: 60 << 10, Unanswered: 1, Idle: 5 * time.Second},
+		{Up: 1, Down: 5 << 10, Unanswered: 1, Idle: 5 * time.Second, Dur: 6 * time.Second},
+		{Up: 1, Down: 20 << 10, Unanswered: 1, Idle: 5 * time.Second, Dur: 9 * time.Second},
+		{Up: 1, Down: 60 << 10, Unanswered: 1, Idle: 5 * time.Second, Dur: 7 * time.Second},
 	}
 	if d := Analyze(Evidence{Flows: spread}); d.Cause == DPIVolumeCutoff {
 		t.Error("unrelated sizes read as a cut-off")
@@ -128,5 +128,60 @@ func TestCauseNames(t *testing.T) {
 	}
 	if !GatewayUnreachable.Local() || !UpstreamDown.Local() || DPISNIFilter.Local() {
 		t.Error("Local()")
+	}
+}
+
+// The cut-offs the 16-20 KB freeze shows as: uploads as well as downloads,
+// flows still open when diagnosed, a multiplexed tunnel freezing all its
+// flows at once, and probes whose body stops.
+func TestVolumeCutoffShapes(t *testing.T) {
+	now := time.Now()
+	reachable := &ServerEvidence{Via: -1, TCP: OK}
+	var uploads, open []router.Flow
+	for i := 0; i < 3; i++ {
+		uploads = append(uploads, router.Flow{End: now, Up: 18<<10 + int64(i*700), Down: 300, Unanswered: 9 << 10, Idle: 20 * time.Second, Dur: 25 * time.Second})
+		open = append(open, router.Flow{End: now, Open: true, Up: 900, Down: 15<<10 + int64(i*900), Unanswered: 120, Idle: 4 * time.Second, Dur: 6 * time.Second})
+	}
+	// A mux tunnel: three flows of unrelated sizes go quiet within half a
+	// second; one opened after gets data on the tunnel's next connection.
+	mux := []router.Flow{
+		{End: now, Open: true, Up: 2 << 10, Down: 3 << 10, Unanswered: 40, Idle: 10 * time.Second, Dur: 30 * time.Second},
+		{End: now, Open: true, Up: 900, Down: 200 << 10, Unanswered: 40, Idle: 9800 * time.Millisecond, Dur: 20 * time.Second},
+		{End: now, Open: true, Up: 70 << 10, Down: 600, Unanswered: 9 << 10, Idle: 9600 * time.Millisecond, Dur: 12 * time.Second},
+	}
+	later := router.Flow{End: now, Up: 800, Down: 12 << 10, Idle: time.Second, Dur: 4 * time.Second}
+	stalled := []ProbeResult{
+		{Dest: "a", Stage: StageBody, Outcome: Timeout, Body: 14 << 10},
+		{Dest: "b", Stage: StageBody, Outcome: Timeout, Body: 17 << 10},
+	}
+	for name, ev := range map[string]Evidence{
+		"uploads":          {Server: reachable, Flows: uploads},
+		"open flows":       {Server: reachable, Flows: open},
+		"tunnel freeze":    {Server: reachable, Flows: append(append([]router.Flow(nil), mux...), later)},
+		"probe body stall": {Server: reachable, Hops: 1, Exit: stalled},
+	} {
+		if d := Analyze(ev); d.Cause != DPIVolumeCutoff || d.Confidence != Medium {
+			t.Errorf("%s: %s (%s) %v", name, d.Cause, d.Confidence, d.Evidence)
+		}
+	}
+
+	// A server that died freezes its flows at once too, but nothing after
+	// it works; a body that stalls far past any budget is no cut-off.
+	if d := Analyze(Evidence{Server: reachable, Flows: mux}); d.Cause == DPIVolumeCutoff {
+		t.Errorf("a freeze nothing outlived read as a cut-off: %v", d.Evidence)
+	}
+	late := []ProbeResult{
+		{Dest: "a", Stage: StageBody, Outcome: Timeout, Body: 500 << 10},
+		{Dest: "b", Stage: StageBody, Outcome: Timeout, Body: 700 << 10},
+	}
+	if d := Analyze(Evidence{Server: reachable, Hops: 1, Exit: late}); d.Cause == DPIVolumeCutoff {
+		t.Errorf("a late body stall read as a cut-off")
+	}
+	d := Analyze(Evidence{Server: reachable, Flows: append(append([]router.Flow(nil), mux...), later), Exit: stalled})
+	text := strings.Join(d.Evidence, "\n")
+	for _, want := range []string{"froze together", "probes froze in the body after 14-17 KB", "3 still open"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("evidence lacks %q:\n%s", want, text)
+		}
 	}
 }

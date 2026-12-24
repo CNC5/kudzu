@@ -9,18 +9,26 @@ import (
 	"kudzu/internal/router"
 )
 
-// Volume cut-off: a middlebox that cannot classify a flow lets a few
-// kilobytes through, then drops everything. Flows that froze like that got
-// between cutoffMin and cutoffMax bytes back, were still sending, and went
-// quiet for cutoffIdle before closing.
+// Volume cut-off: a middlebox that cannot classify a flow lets a budget of
+// a few kilobytes (about 25 packets either way) through, then silently
+// drops everything. Flows that froze like that carried between cutoffMin
+// and cutoffMax bytes both ways, were still sending, and had gone quiet for
+// cutoffIdle (closed since, or still open).
 const (
 	cutoffMin   = 4 << 10
 	cutoffMax   = 64 << 10
 	cutoffIdle  = 2 * time.Second
 	cutoffFlows = 3
-	// cutoffBand is how far apart (max/min) the frozen flows' downlinks
-	// may be: a cut-off is a fixed budget.
+	// cutoffBand is how far apart (max/min) the frozen flows' sizes may
+	// be: a cut-off is a fixed budget.
 	cutoffBand = 1.5
+	// A multiplexed tunnel freezes all at once: freezeFlows flows going
+	// quiet within freezeWindow, while one opened after got data (the
+	// fresh budget of the tunnel's new connection).
+	freezeFlows  = 3
+	freezeWindow = time.Second
+	// probeCutoffs probes whose body froze short of cutoffMax.
+	probeCutoffs = 2
 	// silentFlows sent but got nothing back make a pattern.
 	silentFlows = 3
 )
@@ -125,7 +133,8 @@ func decide(ev Evidence) (Cause, int, Confidence) {
 		}
 	}
 
-	if frozen := frozenFlows(ev.Flows); len(frozen) >= cutoffFlows {
+	if len(frozenFlows(ev.Flows)) >= cutoffFlows || !tunnelFreeze(ev.Flows).IsZero() ||
+		len(probeCutoff(allProbes(ev))) >= probeCutoffs {
 		return DPIVolumeCutoff, hop, Medium
 	}
 	if exitEgress(ev) {
@@ -176,13 +185,14 @@ func anyAnswered(os []Outcome) bool {
 	return false
 }
 
-// frozenFlows are the recent flows that froze after a small answer, when at
-// least cutoffFlows of them got about the same amount: a cut-off budget.
+// frozenFlows are the sizes (both ways) of the flows that froze after a
+// small exchange, when at least cutoffFlows of them carried about the same
+// amount: a cut-off budget.
 func frozenFlows(fl []router.Flow) []int64 {
 	var downs []int64
 	for _, f := range fl {
-		if !f.Failed && f.Down >= cutoffMin && f.Down <= cutoffMax && f.Unanswered > 0 && f.Idle >= cutoffIdle {
-			downs = append(downs, f.Down)
+		if n := f.Up + f.Down; frozen(f) && n >= cutoffMin && n <= cutoffMax {
+			downs = append(downs, n)
 		}
 	}
 	sort.Slice(downs, func(i, j int) bool { return downs[i] < downs[j] })
@@ -198,6 +208,59 @@ func frozenFlows(fl []router.Flow) []int64 {
 		}
 	}
 	return best
+}
+
+// frozen is a flow that stopped while still waiting for an answer.
+func frozen(f router.Flow) bool {
+	return !f.Failed && f.Unanswered > 0 && f.Idle >= cutoffIdle
+}
+
+// lastByte is when a flow last carried a byte.
+func lastByte(f router.Flow) time.Time { return f.End.Add(-f.Idle) }
+
+// tunnelFreeze is when at least freezeFlows flows that had been answered
+// froze within freezeWindow of each other, while a flow opened after that
+// got data back: one tunnel connection cut, the next one working. Zero when
+// there is no such moment (a server that died freezes everything too, but
+// nothing works after it).
+func tunnelFreeze(fl []router.Flow) time.Time {
+	var at []time.Time
+	for _, f := range fl {
+		if frozen(f) && f.Down > 0 {
+			at = append(at, lastByte(f))
+		}
+	}
+	sort.Slice(at, func(i, j int) bool { return at[i].Before(at[j]) })
+	for i := 0; i+freezeFlows <= len(at); i++ {
+		t := at[i+freezeFlows-1]
+		if t.Sub(at[i]) > freezeWindow {
+			continue
+		}
+		for _, f := range fl {
+			if !f.Failed && f.Down > 0 && f.End.Add(-f.Dur).After(t) {
+				return t
+			}
+		}
+	}
+	return time.Time{}
+}
+
+// probeCutoff are the body sizes of the probes whose body froze short of
+// cutoffMax.
+func probeCutoff(ps []ProbeResult) []int64 {
+	var out []int64
+	for _, p := range ps {
+		if !p.OK && p.Stage == StageBody && p.Body > 0 && p.Body <= cutoffMax && p.Outcome.Blocked() {
+			out = append(out, p.Body)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// allProbes is the prefix and exit probes together.
+func allProbes(ev Evidence) []ProbeResult {
+	return append(append([]ProbeResult(nil), ev.Prefix...), ev.Exit...)
 }
 
 // silentCount is the recent flows that sent and never got a byte back.
@@ -319,6 +382,9 @@ func describe(ev Evidence) []string {
 			add("probe through hops 0-%d: failed at %s (%s)", k, p.Stage, p.Outcome)
 		}
 	}
+	if pc := probeCutoff(allProbes(ev)); len(pc) > 0 {
+		add("probes froze in the body after %d-%d KB", pc[0]>>10, pc[len(pc)-1]>>10)
+	}
 	if len(ev.Exit) > 0 {
 		failed := 0
 		var how []string
@@ -335,9 +401,18 @@ func describe(ev Evidence) []string {
 		}
 	}
 	if len(ev.Flows) > 0 {
-		line := fmt.Sprintf("recent flows: %d ended, %d got nothing back", len(ev.Flows), silentCount(ev.Flows))
+		open := 0
+		for _, f := range ev.Flows {
+			if f.Open {
+				open++
+			}
+		}
+		line := fmt.Sprintf("recent flows: %d ended, %d still open, %d got nothing back", len(ev.Flows)-open, open, silentCount(ev.Flows))
 		if fr := frozenFlows(ev.Flows); len(fr) >= cutoffFlows {
-			line += fmt.Sprintf(", %d froze after %d-%d KB", len(fr), fr[0]>>10, fr[len(fr)-1]>>10)
+			line += fmt.Sprintf(", %d froze after %d-%d KB (both ways)", len(fr), fr[0]>>10, fr[len(fr)-1]>>10)
+		}
+		if t := tunnelFreeze(ev.Flows); !t.IsZero() {
+			line += fmt.Sprintf(", flows froze together at %s and later ones got data", t.Format(time.TimeOnly))
 		}
 		out = append(out, line)
 	}

@@ -218,7 +218,8 @@ func (d *Daemon) investigate(ctx context.Context, cr *chainRun, f failReq, n int
 	if k == len(views)-1 {
 		ev.Exit = cr.probes.since(since)
 	}
-	ev.Flows = d.rt.RecentFlows(f.target())
+	// The flows a freeze holds are mostly still open when this runs.
+	ev.Flows = append(d.rt.RecentFlows(f.target()), d.rt.ActiveFlows(f.target())...)
 	dg := diag.Analyze(ev)
 	return localized{chain: cr.name, hop: k, diag: &dg, hold: d.holdsFor(dg)}
 }

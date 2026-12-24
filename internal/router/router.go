@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -104,10 +105,13 @@ type target struct {
 // flowRingSize is how many ended user flows a target remembers.
 const flowRingSize = 32
 
-// Flow is one ended user flow through a target, for fault diagnosis.
+// Flow is one user flow through a target, for fault diagnosis: ended, or
+// (Open) as it stands.
 type Flow struct {
-	// End is when the flow closed (or failed to open).
-	End time.Time
+	// End is when the flow closed (or failed to open); for an open flow,
+	// when it was looked at.
+	End  time.Time
+	Open bool
 	// Up and Down are its bytes each way.
 	Up, Down int64
 	// Dur is how long it was open; Idle how long it had carried no byte
@@ -272,6 +276,28 @@ func (r *Router) RecentFlows(name string) []Flow {
 	return tg.recent.list()
 }
 
+// ActiveFlows returns the user flows open through the named target as they
+// stand now.
+func (r *Router) ActiveFlows(name string) []Flow {
+	now := time.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	tg := r.targets[name]
+	if tg == nil {
+		return nil
+	}
+	var out []Flow
+	for c := range tg.flows {
+		cc, ok := c.(*countConn)
+		if !ok || !cc.user {
+			continue
+		}
+		out = append(out, cc.flow(now, true))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Dur > out[j].Dur })
+	return out
+}
+
 func (r *Router) recordFlow(tg *target, f Flow) {
 	r.mu.Lock()
 	tg.recent.add(f)
@@ -342,9 +368,10 @@ func (r *Router) DialVia(ctx context.Context, cl Class, name string, dst Addr) (
 		up:   counters(&tg.up, &tg.cls[cl].up, up),
 		down: counters(&tg.down, &tg.cls[cl].down, down),
 	}
-	opened := time.Now()
+	cc.opened = time.Now()
 	if cl == User {
-		cc.last.Store(opened.UnixNano())
+		cc.user = true
+		cc.last.Store(cc.opened.UnixNano())
 	}
 	cc.onClose = func() {
 		r.untrack(tg, cc)
@@ -356,12 +383,7 @@ func (r *Router) DialVia(ctx context.Context, cl Class, name string, dst Addr) (
 		} else if cc.sent.Load() {
 			tg.dead.Add(1)
 		}
-		now := time.Now()
-		r.recordFlow(tg, Flow{
-			End: now, Up: cc.upN.Load(), Down: cc.downN.Load(),
-			Dur: now.Sub(opened), Idle: now.Sub(time.Unix(0, cc.last.Load())),
-			Unanswered: cc.unanswered.Load(),
-		})
+		r.recordFlow(tg, cc.flow(time.Now(), false))
 	}
 	r.track(tg, cc, gen)
 	return cc, nil
@@ -447,8 +469,11 @@ type countConn struct {
 	sent, got              atomic.Bool
 	upN, downN, unanswered atomic.Int64
 	last                   atomic.Int64
-	once                   sync.Once
-	onClose                func()
+	// opened is when the flow opened; user whether a user opened it.
+	opened  time.Time
+	user    bool
+	once    sync.Once
+	onClose func()
 }
 
 func (c *countConn) Read(p []byte) (int, error) {
@@ -477,6 +502,15 @@ func (c *countConn) Write(p []byte) (int, error) {
 		x.Add(int64(n))
 	}
 	return n, err
+}
+
+// flow is the flow's state at now.
+func (c *countConn) flow(now time.Time, open bool) Flow {
+	return Flow{
+		End: now, Open: open, Up: c.upN.Load(), Down: c.downN.Load(),
+		Dur: now.Sub(c.opened), Idle: now.Sub(time.Unix(0, c.last.Load())),
+		Unanswered: c.unanswered.Load(),
+	}
 }
 
 // touch notes a byte's time, when the flow keeps it.

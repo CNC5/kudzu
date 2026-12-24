@@ -649,3 +649,33 @@ func TestFlowRingWraps(t *testing.T) {
 		t.Fatalf("ring = %d..%d (%d)", l[0].Up, l[len(l)-1].Up, len(l))
 	}
 }
+
+// Open user flows show as they stand, and leave the list once closed.
+func TestActiveFlows(t *testing.T) {
+	r := New(0)
+	defer r.Close()
+	f := newFakeIngress(t)
+	r.Flip(exit, f.target())
+	echo := echoServer(t)
+	c, err := r.Dial(context.Background(), User, exit, Addr{Host: "localhost", Port: echo.Port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundTrip(t, c, "hello")
+	c.Write([]byte("unanswered"))
+	p, _ := r.Dial(context.Background(), Probe, exit, Addr{Host: "localhost", Port: echo.Port})
+	defer p.Close()
+	time.Sleep(50 * time.Millisecond)
+
+	fl := r.ActiveFlows(exit)
+	if len(fl) != 1 || !fl[0].Open || fl[0].Up != 15 || fl[0].Down < 5 || fl[0].Idle <= 0 || fl[0].Dur < fl[0].Idle {
+		t.Fatalf("active = %+v", fl)
+	}
+	c.Close()
+	if fl = r.ActiveFlows(exit); len(fl) != 0 {
+		t.Fatalf("closed flow still active: %+v", fl)
+	}
+	if rec := r.RecentFlows(exit); len(rec) != 1 || rec[0].Open {
+		t.Fatalf("recent = %+v", rec)
+	}
+}
