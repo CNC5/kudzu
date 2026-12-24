@@ -80,13 +80,13 @@ var Docs = []Doc{
 
 	{"refreshInterval", "duration", "24h", "How often subscriptions are re-fetched. They are also re-fetched when every proxy has failed and when the subscription set changes."},
 	{"cacheFile", "string", "./kudzu-cache.json", "Where every pool's fetched links are cached (0600), so the chain can start without network."},
-	{"dataDir", "string", ".", "Directory for state: dhcp-leases-<bridge listener>.json and seal-state.json."},
+	{"dataDir", "string", ".", "Directory for state: dhcp-leases-<bridge listener>.json, seal-state.json and the diagnostics history under history/."},
 	{"stallDetectionWindow", "int", "50", "Consecutive 100ms polls of user traffic with zero bytes in both directions through the chain before failing over."},
 	{"logLevel", "string", "info", "debug, info, warn or error."},
 	{"controlSocket", "string", "/run/kudzu/kudzu.sock", "Unix socket for `kudzu status`. Default is /run/kudzu/kudzu.sock as root, else $XDG_RUNTIME_DIR/kudzu/kudzu.sock."},
 
 	{"probe", "object", "", "Active liveness probe: synthetic browser-like traffic through the chain that catches a dead link while you are idle. Timing is a bursty ON/OFF process, and it stays silent while your own traffic flows. The whole block is optional."},
-	{"probe.enabled", "bool", "true", "Set false to disable the probe."},
+	{"probe.enabled", "bool", "true", "Set false to disable the probe. The passive visibility profile disables it as well."},
 	{"probe.thinkMedian", "duration", "45s", "Median of the heavy-tailed gap between bursts."},
 	{"probe.thinkMax", "duration", "300s", "Ceiling on a single gap. Must be >= thinkMedian."},
 	{"probe.burstMin", "int", "1", "Minimum requests per burst."},
@@ -96,6 +96,19 @@ var Docs = []Doc{
 	{"probe.timeout", "duration", "10s", "Per-request deadline."},
 	{"probe.failureThreshold", "int", "3", "Consecutive failed requests before failing over."},
 	{"probe.destinations", "list of string", "built-in pool", "Override the probed sites. Each must be an https:// URL."},
+
+	{"diagnostics", "object", "", "Fault diagnosis: which hop failed and why (the local link or Wi-Fi/router, the path past it, the server, DPI, the core), shown by `kudzu status`, `kudzu diag` and the TUI's Health tab, and kept with traffic stats in a history (`kudzu history`)."},
+	{"diagnostics.visibility", "string", "unset", "The network visibility profile: what diagnosis may send. passive sends nothing at all (and turns the liveness probe off); inTunnelHeartbeat adds checks through the tunnel, on faults and on a jittered heartbeat; directOnFault adds direct checks of the gateway, the control hosts, local DNS and hop 0's server while a fault is open; directHeartbeat runs those direct checks on the heartbeat too. Unset: diagnosis sends nothing and the probe runs as configured, with a reminder to choose (`kudzu diag profile`)."},
+	{"diagnostics.holdOnLocalFault", "bool", "true", "While the host's own network is down (link, route, gateway, local DNS, uplink), keep every hop on its link instead of failing over through the pools."},
+	{"diagnostics.controlHosts", "list of host:port", "[1.1.1.1:443, 9.9.9.9:443]", "Hosts unrelated to any chain, dialled directly (directOnFault and up) to tell a dead uplink from a dead server."},
+	{"diagnostics.benignSNI", "string", "a probe destination's host", "The unrelated TLS server name a hop's server is also greeted with, to tell SNI filtering from a dead or blocked server. Sent to a proxy server only while a fault is open."},
+	{"diagnostics.heartbeatMedian", "duration", "10m", "Median of the heavy-tailed gap between heartbeat checks (inTunnelHeartbeat and up)."},
+	{"diagnostics.heartbeatMax", "duration", "1h", "Ceiling on a single heartbeat gap. Must be >= heartbeatMedian."},
+	{"diagnostics.history", "object", "", "The stats and diagnosis history in <dataDir>/history: one compressed, indexed segment per day."},
+	{"diagnostics.history.enabled", "bool", "true", "Set false to keep no history."},
+	{"diagnostics.history.sampleInterval", "duration", "10s", "How often each hop's traffic, flows and probe results are sampled. At least 1s."},
+	{"diagnostics.history.retention", "duration", "720h", "Segments older than this are removed. At least 1h."},
+	{"diagnostics.history.maxSizeMB", "int", "64", "Oldest segments are removed past this total size."},
 }
 
 // Explain returns the doc for path and its direct children (all descendants when

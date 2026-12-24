@@ -49,6 +49,7 @@ type Config struct {
 	DataDir              string                `yaml:"dataDir"`
 	ControlSocket        string                `yaml:"controlSocket,omitempty"`
 	Probe                ProbeConfig           `yaml:"probe"`
+	Diagnostics          DiagnosticsConfig     `yaml:"diagnostics,omitempty"`
 }
 
 // CoresConfig selects the proxy cores. The defaults (xray, trusttunnel) are
@@ -468,6 +469,7 @@ func (c *Config) Defaults() {
 	}
 	c.bridgeDefaults()
 	c.Probe.defaults()
+	c.Diagnostics.defaults()
 }
 
 // bridgeDefaults names the bridges' tun devices and picks their route tables
@@ -575,6 +577,9 @@ func (c *Config) Validate() error {
 	}
 	if err := c.Probe.validate(); err != nil {
 		return fmt.Errorf("probe: %w", err)
+	}
+	if err := c.Diagnostics.validate(); err != nil {
+		return fmt.Errorf("diagnostics: %w", err)
 	}
 	return nil
 }
