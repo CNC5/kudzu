@@ -11,6 +11,7 @@ import (
 
 	"kudzu/internal/config"
 	"kudzu/internal/cores"
+	"kudzu/internal/diag"
 	"kudzu/internal/router"
 )
 
@@ -75,6 +76,8 @@ func chainsDaemon(t *testing.T, pools map[string][]string, chains map[string][]s
 		started = append(started, u)
 		return u, nil
 	}
+	// The host's network is unknown (nothing read, nothing sent).
+	d.localCheck = func(context.Context, string, bool) diag.LocalEvidence { return diag.LocalEvidence{Quality: -1} }
 	d.buildPools(cfg)
 	return d, &started
 }
@@ -200,13 +203,10 @@ func TestLocalizeBlamesFirstFailingPrefix(t *testing.T) {
 		{map[int]bool{0: true, 1: true}, 0}, // the entry breaks everything after it
 		{map[int]bool{1: true}, 1},
 	} {
-		d.probeHop = func(_ context.Context, _ string, k int) error {
-			if tc.failing[k] {
-				return errors.New("no response")
-			}
-			return nil
+		d.probeHop = func(_ context.Context, _ string, k int) diag.ProbeResult {
+			return diag.ProbeResult{OK: !tc.failing[k]}
 		}
-		if got := d.localize(context.Background(), "main", 3); got != tc.want {
+		if got, _ := d.localize(context.Background(), "main", 3); got != tc.want {
 			t.Errorf("failing %v: blamed hop %d, want %d", tc.failing, got, tc.want)
 		}
 	}
@@ -326,9 +326,9 @@ func TestRouteFailoverLocalizesWithinItsPrefix(t *testing.T) {
 	ctx := context.Background()
 	d.start(ctx)
 	var probed []int
-	d.probeHop = func(_ context.Context, _ string, k int) error {
+	d.probeHop = func(_ context.Context, _ string, k int) diag.ProbeResult {
 		probed = append(probed, k)
-		return nil
+		return diag.ProbeResult{OK: true}
 	}
 	out := make(chan localized, 1)
 	d.failover(ctx, failReq{chain: "main", upTo: 1}, out)
@@ -337,7 +337,8 @@ func TestRouteFailoverLocalizesWithinItsPrefix(t *testing.T) {
 	}
 	d.main().localizing = false
 	d.failover(ctx, failReq{chain: "main", upTo: 0}, out)
-	if got := strings.Join(d.running(), ","); got != "a2,b1,c1" {
-		t.Fatalf("a hop-0 route fails hop 0 over at once; running %s", got)
+	d.verdict(ctx, <-out)
+	if got := strings.Join(d.running(), ","); got != "a2,b1,c1" || fmt.Sprint(probed) != "[0]" {
+		t.Fatalf("a hop-0 route fails hop 0 over without probing; running %s after probing %v", got, probed)
 	}
 }

@@ -21,6 +21,48 @@ type Status struct {
 	Uptime       string         `json:"uptime"`
 	Traffic      Traffic        `json:"traffic"`
 	ProbeEnabled bool           `json:"probe_enabled"`
+	// Visibility is the network visibility profile (empty: not chosen).
+	Visibility string `json:"visibility"`
+	// Local is the host's own network towards the first chain's entry, as
+	// last read, and whether failover is held for a fault in it.
+	Local *LocalHealth `json:"local,omitempty"`
+}
+
+// LocalHealth is the host's own network: the interface and gateway the
+// route towards the servers leaves by.
+type LocalHealth struct {
+	Time    time.Time `json:"time"`
+	Checked bool      `json:"checked"`
+	NoRoute bool      `json:"no_route,omitempty"`
+	Iface   string    `json:"iface,omitempty"`
+	// Oper is the interface's operstate; Quality a Wi-Fi link's (0-100,
+	// -1 unknown).
+	Oper     string `json:"oper,omitempty"`
+	Wireless bool   `json:"wireless,omitempty"`
+	Quality  int    `json:"quality"`
+	Gateway  string `json:"gateway,omitempty"`
+	// Neigh is the gateway's neighbour state, GatewayRTT its last measured
+	// answer (zero: not measured).
+	Neigh      string        `json:"neigh,omitempty"`
+	GatewayRTT time.Duration `json:"gateway_rtt,omitempty"`
+	// Held is whether failover is held for a local fault: Hold is its
+	// diagnosis.
+	Held bool   `json:"held"`
+	Hold *Fault `json:"hold,omitempty"`
+}
+
+// Fault is a diagnosis: what failed (Cause, at Layer), on which hop (-1:
+// the host), how sure, and the evidence. Server is the address checked,
+// shown only to the daemon's owner.
+type Fault struct {
+	Time       time.Time `json:"time"`
+	Cause      string    `json:"cause"`
+	Layer      string    `json:"layer"`
+	Hop        int       `json:"hop"`
+	Confidence string    `json:"confidence"`
+	Summary    string    `json:"summary"`
+	Evidence   []string  `json:"evidence,omitempty"`
+	Server     string    `json:"server,omitempty"`
 }
 
 // ChainStatus is one named chain: its hops entry first, its probe, and the
@@ -32,6 +74,9 @@ type ChainStatus struct {
 	Probe ProbeStatus `json:"probe"`
 	OK    int64       `json:"ok"`
 	Dead  int64       `json:"dead"`
+	// Fault is the chain's latest diagnosis, until its traffic or probe
+	// works again.
+	Fault *Fault `json:"fault,omitempty"`
 }
 
 // ProbeStatus is a chain's last liveness probe.
@@ -40,6 +85,9 @@ type ProbeStatus struct {
 	OK         bool      `json:"ok"`
 	Dest       string    `json:"dest,omitempty"`
 	FailStreak int       `json:"fail_streak"`
+	// Stage and Outcome are how far a failed request got and how it ended.
+	Stage   string `json:"stage,omitempty"`
+	Outcome string `json:"outcome,omitempty"`
 }
 
 // HopStatus is one chain hop: its pool, the link it runs (Index of Size) and

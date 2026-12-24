@@ -15,6 +15,7 @@ import (
 	"kudzu/internal/config"
 	"kudzu/internal/cores"
 	"kudzu/internal/coreunit"
+	"kudzu/internal/diag"
 	"kudzu/internal/link"
 	"kudzu/internal/router"
 	"kudzu/internal/subscription"
@@ -73,6 +74,14 @@ type chainRun struct {
 	lastActivity atomic.Int64
 	probe        atomic.Pointer[probeState]
 	stopProbe    context.CancelFunc
+	// probes are the latest probe results; nudge cuts the probe's wait
+	// short (the local network came back).
+	probes probeRing
+	nudge  chan struct{}
+	// fault is the latest diagnosis, until traffic or the probe works
+	// again; view the hops as diagnosis reads them (publishViews).
+	fault atomic.Pointer[diag.Diagnosis]
+	view  atomic.Pointer[[]hopView]
 	// localizing is whether a localize of this chain is running (main loop).
 	localizing bool
 }
@@ -129,10 +138,20 @@ type hopDeath struct {
 }
 
 // failReq asks the main loop to fail a chain over after end-to-end traffic
-// through hops 0..upTo failed (upTo < 0: the whole chain).
+// through hops 0..upTo failed (upTo < 0: the whole chain); trigger is what
+// noticed (stall, rst, dead-flows, probe).
 type failReq struct {
-	chain string
-	upTo  int
+	chain   string
+	upTo    int
+	trigger string
+}
+
+// target is the router target whose traffic failed.
+func (f failReq) target() string {
+	if f.upTo < 0 {
+		return exitTarget(f.chain)
+	}
+	return hopTarget(f.chain, f.upTo)
 }
 
 // placeLinks places every link on its core, skipping (with a log line) those
@@ -239,7 +258,7 @@ func (d *Daemon) applyChains(ctx context.Context, defs map[string][]string, chan
 		pools := defs[name]
 		cr := d.chains[name]
 		if cr == nil {
-			cr = &chainRun{name: name}
+			cr = &chainRun{name: name, nudge: make(chan struct{}, 1)}
 			d.chains[name] = cr
 			d.startProbe(ctx, cr)
 		}
@@ -457,12 +476,16 @@ func (d *Daemon) onDeath(ctx context.Context, ev hopDeath) {
 		}
 	}
 	h.deaths = append(recent, now)
-	if len(h.deaths) >= deathLimit {
+	if len(h.deaths) >= deathLimit && d.held.Load() == nil {
 		slog.Warn("hop core keeps exiting, failing over", "chain", cr.name, "hop", ev.i, "core", ev.unit.Core(), "exits", len(h.deaths))
+		d.diagnoseDeaths(cr, ev.i, ev.unit, len(h.deaths))
 		h.deaths = nil
 		d.failHop(ctx, cr, ev.i)
 		return
 	}
+	// While held for a local fault, a core that cannot reach its server
+	// keeps its link: it restarts with the longest backoff.
+	h.deaths = h.deaths[max(0, len(h.deaths)-(deathLimit-1)):]
 	backoff := time.Second << (len(h.deaths) - 1)
 	slog.Warn("hop core exited, restarting", "chain", cr.name, "hop", ev.i, "core", ev.unit.Core(), "in", backoff)
 	time.AfterFunc(backoff, func() {
@@ -532,30 +555,30 @@ func (d *Daemon) refreshPool(ctx context.Context, name string) {
 
 // localize finds the failing hop of a chain whose traffic through hops 0..n-1
 // failed: it probes each prefix (hop 0 alone, hops 0-1, ...) and returns the
-// first hop whose prefix fails. If every proper prefix works, hop n-1 is the
-// one to blame.
-func (d *Daemon) localize(ctx context.Context, chain string, n int) int {
+// first hop whose prefix fails, with the prefix results. If every proper
+// prefix works, hop n-1 is the one to blame.
+func (d *Daemon) localize(ctx context.Context, chain string, n int) (int, []diag.ProbeResult) {
+	var res []diag.ProbeResult
 	for k := 0; k < n-1; k++ {
-		if err := d.probeHop(ctx, chain, k); err != nil {
-			slog.Info("chain prefix probe failed", "chain", chain, "hop", k, "err", err)
-			return k
+		r := d.probeHop(ctx, chain, k)
+		res = append(res, r)
+		if !r.OK {
+			slog.Info("chain prefix probe failed", "chain", chain, "hop", k, "stage", r.Stage, "outcome", r.Outcome)
+			return k, res
 		}
 	}
-	return n - 1
+	return n - 1, res
 }
 
 // probeHopHTTP sends one probe request through a chain's hop k's own target:
 // through hops 0..k and out of hop k.
-func (d *Daemon) probeHopHTTP(ctx context.Context, chain string, k int) error {
+func (d *Daemon) probeHopHTTP(ctx context.Context, chain string, k int) diag.ProbeResult {
 	pc := d.config().Probe
 	client := probeClient(pc.Timeout, func(ctx context.Context, dst router.Addr) (net.Conn, error) {
 		return d.rt.DialVia(ctx, router.Probe, hopTarget(chain, k), dst)
 	})
 	client.Transport.(*http.Transport).DisableKeepAlives = true
-	if !d.doProbe(ctx, client, pickDestination(pc.Destinations)) {
-		return fmt.Errorf("no response through hop %d", k)
-	}
-	return nil
+	return d.doProbe(ctx, client, pickDestination(pc.Destinations))
 }
 
 // requestRefresh asks the main loop to refresh a pool (coalesced per pool).

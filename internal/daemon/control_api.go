@@ -75,10 +75,15 @@ func withPeer(ctx context.Context, c net.Conn) context.Context {
 var allowPeer = func(uid int) bool { return uid == 0 || uid == os.Geteuid() }
 
 // owner refuses requests from anyone but root or the daemon's own user.
+// isOwner reports whether the request's peer may act on the daemon.
+func isOwner(r *http.Request) bool {
+	uid, ok := r.Context().Value(peerKey{}).(int)
+	return ok && allowPeer(uid)
+}
+
 func owner(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		uid, ok := r.Context().Value(peerKey{}).(int)
-		if !ok || !allowPeer(uid) {
+		if !isOwner(r) {
 			http.Error(w, "permission denied: only root or the daemon's user may do this", http.StatusForbidden)
 			return
 		}

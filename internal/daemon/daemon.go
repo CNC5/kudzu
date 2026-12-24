@@ -20,6 +20,8 @@ import (
 	"kudzu/internal/control"
 	"kudzu/internal/cores"
 	"kudzu/internal/dhcp"
+	"kudzu/internal/diag"
+	"kudzu/internal/history"
 	"kudzu/internal/logring"
 	"kudzu/internal/netns"
 	"kudzu/internal/netutil"
@@ -71,6 +73,16 @@ type Daemon struct {
 	// configMu serialises config writes through the control socket.
 	configMu sync.Mutex
 
+	// held is a failover hold for a local fault (written by the main loop);
+	// stopHold ends its watcher. local is the latest read of the local
+	// network, hist the history (nil when off), recoverCh where the hold's
+	// watcher reports the local network back.
+	held      atomic.Pointer[holdState]
+	stopHold  context.CancelFunc
+	local     atomic.Pointer[localState]
+	hist      atomic.Pointer[history.Store]
+	recoverCh chan struct{}
+
 	// bridges are the running bridge listeners by name (tun, seal watcher,
 	// DHCP); only touched by the main loop. bridgesView mirrors them for the
 	// control server.
@@ -84,7 +96,8 @@ type Daemon struct {
 	tunUp        func(context.Context, config.ListenerConfig) error
 	ifaceExists  func(string) bool
 	startUnit    func(context.Context, string, *cores.Placed) (hopUnit, error)
-	probeHop     func(context.Context, string, int) error
+	probeHop     func(context.Context, string, int) diag.ProbeResult
+	localCheck   func(ctx context.Context, server string, active bool) diag.LocalEvidence
 }
 
 // runningListener is one serving user listener: the config it was started
@@ -113,6 +126,7 @@ func New(cfg *config.Config, configPath, controlSocket string, cat *cores.Catalo
 		failoverCh:     make(chan failReq, 4*config.MaxHops),
 		ctlCh:          make(chan ctlReq),
 		reloadInterval: make(chan time.Duration, 1),
+		recoverCh:      make(chan struct{}, 1),
 		newSeal:        seal.New,
 		ensureBridge:   dhcp.EnsureBridge,
 		ifaceExists:    ifaceExists,
@@ -121,6 +135,9 @@ func New(cfg *config.Config, configPath, controlSocket string, cat *cores.Catalo
 	d.tunUp = d.configureTUN
 	d.startUnit = d.startCoreUnit
 	d.probeHop = d.probeHopHTTP
+	d.localCheck = func(ctx context.Context, server string, active bool) diag.LocalEvidence {
+		return diag.Local(ctx, diag.Host{}, server, active)
+	}
 	d.unitKey = make([]byte, 32)
 	rand.Read(d.unitKey)
 	d.runtimeDir = unitRuntimeDir(controlSocket)
@@ -178,6 +195,16 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	d.reconcileBridges(ctx)
 	d.applyChains(ctx, defs, nil, true)
+	d.openHistory(d.config())
+	defer func() {
+		if h := d.hist.Load(); h != nil {
+			h.Close()
+		}
+	}()
+	if !d.config().Diagnostics.Visibility.Chosen() {
+		slog.Warn("no network visibility profile chosen: diagnosis sends nothing of its own; choose one with `kudzu diag profile`",
+			"profiles", config.Visibilities)
+	}
 
 	reloadCh := make(chan *config.Config, 1)
 	localizeCh := make(chan localized, 1)
@@ -186,6 +213,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 	go d.connectionMonitor(ctx)
 	go d.watchConfig(ctx, reloadCh)
 	go d.serveControl(ctx)
+	go d.heartbeat(ctx)
+	go d.sampleLoop(ctx)
 
 	for {
 		select {
@@ -236,43 +265,38 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.failover(ctx, f, localizeCh)
 
 		case l := <-localizeCh:
-			cr := d.chains[l.chain]
-			if cr == nil {
-				continue
-			}
-			cr.localizing = false
-			if l.gen != cr.gen.Load() || l.hop >= len(cr.hops) {
-				// The chain changed while probing; the verdict is stale.
-				continue
-			}
-			slog.Warn("failing over hop", "chain", cr.name, "hop", l.hop, "pool", cr.hops[l.hop].pool)
-			d.failHop(ctx, cr, l.hop)
+			d.verdict(ctx, l)
+
+		case <-d.recoverCh:
+			d.endHold("local network back")
 		}
 	}
 }
 
-// failover acts on a failed route: a one-hop route fails its hop over at
-// once; a longer one localizes the failing hop among hops 0..upTo in the
-// background and delivers the verdict to out.
+// failover acts on a failed route: in the background it reads the local
+// network (a local fault holds failover instead), localizes the failing hop
+// among hops 0..upTo, diagnoses it, and delivers the verdict to out. While
+// held it does nothing.
 func (d *Daemon) failover(ctx context.Context, f failReq, out chan<- localized) {
 	cr := d.chains[f.chain]
 	if cr == nil || cr.localizing || len(cr.hops) == 0 {
+		return
+	}
+	if d.held.Load() != nil {
+		slog.Debug("failover held for a local network fault", "chain", f.chain, "trigger", f.trigger)
 		return
 	}
 	n := len(cr.hops)
 	if f.upTo >= 0 && f.upTo < n {
 		n = f.upTo + 1
 	}
-	if n == 1 {
-		d.failHop(ctx, cr, 0)
-		return
-	}
 	cr.localizing = true
 	gen := cr.gen.Load()
 	go func() {
-		k := d.localize(ctx, cr.name, n)
+		l := d.investigate(ctx, cr, f, n)
+		l.gen = gen
 		select {
-		case out <- localized{chain: cr.name, hop: k, gen: gen}:
+		case out <- l:
 		case <-ctx.Done():
 		}
 	}()
@@ -287,11 +311,14 @@ func (d *Daemon) triggerFailover(f failReq) {
 	}
 }
 
-// localized is a localize verdict for a chain as it was at gen.
+// localized is an investigation's verdict for a chain as it was at gen: the
+// hop to fail over (-1: none) and why, or a hold for a local fault.
 type localized struct {
 	chain string
 	hop   int
 	gen   int64
+	diag  *diag.Diagnosis
+	hold  bool
 }
 
 // reconcileListeners starts, restarts or stops the user listeners to match
@@ -476,18 +503,19 @@ func (d *Daemon) connectionMonitor(ctx context.Context) {
 				st.deadFlows = 0
 				continue
 			}
-			fail := func(why string, n any) {
+			fail := func(why, trigger string, n any) {
 				slog.Warn(why+", triggering failover", "chain", r.Chain, "route", l.Route, "count", n)
 				reset()
-				d.triggerFailover(failReq{chain: r.Chain, upTo: r.Hop})
+				d.triggerFailover(failReq{chain: r.Chain, upTo: r.Hop, trigger: trigger})
 			}
 
 			if ok > 0 {
 				st.deadFlows = 0
+				d.clearFault(cr, "user traffic")
 			}
 			st.deadFlows += dead
 			if st.deadFlows >= deadFlowLimit {
-				fail("chain closes user connections without replying", st.deadFlows)
+				fail("chain closes user connections without replying", "dead-flows", st.deadFlows)
 				st.deadFlows = 0
 				continue
 			}
@@ -519,9 +547,9 @@ func (d *Daemon) connectionMonitor(ctx context.Context) {
 			}
 
 			if st.stallCount >= c.StallDetectionWindow {
-				fail("stall detected on the chain", st.stallCount)
+				fail("stall detected on the chain", "stall", st.stallCount)
 			} else if st.rstCount >= rstThreshold {
-				fail("RST/block detected on the chain", st.rstCount)
+				fail("RST/block detected on the chain", "rst", st.rstCount)
 			}
 		}
 		for t := range states {
@@ -611,6 +639,10 @@ func (d *Daemon) applyReload(ctx context.Context, newCfg *config.Config) {
 	if newCfg.CacheFile != old.CacheFile {
 		d.store = subscription.OpenStore(newCfg.CacheFile)
 		d.pools = map[string]*pool{}
+	}
+	d.openHistory(newCfg)
+	if !newCfg.Diagnostics.Hold() {
+		d.endHold("holdOnLocalFault switched off")
 	}
 
 	if err := d.reconcileListeners(ctx); err != nil {

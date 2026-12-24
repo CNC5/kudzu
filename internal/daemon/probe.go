@@ -2,15 +2,19 @@ package daemon
 
 import (
 	"context"
+	"crypto/tls"
 	"io"
 	"log/slog"
 	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"strconv"
+	"sync"
 	"time"
 
+	"kudzu/internal/diag"
 	"kudzu/internal/router"
 )
 
@@ -20,13 +24,51 @@ type probeState struct {
 	OK     bool
 	At     time.Time
 	Streak int
+	// Stage and Outcome are how far the last request got and how it ended.
+	Stage   diag.Stage
+	Outcome diag.Outcome
+}
+
+// probeRingSize is how many probe results a chain keeps for diagnosis and
+// the history sampler.
+const probeRingSize = 32
+
+// probeRing is a chain's latest probe results (written by its probe, read
+// by diagnosis and the sampler).
+type probeRing struct {
+	mu   sync.Mutex
+	buf  [probeRingSize]diag.ProbeResult
+	next int
+	n    int
+}
+
+func (r *probeRing) add(p diag.ProbeResult) {
+	r.mu.Lock()
+	r.buf[r.next] = p
+	r.next = (r.next + 1) % probeRingSize
+	r.n = min(r.n+1, probeRingSize)
+	r.mu.Unlock()
+}
+
+// since returns the results after t, oldest first.
+func (r *probeRing) since(t time.Time) []diag.ProbeResult {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []diag.ProbeResult
+	for i := 0; i < r.n; i++ {
+		p := r.buf[(r.next-r.n+i+probeRingSize)%probeRingSize]
+		if p.At.After(t) {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // startProbe runs a chain's liveness probe until the chain is removed.
 func (d *Daemon) startProbe(ctx context.Context, cr *chainRun) {
 	pctx, cancel := context.WithCancel(ctx)
 	cr.stopProbe = cancel
-	go d.livenessProbe(pctx, cr, func() { d.triggerFailover(failReq{chain: cr.name, upTo: -1}) })
+	go d.livenessProbe(pctx, cr, func() { d.triggerFailover(failReq{chain: cr.name, upTo: -1, trigger: "probe"}) })
 }
 
 // probeClient is an HTTP client whose connections dial through the router.
@@ -87,8 +129,9 @@ func (d *Daemon) livenessProbe(ctx context.Context, cr *chainRun, triggerFailove
 	client := probeClient(pc.Timeout, func(ctx context.Context, dst router.Addr) (net.Conn, error) {
 		return d.rt.Dial(ctx, router.Probe, exitTarget(cr.name), dst)
 	})
-	publish := func(dest string, ok bool, at time.Time, streak int) {
-		cr.probe.Store(&probeState{Dest: dest, OK: ok, At: at, Streak: streak})
+	publish := func(r diag.ProbeResult, streak int) {
+		cr.probe.Store(&probeState{Dest: r.Dest, OK: r.OK, At: r.At, Streak: streak, Stage: r.Stage, Outcome: r.Outcome})
+		cr.probes.add(r)
 	}
 
 	var (
@@ -111,16 +154,18 @@ func (d *Daemon) livenessProbe(ctx context.Context, cr *chainRun, triggerFailove
 		// Re-read config each cycle so a hot-reload takes effect without a restart.
 		pc = d.config().Probe
 
-		// Honor a live disable.
-		if !pc.IsEnabled() {
+		// Honor a live disable, and a passive visibility profile, which
+		// sends nothing at all.
+		if !pc.IsEnabled() || !d.config().Diagnostics.Visibility.Probes() {
 			if !sleep(30 * time.Second) {
 				return
 			}
 			continue
 		}
 
-		// Slow inter-burst frequency: a heavy-tailed (log-normal) think-time gap.
-		if !sleep(logNormalThink(pc.ThinkMedian, pc.ThinkMax)) {
+		// Slow inter-burst frequency: a heavy-tailed (log-normal) think-time
+		// gap, cut short by a nudge (the local network came back).
+		if !d.thinkOrNudge(ctx, cr, logNormalThink(pc.ThinkMedian, pc.ThinkMax)) {
 			return
 		}
 
@@ -156,21 +201,19 @@ func (d *Daemon) livenessProbe(ctx context.Context, cr *chainRun, triggerFailove
 				return
 			}
 
-			dest := pickDestination(pc.Destinations)
-			ok := d.doProbe(ctx, client, dest)
-
-			now := time.Now()
-			if ok {
+			r := d.doProbe(ctx, client, pickDestination(pc.Destinations))
+			if r.OK {
 				failStreak = 0
-				publish(dest, true, now, 0)
+				publish(r, 0)
+				d.clearFault(cr, "probe")
 				continue
 			}
 
 			failStreak++
-			publish(dest, false, now, failStreak)
+			publish(r, failStreak)
 			if failStreak >= pc.FailureThreshold {
 				slog.Warn("liveness probe failing, triggering failover",
-					"chain", cr.name, "streak", failStreak, "dest", dest)
+					"chain", cr.name, "streak", failStreak, "dest", r.Dest, "stage", r.Stage, "outcome", r.Outcome)
 				failStreak = 0
 				triggerFailover()
 				break // stop the burst; a restart is coming
@@ -180,28 +223,76 @@ func (d *Daemon) livenessProbe(ctx context.Context, cr *chainRun, triggerFailove
 }
 
 // doProbe issues a single GET through the proxy and reports whether any HTTP
-// response came back. The status code is irrelevant: a response at all proves the
-// tunnel and the far side are reachable. On success it reads a random bounded slice
-// of the body so the tunnelled volume varies like a partial page load.
-func (d *Daemon) doProbe(ctx context.Context, client *http.Client, dest string) bool {
+// response came back, how far the request got otherwise, and its timings.
+// The status code is irrelevant: a response at all proves the tunnel and the
+// far side are reachable. On success it reads a random bounded slice of the
+// body so the tunnelled volume varies like a partial page load.
+func (d *Daemon) doProbe(ctx context.Context, client *http.Client, dest string) diag.ProbeResult {
+	res := diag.ProbeResult{Dest: dest, Stage: diag.StageDial}
 	reqCtx, cancel := context.WithTimeout(ctx, client.Timeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, dest, nil)
+	var getConn, tlsStart, tlsDone, wrote, first time.Time
+	trace := &httptrace.ClientTrace{
+		GetConn:              func(string) { getConn = time.Now() },
+		TLSHandshakeStart:    func() { tlsStart = time.Now() },
+		TLSHandshakeDone:     func(tls.ConnectionState, error) { tlsDone = time.Now() },
+		WroteRequest:         func(httptrace.WroteRequestInfo) { wrote = time.Now() },
+		GotFirstResponseByte: func() { first = time.Now() },
+	}
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(reqCtx, trace), http.MethodGet, dest, nil)
 	if err != nil {
-		return false
+		res.At, res.Outcome = time.Now(), diag.Error
+		return res
 	}
 	req.Header.Set("User-Agent", probeUserAgents[rand.IntN(len(probeUserAgents))])
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 
 	resp, err := client.Do(req)
+	res.At = time.Now()
+	if !getConn.IsZero() && !tlsStart.IsZero() {
+		res.Connect = tlsStart.Sub(getConn)
+	}
+	if !tlsStart.IsZero() && !tlsDone.IsZero() {
+		res.TLS = tlsDone.Sub(tlsStart)
+	}
+	if !wrote.IsZero() && !first.IsZero() {
+		res.TTFB = first.Sub(wrote)
+	}
 	if err != nil {
-		return false
+		res.Outcome = diag.Classify(err)
+		res.SOCKSCode = diag.SOCKSCode(err)
+		switch {
+		case res.Outcome == diag.SOCKS || res.Outcome == diag.NoTarget:
+			res.Stage = diag.StageSOCKS
+		case tlsStart.IsZero():
+			res.Stage = diag.StageDial
+		case tlsDone.IsZero():
+			res.Stage = diag.StageTLS
+		default:
+			res.Stage = diag.StageHTTP
+		}
+		return res
 	}
 	defer resp.Body.Close()
+	res.OK, res.Stage, res.Outcome = true, diag.StageDone, diag.OK
 	// Read a random bounded amount to vary tunnel volume, then discard.
 	_, _ = io.CopyN(io.Discard, resp.Body, int64(rand.IntN(48*1024)))
+	return res
+}
+
+// thinkOrNudge sleeps dur, or less when the chain's probe is nudged; it
+// reports false when ctx ends.
+func (d *Daemon) thinkOrNudge(ctx context.Context, cr *chainRun, dur time.Duration) bool {
+	t := time.NewTimer(dur)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+	case <-cr.nudge:
+	}
 	return true
 }
 

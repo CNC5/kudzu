@@ -33,7 +33,8 @@ func (d *Daemon) publishStatus() {
 		Links:         len(c.Links),
 		StartTime:     d.startTime,
 		LastRefresh:   d.lastRefresh,
-		ProbeEnabled:  c.Probe.IsEnabled(),
+		ProbeEnabled:  c.Probe.IsEnabled() && c.Diagnostics.Visibility.Probes(),
+		Visibility:    string(c.Diagnostics.Visibility),
 	}
 	for _, name := range d.chainNames() {
 		cr := d.chains[name]
@@ -68,6 +69,7 @@ func (d *Daemon) publishStatus() {
 		}
 		s.Listeners = append(s.Listeners, ls)
 	}
+	d.publishViews()
 	d.status.Store(s)
 	d.publishPools()
 }
@@ -150,6 +152,7 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, r *http.Request) {
 	out.Listeners = append([]control.ListenerStatus(nil), s.Listeners...)
 	// Byte counts move constantly; read them live.
 	cn := d.rt.Counters()
+	own := isOwner(r)
 	chains := map[string]*chainRun{}
 	if p := d.chainsSnap.Load(); p != nil {
 		chains = *p
@@ -168,7 +171,11 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, r *http.Request) {
 		if cr := chains[cs.Name]; cr != nil {
 			if p := cr.probe.Load(); p != nil {
 				cs.Probe = control.ProbeStatus{Time: p.At, OK: p.OK, Dest: p.Dest, FailStreak: p.Streak}
+				if !p.OK {
+					cs.Probe.Stage, cs.Probe.Outcome = string(p.Stage), string(p.Outcome)
+				}
 			}
+			cs.Fault = faultStatus(cr.fault.Load(), own)
 		}
 	}
 	cfg := d.config()
@@ -183,5 +190,6 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, r *http.Request) {
 	out.Uptime = time.Since(s.StartTime).Round(time.Second).String()
 	// Leases and seals change far more often than the snapshot is republished.
 	out.Bridges = d.bridgeStatuses()
+	out.Local = d.localStatus(own)
 	writeJSON(w, &out)
 }
