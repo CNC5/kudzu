@@ -57,6 +57,19 @@ spec:
   # The server URL goes on the command line, the password on stdin.
   launch: {args: launch/args, stdin: launch/stdin}
 
+  # What fault diagnosis reads: the server's TLS name, and what openconnect's
+  # log lines mean.
+  diagnose:
+    tls: {outboundTypes: {openconnect: [hostname]}}
+    logs:
+      - {match: 'Login failed|Failed to obtain WebVPN cookie|401 Unauthorized|Invalid username or password', signal: auth}
+      - {match: 'Connection refused', signal: refused}
+      - {match: 'Connection reset', signal: reset}
+      - {match: 'Network is unreachable|No route to host', signal: unreachable}
+      - {match: 'getaddrinfo failed|Name or service not known|Temporary failure in name resolution', signal: dns}
+      - {match: 'timed out|Dead Peer Detection detected dead peer', signal: timeout}
+      - {match: 'SSL connection failure|Failed to complete TLS handshake|SSL negotiation|certificate', signal: tls}
+
   templates: |
     {{- define "document" -}}
     {{.Fragments.Outbounds}}

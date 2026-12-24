@@ -137,6 +137,8 @@ type CoreConfigSpec struct {
 	Ingress TemplateRef `yaml:"ingress,omitempty"`
 	// Launch renders what the core takes besides its config file.
 	Launch *Launch `yaml:"launch,omitempty"`
+	// Diagnose is what fault diagnosis reads off the core.
+	Diagnose *Diagnose `yaml:"diagnose,omitempty"`
 	// Templates define "document" and every template named above.
 	Templates string `yaml:"templates"`
 }
@@ -453,6 +455,11 @@ func (s *CoreConfigSpec) validate() error {
 		}
 		if l.Example == "" {
 			return fmt.Errorf("spec.links.%s.example: required", scheme)
+		}
+	}
+	if s.Diagnose != nil {
+		if err := s.Diagnose.validate(s); err != nil {
+			return err
 		}
 	}
 	// Whether routing and ingress are required depends on the Core (a

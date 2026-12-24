@@ -53,6 +53,20 @@ spec:
       template: link/openvpn
       example: "openvpn://alice:secret@vpn.example:1194?proto=udp&profile=Y2lwaGVyIEFFUy0yNTYtR0NNCg"
 
+  # What fault diagnosis reads: a udp server is not checked over TCP (and
+  # OpenVPN's TLS is inside its own protocol, never a plain ClientHello),
+  # and what openvpn's log lines mean.
+  diagnose:
+    udp: [{outboundType: openvpn, key: proto, values: [udp]}]
+    logs:
+      - {match: 'AUTH_FAILED|auth-failure', signal: auth}
+      - {match: 'Connection refused|ECONNREFUSED', signal: refused}
+      - {match: 'Connection reset|ECONNRESET', signal: reset}
+      - {match: 'Network is unreachable|No route to host|ENETUNREACH|EHOSTUNREACH', signal: unreachable}
+      - {match: 'RESOLVE: Cannot resolve|Temporary failure in name resolution', signal: dns}
+      - {match: 'TLS key negotiation failed|Inactivity timeout|ping-restart|Connection timed out|ETIMEDOUT', signal: timeout}
+      - {match: 'TLS Error|TLS handshake failed|VERIFY ERROR', signal: tls}
+
   templates: |
     {{- define "document" -}}
     {{.Fragments.Outbounds}}

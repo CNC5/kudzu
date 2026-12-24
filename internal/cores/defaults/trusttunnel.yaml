@@ -60,6 +60,20 @@ spec:
   routing: {template: route}
   ingress: {template: ingress/socks}
 
+  # What fault diagnosis reads: the endpoint's TLS server name (unless over
+  # HTTP/3, which is UDP), and what the client's log lines mean.
+  diagnose:
+    tls: {outboundTypes: {tt: [customSni, hostname]}}
+    udp: [{outboundType: tt, key: upstreamProtocol, values: [http3]}]
+    logs:
+      - {match: '(?i)\b(401|403|407)\b|unauthori[sz]ed|authenticat\w* fail', signal: auth}
+      - {match: '(?i)connection refused', signal: refused}
+      - {match: '(?i)connection reset|broken pipe', signal: reset}
+      - {match: '(?i)no route to host|network is unreachable', signal: unreachable}
+      - {match: '(?i)failed to resolve|no such host|name resolution', signal: dns}
+      - {match: '(?i)timed? ?out', signal: timeout}
+      - {match: '(?i)\btls\b|ssl|certificate|handshake', signal: tls}
+
   templates: |
     {{- define "document" -}}
     loglevel = "warn"

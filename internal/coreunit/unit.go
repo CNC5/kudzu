@@ -72,7 +72,20 @@ type Unit struct {
 	err    error
 	once   sync.Once
 	tun    *tunnel
+
+	// signals are the latest diagnosis signals the core's log raised.
+	sigMu   sync.Mutex
+	signals []signal
 }
+
+// signal is one log line's diagnosis signal.
+type signal struct {
+	at   time.Time
+	name string
+}
+
+// maxSignals is how many log signals a unit remembers.
+const maxSignals = 64
 
 // Start renders s, starts its core and waits until its ingress accepts
 // connections.
@@ -170,8 +183,8 @@ func (un *Unit) start(ctx context.Context, u *cores.Unit, port int) error {
 	un.cmd = cmd
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go logLines(&wg, log, stdout)
-	go logLines(&wg, log, stderr)
+	go un.logLines(&wg, log, stdout)
+	go un.logLines(&wg, log, stderr)
 	go func() {
 		wg.Wait()
 		un.err = cmd.Wait()
@@ -216,13 +229,41 @@ func (un *Unit) ready(ctx context.Context, port int) error {
 	}
 }
 
-func logLines(wg *sync.WaitGroup, log *slog.Logger, r io.Reader) {
+// logLines forwards the core's output to log, noting the diagnosis signal
+// each line raises (CoreConfig diagnose.logs).
+func (un *Unit) logLines(wg *sync.WaitGroup, log *slog.Logger, r io.Reader) {
 	defer wg.Done()
+	e := un.spec.Placed.Entry
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	for sc.Scan() {
-		log.Info(sc.Text())
+		line := sc.Text()
+		log.Info(line)
+		if sig := e.LogSignal(line); sig != "" {
+			un.sigMu.Lock()
+			if len(un.signals) == maxSignals {
+				un.signals = un.signals[1:]
+			}
+			un.signals = append(un.signals, signal{time.Now(), sig})
+			un.sigMu.Unlock()
+		}
 	}
+}
+
+// Signals counts the diagnosis signals the core's log raised after t.
+func (un *Unit) Signals(t time.Time) map[string]int {
+	un.sigMu.Lock()
+	defer un.sigMu.Unlock()
+	var out map[string]int
+	for _, s := range un.signals {
+		if s.at.After(t) {
+			if out == nil {
+				out = map[string]int{}
+			}
+			out[s.name]++
+		}
+	}
+	return out
 }
 
 // Target is the unit's ingress, for router.Flip.

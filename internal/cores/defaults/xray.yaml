@@ -129,6 +129,23 @@ spec:
   routing: {template: route}
   ingress: {template: ingress/socks}
 
+  # What fault diagnosis reads: TLS-wrapped outbounds (their serverName is
+  # the SNI a direct check greets the server with), transports over UDP (a
+  # TCP check says nothing about them), and what xray's log lines mean.
+  diagnose:
+    tls: {securityTypes: [tls, reality]}
+    udp:
+      - {outboundType: vless, key: network, values: [kcp, quic]}
+      - {outboundType: vmess, key: network, values: [kcp, quic]}
+      - {outboundType: trojan, key: network, values: [kcp, quic]}
+    logs:
+      - {match: 'connection refused', signal: refused}
+      - {match: 'connection reset by peer|broken pipe', signal: reset}
+      - {match: 'no route to host|network is unreachable|host is unreachable', signal: unreachable}
+      - {match: 'no such host|server misbehaving|failed to lookup', signal: dns}
+      - {match: 'i/o timeout|context deadline exceeded|timed out', signal: timeout}
+      - {match: 'tls: |x509: |REALITY: ', signal: tls}
+
   templates: |
     {{- define "document" -}}
     {
