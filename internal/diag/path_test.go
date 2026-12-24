@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
+	"os/exec"
 	"strings"
 	"syscall"
 	"testing"
@@ -198,4 +200,48 @@ func syscallErr(kind string) error {
 		return &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}
 	}
 	return &net.OpError{Op: "dial", Err: syscall.EHOSTUNREACH}
+}
+
+// Without ip(8), the route and the gateway's ARP state come from /proc.
+func TestLocalFromProc(t *testing.T) {
+	files := map[string]string{
+		"/proc/net/route": "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n" +
+			"wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n" +
+			"wlan0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n" +
+			"tun9\t0000000A\t00000000\t0001\t0\t0\t0\t000000FF\t0\t0\t0\n",
+		"/proc/net/arp": "IP address       HW type     Flags       HW address            Mask     Device\n" +
+			"192.168.1.1      0x1         0x0         00:00:00:00:00:00     *        wlan0\n",
+		"/sys/class/net/wlan0/operstate": "up\n",
+	}
+	h := Host{
+		IP: func(context.Context, ...string) ([]byte, error) {
+			return nil, &exec.Error{Name: "ip", Err: exec.ErrNotFound}
+		},
+		ReadFile: func(n string) ([]byte, error) {
+			if s, ok := files[n]; ok {
+				return []byte(s), nil
+			}
+			return nil, os.ErrNotExist
+		},
+		Exists: func(string) bool { return false },
+	}
+	ev := Local(context.Background(), h, "203.0.113.9", false)
+	if !ev.Checked || ev.Iface != "wlan0" || ev.Gateway != "192.168.1.1" || ev.Neigh != "INCOMPLETE" || ev.Oper != "up" {
+		t.Fatalf("%+v", ev)
+	}
+	if d := Analyze(Evidence{Local: &ev}); d.Cause != GatewayUnreachable {
+		t.Errorf("cause %s", d.Cause)
+	}
+	if ev = Local(context.Background(), h, "192.168.1.7", false); ev.Gateway != "" || ev.Iface != "wlan0" {
+		t.Errorf("on-link: %+v", ev)
+	}
+	if ev = Local(context.Background(), h, "10.0.0.3", false); ev.Iface != "tun9" {
+		t.Errorf("longest prefix: %+v", ev)
+	}
+	if ev = Local(context.Background(), h, "127.0.0.1", false); ev.NoRoute || ev.Iface != "lo" {
+		t.Errorf("loopback: %+v", ev)
+	}
+	if ev = Local(context.Background(), h, "2001:db8::1", false); ev.Checked {
+		t.Errorf("IPv6 from /proc: %+v", ev)
+	}
 }

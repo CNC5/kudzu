@@ -81,8 +81,14 @@ func Local(ctx context.Context, h Host, server string, active bool) LocalEvidenc
 	out, err := h.IP(ctx, "-j", "route", "get", ip)
 	if err != nil {
 		var ee *exec.Error
-		if errors.As(err, &ee) || ctx.Err() != nil {
-			return ev // no ip(8): nothing known
+		if errors.As(err, &ee) {
+			// No ip(8) (a minimal container): the kernel's IPv4 tables
+			// in /proc tell most of it.
+			h.procLocal(ctx, &ev, ip, active)
+			return ev
+		}
+		if ctx.Err() != nil {
+			return ev
 		}
 		ev.Checked = true
 		ev.NoRoute = noRoute(err.Error())
@@ -116,6 +122,100 @@ func Local(ctx context.Context, h Host, server string, active bool) LocalEvidenc
 		}
 	}
 	return ev
+}
+
+// procLocal fills ev from /proc/net/route (the most specific IPv4 route
+// towards ip, policy routing aside) and /proc/net/arp.
+func (h Host) procLocal(ctx context.Context, ev *LocalEvidence, ip string, active bool) {
+	a, err := netip.ParseAddr(ip)
+	if err != nil || !a.Unmap().Is4() {
+		return
+	}
+	if a.IsLoopback() {
+		// The local table, which /proc/net/route leaves out.
+		ev.Checked, ev.Iface, ev.Oper = true, "lo", "up"
+		return
+	}
+	table, err := h.ReadFile("/proc/net/route")
+	if err != nil {
+		return
+	}
+	dev, gw, ok := procRoute(string(table), a.Unmap())
+	ev.Checked = true
+	if !ok {
+		ev.NoRoute = true
+		return
+	}
+	ev.Iface, ev.Gateway = dev, gw
+	h.readIface(ev)
+	if gw == "" {
+		return
+	}
+	if arp, err := h.ReadFile("/proc/net/arp"); err == nil {
+		ev.Neigh = procNeigh(string(arp), gw, dev)
+	}
+	if active {
+		ev.GatewayProbe, ev.GatewayRTT = h.probeGateway(ctx, gw)
+	}
+}
+
+// procRoute is the interface and gateway ("" on-link) of the longest
+// prefix in a /proc/net/route table matching a.
+func procRoute(table string, a netip.Addr) (dev, gw string, ok bool) {
+	best := -1
+	for _, line := range strings.Split(table, "\n")[1:] {
+		f := strings.Fields(line)
+		if len(f) < 8 {
+			continue
+		}
+		dst, e1 := procIP(f[1])
+		via, e2 := procIP(f[2])
+		mask, e3 := procIP(f[7])
+		flags, e4 := strconv.ParseUint(f[3], 16, 32)
+		if e1 != nil || e2 != nil || e3 != nil || e4 != nil || flags&0x1 == 0 { // RTF_UP
+			continue
+		}
+		bits := 0
+		for _, b := range mask.As4() {
+			for ; b&0x80 != 0; b <<= 1 {
+				bits++
+			}
+		}
+		p, err := dst.Prefix(bits)
+		if err != nil || !p.Contains(a) || bits <= best {
+			continue
+		}
+		best, dev, gw, ok = bits, f[0], "", true
+		if flags&0x2 != 0 { // RTF_GATEWAY
+			gw = via.String()
+		}
+	}
+	return dev, gw, ok
+}
+
+// procIP reads /proc/net/route's little-endian hex IPv4 address.
+func procIP(s string) (netip.Addr, error) {
+	v, err := strconv.ParseUint(s, 16, 32)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	return netip.AddrFrom4([4]byte{byte(v), byte(v >> 8), byte(v >> 16), byte(v >> 24)}), nil
+}
+
+// procNeigh is gw's ARP state on dev from /proc/net/arp: COMPLETE,
+// INCOMPLETE, or "" when it has no entry.
+func procNeigh(table, gw, dev string) string {
+	for _, line := range strings.Split(table, "\n")[1:] {
+		f := strings.Fields(line)
+		if len(f) < 6 || f[0] != gw || f[5] != dev {
+			continue
+		}
+		if flags, err := strconv.ParseUint(strings.TrimPrefix(f[2], "0x"), 16, 32); err == nil && flags&0x2 != 0 { // ATF_COM
+			return "COMPLETE"
+		}
+		return "INCOMPLETE"
+	}
+	return ""
 }
 
 func noRoute(msg string) bool {
