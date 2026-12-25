@@ -135,8 +135,7 @@ func decide(ev Evidence) (Cause, int, Confidence) {
 		}
 	}
 
-	if len(frozenFlows(ev.Flows)) >= cutoffFlows || !tunnelFreeze(ev.Flows).IsZero() ||
-		len(probeCutoff(allProbes(ev))) >= probeCutoffs {
+	if VolumeCutoff(ev.Flows, allProbes(ev)) || len(probeCutoff(allProbes(ev))) >= probeCutoffs {
 		return DPIVolumeCutoff, hop, Medium
 	}
 	if exitEgress(ev) {
@@ -225,11 +224,36 @@ func frozenFlows(fl []router.Flow) []int64 {
 	return best
 }
 
+// deepRead is the largest body past cutoffMax a probe read within
+// cutoffRecent of the newest flow (0: none): a fresh connection that carried
+// that much says the path is not capped, like a large flow does.
+func deepRead(fl []router.Flow, ps []ProbeResult) int64 {
+	var newest time.Time
+	for _, f := range fl {
+		if f.End.After(newest) {
+			newest = f.End
+		}
+	}
+	var n int64
+	for _, p := range ps {
+		if p.OK && p.Body > cutoffMax && newest.Sub(p.At) < cutoffRecent {
+			n = max(n, p.Body)
+		}
+	}
+	return n
+}
+
+// flowsFroze reports whether flows froze the way a volume cut-off freezes
+// them, whatever the probes say.
+func flowsFroze(flows []router.Flow) bool {
+	return len(frozenFlows(flows)) >= cutoffFlows || !tunnelFreeze(flows).IsZero()
+}
+
 // VolumeCutoff reports whether flows froze the way a volume cut-off freezes
 // them: many at one small size, or a whole tunnel at once while its next
-// connection worked.
-func VolumeCutoff(flows []router.Flow) bool {
-	return len(frozenFlows(flows)) >= cutoffFlows || !tunnelFreeze(flows).IsZero()
+// connection worked; unless one of probes read past cutoffMax since.
+func VolumeCutoff(flows []router.Flow, probes []ProbeResult) bool {
+	return flowsFroze(flows) && deepRead(flows, probes) == 0
 }
 
 // frozen is a flow that stopped while it had sent something unanswered.
@@ -435,6 +459,9 @@ func describe(ev Evidence) []string {
 		}
 		if t := tunnelFreeze(ev.Flows); !t.IsZero() {
 			line += fmt.Sprintf(", flows froze together at %s and later ones got data", t.Format(time.TimeOnly))
+		}
+		if n := deepRead(ev.Flows, allProbes(ev)); n > 0 && flowsFroze(ev.Flows) {
+			line += fmt.Sprintf(", but a probe read %d KB since (not capped)", n>>10)
 		}
 		out = append(out, line)
 	}

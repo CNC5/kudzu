@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"time"
 
+	"kudzu/internal/buildinfo"
 	"kudzu/internal/control"
 )
 
@@ -29,6 +30,7 @@ func (d *Daemon) publishStatus() {
 	c := d.config()
 	s := &Status{
 		Name:          c.Name,
+		Version:       buildinfo.Version(),
 		Subscriptions: len(c.Subscriptions),
 		Links:         len(c.Links),
 		StartTime:     d.startTime,

@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"kudzu/internal/buildinfo"
 	"kudzu/internal/config"
 	"kudzu/internal/control"
 	"kudzu/internal/cores"
@@ -200,6 +201,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.reconcileBridges(ctx)
 	d.applyChains(ctx, defs, nil, true)
 	d.openHistory(d.config())
+	d.record(eventWith("start", history.HostSeries, map[string]string{"version": buildinfo.Version()}))
 	defer func() {
 		if h := d.hist.Load(); h != nil {
 			h.Close()
@@ -443,10 +445,12 @@ type routeState struct {
 	gen int64
 	// busy is the downlink bytes since the route was last silent for a
 	// whole window; silent the polls in a row with no byte either way.
-	busy        int64
-	silent      int
-	rstCount    int
-	deadFlows   int64
+	busy      int64
+	silent    int
+	rstCount  int
+	deadFlows int64
+	// deadSince is when the run of dead flows began.
+	deadSince   time.Time
 	lastConfirm time.Time
 }
 
@@ -466,6 +470,9 @@ const (
 func (st *routeState) step(up, down, ok, dead int64, window int) monitorAction {
 	if ok > 0 {
 		st.deadFlows = 0
+	}
+	if st.deadFlows == 0 && dead > 0 {
+		st.deadSince = time.Now()
 	}
 	st.deadFlows += dead
 	if st.deadFlows >= deadFlowLimit {
@@ -573,24 +580,27 @@ func (d *Daemon) connectionMonitor(ctx context.Context) {
 				cr.lastActivity.Store(time.Now().UnixNano())
 			}
 			f := failReq{chain: r.Chain, upTo: r.Hop}
-			fail := func(why, trigger string) {
+			fail := func(why, trigger string, onset time.Time) {
 				slog.Warn(why+", triggering failover", "chain", r.Chain, "route", l.Route)
-				f.trigger = trigger
+				f.trigger, f.onset = trigger, onset
 				d.triggerFailover(f)
 			}
+			deadSince := st.deadSince
 			switch st.step(up, down, ok, dead, c.StallDetectionWindow) {
 			case actDeadFlows:
-				fail("chain closes user connections without replying", "dead-flows")
+				fail("chain closes user connections without replying", "dead-flows", deadSince)
 			case actRST:
-				fail("RST/block detected on the chain", "rst")
+				fail("RST/block detected on the chain", "rst", time.Now().Add(-rstThreshold*monitorPoll))
 			case actStallSuspect:
-				flows := append(d.rt.RecentFlows(target), d.rt.ActiveFlows(target)...)
+				// Flows from before the path's last change went out another
+				// link and say nothing about this one.
+				flows := flowsSince(append(d.rt.RecentFlows(target), d.rt.ActiveFlows(target)...), cr.pathSince(r.Hop))
 				silence := time.Duration(c.StallDetectionWindow) * monitorPoll
 				if !quietTransfer(flows, silence) || time.Since(st.lastConfirm) < stallConfirmEvery {
 					continue
 				}
 				st.lastConfirm = time.Now()
-				f.trigger = "stall"
+				f.trigger, f.onset = "stall", time.Now().Add(-silence)
 				go d.confirmStall(ctx, cr, f, flows)
 			}
 		}

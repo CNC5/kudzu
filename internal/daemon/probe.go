@@ -68,7 +68,9 @@ func (r *probeRing) since(t time.Time) []diag.ProbeResult {
 func (d *Daemon) startProbe(ctx context.Context, cr *chainRun) {
 	pctx, cancel := context.WithCancel(ctx)
 	cr.stopProbe = cancel
-	go d.livenessProbe(pctx, cr, func() { d.triggerFailover(failReq{chain: cr.name, upTo: -1, trigger: "probe"}) })
+	go d.livenessProbe(pctx, cr, func(onset time.Time) {
+		d.triggerFailover(failReq{chain: cr.name, upTo: -1, trigger: "probe", onset: onset})
+	})
 }
 
 // probeClient is an HTTP client whose connections dial through the router.
@@ -140,7 +142,7 @@ var probeUserAgents = []string{
 // bursts of requests separated by long, heavy-tailed think-time gaps. It stays
 // silent while genuine user traffic is flowing and triggers failover after
 // FailureThreshold consecutive failed requests.
-func (d *Daemon) livenessProbe(ctx context.Context, cr *chainRun, triggerFailover func()) {
+func (d *Daemon) livenessProbe(ctx context.Context, cr *chainRun, triggerFailover func(onset time.Time)) {
 	pc := d.config().Probe
 	// In-process through the router to the chain's exit, counted as probe
 	// traffic so it never looks like user activity.
@@ -154,7 +156,9 @@ func (d *Daemon) livenessProbe(ctx context.Context, cr *chainRun, triggerFailove
 
 	var (
 		failStreak int
-		prevGen    = cr.gen.Load()
+		// failSince is when the streak's first failed request went out.
+		failSince time.Time
+		prevGen   = cr.gen.Load()
 	)
 
 	sleep := func(dur time.Duration) bool {
@@ -227,13 +231,15 @@ func (d *Daemon) livenessProbe(ctx context.Context, cr *chainRun, triggerFailove
 				continue
 			}
 
-			failStreak++
+			if failStreak++; failStreak == 1 {
+				failSince = r.At
+			}
 			publish(r, failStreak)
 			if failStreak >= pc.FailureThreshold {
 				slog.Warn("liveness probe failing, triggering failover",
 					"chain", cr.name, "streak", failStreak, "dest", r.Dest, "stage", r.Stage, "outcome", r.Outcome)
 				failStreak = 0
-				triggerFailover()
+				triggerFailover(failSince)
 				break // stop the burst; a restart is coming
 			}
 		}

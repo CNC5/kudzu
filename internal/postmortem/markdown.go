@@ -29,11 +29,20 @@ func (r Report) WriteMarkdown(w io.Writer) error {
 	if r.KudzuVersion != "" {
 		p(" · kudzu %s", r.KudzuVersion)
 	}
+	if r.ExporterVersion != "" {
+		p(" (exported by %s)", r.ExporterVersion)
+	}
 	p("_\n\n")
 
 	s := r.Summary
 	p("## Summary\n\n| | |\n|---|---|\n")
 	p("| Span | %s |\n", dur(r.Span.To.Sub(r.Span.From).Seconds()))
+	if c := r.Coverage; c != nil {
+		p("| History covers | %s – %s UTC (%s) |\n", stamp(c.From), stamp(c.To), dur(c.To.Sub(c.From).Seconds()))
+	}
+	for _, st := range r.Builds {
+		p("| Daemon started | %s UTC, kudzu %s |\n", stamp(st.Time), esc(orNone(st.Version)))
+	}
 	p("| Faults | %d |\n", s.Faults)
 	p("| Holds (local network) | %d, failover held %s |\n", s.Holds, dur(s.HeldSeconds))
 	p("| Failovers | %d |\n", s.Failovers)
@@ -51,6 +60,9 @@ func (r Report) WriteMarkdown(w io.Writer) error {
 		p("| Local network now | %s |\n", esc(control.LocalLine(r.Local)))
 	}
 	p("\n")
+	for _, n := range s.Notes {
+		p("> **Note:** %s.\n\n", esc(n))
+	}
 
 	if len(s.Chains) > 0 {
 		p("### Chains\n\n| Chain | Faults | Incidents | Fault time | Availability | MTTR | Longest | Failovers |\n|---|---:|---:|---:|---:|---:|---:|---:|\n")
@@ -128,6 +140,9 @@ func writeFault(b *bufio.Writer, f Fault) {
 	}
 	p("\n\n")
 	p("- **Kind:** %s\n", f.Kind)
+	if f.Onset != nil {
+		p("- **Began:** %s, %s before the diagnosis\n", stamp(*f.Onset), dur(f.Start.Sub(*f.Onset).Seconds()))
+	}
 	p("- **Outcome:** %s\n", outcomeText(f))
 	if f.Chain != "" {
 		at := fmt.Sprintf("chain %s, hop %d", f.Chain, f.Hop)
@@ -174,6 +189,45 @@ func writeFault(b *bufio.Writer, f Fault) {
 	if len(f.Samples) > 0 {
 		writeSamples(b, f)
 	}
+	if len(f.Fine) > 0 {
+		writeFine(b, f)
+	}
+}
+
+// writeFine is a fault's samples as recorded, one row each.
+func writeFine(b *bufio.Writer, f Fault) {
+	p := func(format string, a ...any) { fmt.Fprintf(b, format, a...) }
+	p("**Samples as recorded** (▲ the diagnosis, ● the onset, △ the end)\n\n")
+	if f.Chain == "" {
+		p("| Time (UTC) | | Gateway RTT |\n|---|---|---:|\n")
+	} else {
+		p("| Time (UTC) | | Probes ok/fail | Up | Down | Flows ok/dead |\n|---|---|---:|---:|---:|---:|\n")
+	}
+	for i, s := range f.Fine {
+		next := s.Time.Add(time.Hour)
+		if i+1 < len(f.Fine) {
+			next = f.Fine[i+1].Time
+		}
+		in := func(t time.Time) bool { return !t.Before(s.Time) && t.Before(next) }
+		var m []string
+		if f.Onset != nil && in(*f.Onset) {
+			m = append(m, "●")
+		}
+		if in(f.Start) {
+			m = append(m, "▲")
+		}
+		if f.End != nil && in(*f.End) {
+			m = append(m, "△")
+		}
+		mark := strings.Join(m, "")
+		if f.Chain == "" {
+			p("| %s | %s | %s |\n", stamp(s.Time), mark, msText(s.GatewayRTTms))
+			continue
+		}
+		p("| %s | %s | %d/%d | %s | %s | %d/%d |\n", stamp(s.Time), mark, s.ProbeOK, s.ProbeFail,
+			control.BytesHuman(s.Up), control.BytesHuman(s.Down), s.OK, s.Dead)
+	}
+	p("\n")
 }
 
 func writeSnapshot(b *bufio.Writer, s *diag.Snapshot) {
@@ -406,6 +460,8 @@ func Describe(e Event) string {
 		if a["err"] != "" {
 			parts = append(parts, a["err"])
 		}
+	case "start":
+		parts = append(parts, "kudzu "+orNone(a["version"]))
 	case "clear", "recover":
 		if len(e.Detail) > 0 {
 			parts = append(parts, "by "+e.Detail[0])

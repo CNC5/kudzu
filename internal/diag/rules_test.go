@@ -187,3 +187,33 @@ func TestVolumeCutoffShapes(t *testing.T) {
 		}
 	}
 }
+
+// A probe that read past the budget since the flows froze vetoes the flow
+// patterns, not probes that froze themselves.
+func TestDeepProbeVetoesFlowCutoff(t *testing.T) {
+	now := time.Now()
+	var fl []router.Flow
+	for i := 0; i < 3; i++ {
+		fl = append(fl, router.Flow{End: now, Open: true, Up: 700, Down: 15<<10 + int64(i*600), Idle: 5 * time.Second, Dur: 7 * time.Second})
+	}
+	deep := ProbeResult{At: now, OK: true, Stage: StageDone, Body: 128 << 10}
+	if d := Analyze(Evidence{Flows: fl}); d.Cause != DPIVolumeCutoff {
+		t.Fatalf("frozen flows: %s", d.Cause)
+	}
+	d := Analyze(Evidence{Flows: fl, Exit: []ProbeResult{deep}})
+	if d.Cause == DPIVolumeCutoff {
+		t.Error("a deep probe did not veto the flows")
+	}
+	if !strings.Contains(strings.Join(d.Evidence, "\n"), "a probe read 128 KB since") {
+		t.Errorf("evidence %q", d.Evidence)
+	}
+	stale := deep
+	stale.At = now.Add(-cutoffRecent - time.Second)
+	if d := Analyze(Evidence{Flows: fl, Exit: []ProbeResult{stale}}); d.Cause != DPIVolumeCutoff {
+		t.Errorf("an old deep probe vetoed: %s", d.Cause)
+	}
+	frozen := ProbeResult{At: now, Stage: StageBody, Outcome: Timeout, Body: 16 << 10}
+	if d := Analyze(Evidence{Exit: []ProbeResult{deep, frozen, frozen}}); d.Cause != DPIVolumeCutoff {
+		t.Errorf("frozen probes: %s", d.Cause)
+	}
+}

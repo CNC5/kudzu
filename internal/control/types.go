@@ -7,7 +7,9 @@ import "time"
 // Status is a point-in-time snapshot of the daemon's state, served at /status.
 type Status struct {
 	// Name is the NodeConfig's metadata.name.
-	Name      string           `json:"name"`
+	Name string `json:"name"`
+	// Version is the daemon's kudzu build.
+	Version   string           `json:"version,omitempty"`
 	Chains    []ChainStatus    `json:"chains"`
 	Listeners []ListenerStatus `json:"listeners"`
 	// Subscriptions and Links count the config's subscriptions and

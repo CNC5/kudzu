@@ -22,8 +22,12 @@ const (
 	Before = 10 * time.Minute
 	After  = 5 * time.Minute
 	// maxWindows caps the per-fault sample fetches when the span's buckets
-	// are coarser than a minute.
+	// are coarser than a minute, and the fetches of fine samples.
 	maxWindows = 100
+	// FineBefore and FineAfter are how far around a fault (past its end,
+	// FineAfter) its samples are kept as recorded, unbucketed.
+	FineBefore = 2 * time.Minute
+	FineAfter  = time.Minute
 )
 
 // Row is one recorded event and, for a fault or a hold, the event that
@@ -115,9 +119,12 @@ type Input struct {
 	// Windows are finer samples around faults, by Key, when Step is
 	// coarser than a minute.
 	Windows map[string][]history.Record
+	// Fine are the samples as recorded (unbucketed) around the faults.
+	Fine []history.Record
 	// Status is the daemon's, when it answered (nil: read from files).
 	Status *control.Status
-	// Node and Version name the node and the kudzu build.
+	// Node and Version name the node and the exporting kudzu build (the
+	// daemon's comes from Status).
 	Node, Version string
 	// Only keeps a single fault (its Key), with what surrounds it.
 	Only string
@@ -142,6 +149,9 @@ func Collect(ctx context.Context, src Source, from, to time.Time, chain string) 
 	if in.Samples, err = src.History(ctx, control.HistoryQuery{From: from, To: to, Chain: chain, Kind: "sample", Step: in.Step}); err != nil {
 		return in, err
 	}
+	if err := collectFine(ctx, src, &in, chain); err != nil {
+		return in, err
+	}
 	if in.Step <= time.Minute {
 		return in, nil
 	}
@@ -162,18 +172,85 @@ func Collect(ctx context.Context, src Source, from, to time.Time, chain string) 
 	return in, nil
 }
 
+// collectFine reads the samples as recorded around every fault, one query
+// per run of overlapping windows.
+func collectFine(ctx context.Context, src Source, in *Input, chain string) error {
+	var spans [][2]time.Time
+	for _, r := range Pair(in.Events) {
+		if !isFault(r.Rec.What) {
+			continue
+		}
+		wf, wt := r.fineWindow(r.End == nil, in.To)
+		if n := len(spans); n > 0 && !wf.After(spans[n-1][1]) {
+			if wt.After(spans[n-1][1]) {
+				spans[n-1][1] = wt
+			}
+			continue
+		}
+		spans = append(spans, [2]time.Time{wf, wt})
+	}
+	for i, sp := range spans {
+		if i >= maxWindows {
+			break
+		}
+		smp, err := src.History(ctx, control.HistoryQuery{From: sp[0], To: sp[1], Chain: chain, Kind: "sample"})
+		if err != nil {
+			return err
+		}
+		in.Fine = append(in.Fine, smp...)
+	}
+	return nil
+}
+
+// fineWindow is the span of a fault's samples kept as recorded: FineBefore
+// its onset (else start) to FineAfter its end.
+func (r Row) fineWindow(open bool, until time.Time) (from, to time.Time) {
+	start := r.Rec.Time
+	if t, ok := onsetOf(r.Rec); ok {
+		start = t
+	}
+	from, to = start.Add(-FineBefore), r.Rec.Time.Add(FineAfter)
+	switch {
+	case r.End != nil:
+		to = r.End.Time.Add(FineAfter)
+	case open:
+		to = until
+	}
+	if to.After(until) {
+		to = until
+	}
+	return from, to
+}
+
+// onsetOf is when what a fault's trigger noticed began, when recorded.
+func onsetOf(r history.Record) (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339Nano, r.Attrs["onset"])
+	if err != nil || !t.Before(r.Time) {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
 func isFault(what string) bool { return what == "fault" || what == "hold" }
 
 // Report is a post-mortem of a span of the history.
 type Report struct {
-	APIVersion        string    `json:"apiVersion"`
-	Kind              string    `json:"kind"`
-	GeneratedAt       time.Time `json:"generatedAt"`
-	Node              string    `json:"node,omitempty"`
-	KudzuVersion      string    `json:"kudzuVersion,omitempty"`
-	Span              Span      `json:"span"`
-	Visibility        string    `json:"visibility,omitempty"`
-	AddressesIncluded bool      `json:"addressesIncluded"`
+	APIVersion  string    `json:"apiVersion"`
+	Kind        string    `json:"kind"`
+	GeneratedAt time.Time `json:"generatedAt"`
+	Node        string    `json:"node,omitempty"`
+	// KudzuVersion is the daemon's build when it answered, else the
+	// exporter's; ExporterVersion the exporter's when they differ.
+	KudzuVersion    string `json:"kudzuVersion,omitempty"`
+	ExporterVersion string `json:"exporterVersion,omitempty"`
+	Span            Span   `json:"span"`
+	// Coverage is the time the history read actually covers (absent: it
+	// holds nothing in the span).
+	Coverage *Coverage `json:"coverage,omitempty"`
+	// Builds are the daemon starts in the span and the build each ran.
+	Builds            []DaemonStart `json:"builds,omitempty"`
+	Visibility        string        `json:"visibility,omitempty"`
+	AddressesIncluded bool          `json:"addressesIncluded"`
 	// Topology and Local are the daemon's state as the report was made
 	// (absent when it was read from files).
 	Topology []Chain              `json:"topology,omitempty"`
@@ -188,6 +265,16 @@ type Span struct {
 	From        time.Time `json:"from"`
 	To          time.Time `json:"to"`
 	StepSeconds float64   `json:"stepSeconds"`
+}
+
+type Coverage struct {
+	From time.Time `json:"from"`
+	To   time.Time `json:"to"`
+}
+
+type DaemonStart struct {
+	Time    time.Time `json:"time"`
+	Version string    `json:"version"`
 }
 
 type Chain struct {
@@ -216,6 +303,8 @@ type Summary struct {
 	Chains    []ChainSummary `json:"chains"`
 	// HeldSeconds is how long failover was held for local faults.
 	HeldSeconds float64 `json:"heldSeconds"`
+	// Notes say where the counts above fall short of what happened.
+	Notes []string `json:"notes,omitempty"`
 }
 
 // ChainSummary is one chain's faults: an incident is a run of faults each
@@ -225,7 +314,7 @@ type ChainSummary struct {
 	Faults       int     `json:"faults"`
 	Incidents    int     `json:"incidents"`
 	FaultSeconds float64 `json:"faultSeconds"`
-	// AvailabilityPct is the share of the span without a fault.
+	// AvailabilityPct is the share of the covered time without a fault.
 	AvailabilityPct float64 `json:"availabilityPct"`
 	// MTTRSeconds is the mean length of the incidents that ended.
 	MTTRSeconds    float64 `json:"mttrSeconds"`
@@ -235,9 +324,12 @@ type ChainSummary struct {
 
 // Fault is a fault or a hold with all that is known of it.
 type Fault struct {
-	ID              string     `json:"id"`
-	Kind            string     `json:"kind"`
-	Start           time.Time  `json:"start"`
+	ID    string    `json:"id"`
+	Kind  string    `json:"kind"`
+	Start time.Time `json:"start"`
+	// Onset is when what noticed it began, before the diagnosis (Start);
+	// DurationSeconds counts from it when known.
+	Onset           *time.Time `json:"onset,omitempty"`
 	End             *time.Time `json:"end,omitempty"`
 	DurationSeconds float64    `json:"durationSeconds"`
 	Outcome         Outcome    `json:"outcome"`
@@ -259,7 +351,10 @@ type Fault struct {
 	// while it lasted.
 	Actions []Event  `json:"actions,omitempty"`
 	Samples []Bucket `json:"samples,omitempty"`
-	key     string
+	// Fine are its samples as recorded, FineBefore its onset to FineAfter
+	// its end.
+	Fine []Bucket `json:"fine,omitempty"`
+	key  string
 }
 
 // Outcome is how a fault ended: cleared, replaced (by a later fault on the
@@ -291,10 +386,12 @@ type Event struct {
 
 // Series is one series' samples.
 type Series struct {
-	Chain   string   `json:"chain,omitempty"`
-	Hop     int      `json:"hop"`
-	Pool    string   `json:"pool,omitempty"`
-	Link    string   `json:"link,omitempty"`
+	Chain string `json:"chain,omitempty"`
+	Hop   int    `json:"hop"`
+	Pool  string `json:"pool,omitempty"`
+	Link  string `json:"link,omitempty"`
+	// Links are every link the hop ran in the span, first seen first.
+	Links   []string `json:"links,omitempty"`
 	Buckets []Bucket `json:"buckets"`
 }
 
@@ -389,6 +486,18 @@ func Build(in Input) Report {
 	rep := Report{APIVersion: "kudzu/v1", Kind: "HealthReport", GeneratedAt: time.Now().UTC(), Node: in.Node, KudzuVersion: in.Version,
 		Span:    Span{From: in.From.UTC(), To: in.To.UTC(), StepSeconds: in.Step.Seconds()},
 		Summary: Summary{ByCause: map[string]int{}, ByLayer: map[string]int{}}, Faults: []Fault{}, Events: []Event{}, Samples: []Series{}}
+	if s := in.Status; s != nil && s.Version != "" {
+		rep.KudzuVersion = s.Version
+		if in.Version != "" && in.Version != s.Version {
+			rep.ExporterVersion = in.Version
+		}
+	}
+	rep.Coverage = coverage(in)
+	for _, e := range in.Events {
+		if e.What == "start" {
+			rep.Builds = append(rep.Builds, DaemonStart{Time: e.Time.UTC(), Version: e.Attrs["version"]})
+		}
+	}
 	if s := in.Status; s != nil {
 		rep.Visibility, rep.Local = s.Visibility, s.Local
 		for _, c := range s.Chains {
@@ -449,6 +558,9 @@ func Build(in Input) Report {
 			order = append(order, k)
 		}
 		seen[k].Pool, seen[k].Link = r.Series.Pool, r.Series.Link
+		if l := r.Series.Link; l != "" && !slices.Contains(seen[k].Links, l) {
+			seen[k].Links = append(seen[k].Links, l)
+		}
 	}
 	sort.Slice(order, func(i, j int) bool {
 		if order[i].chain != order[j].chain {
@@ -477,12 +589,17 @@ func buildFault(in Input, r Row) Fault {
 	if s, err := diag.ParseSnapshot(e.Attrs["evidence"]); err == nil && e.Attrs["evidence"] != "" {
 		f.Structured = &s
 	}
+	began := f.Start
+	if t, ok := onsetOf(e); ok {
+		t = t.UTC()
+		f.Onset, began = &t, t
+	}
 	until := in.To
 	switch {
 	case r.End != nil:
 		t := r.End.Time.UTC()
 		f.End, until = &t, t
-		f.DurationSeconds = t.Sub(f.Start).Seconds()
+		f.DurationSeconds = t.Sub(began).Seconds()
 		switch r.End.What {
 		case "clear":
 			f.Outcome.Kind = "cleared"
@@ -496,7 +613,7 @@ func buildFault(in Input, r Row) Fault {
 		}
 	case open:
 		f.Outcome.Kind = "open"
-		f.DurationSeconds = in.To.Sub(f.Start).Seconds()
+		f.DurationSeconds = in.To.Sub(began).Seconds()
 	default:
 		f.Outcome.Kind = "unknown"
 	}
@@ -516,12 +633,50 @@ func buildFault(in Input, r Row) Fault {
 			f.Samples = append(f.Samples, b)
 		}
 	}
+	ff, ft := r.fineWindow(open, in.To)
+	for _, b := range merged(in.Fine, sameSeries(e.Series)) {
+		if !b.Time.Before(ff) && !b.Time.After(ft) {
+			f.Fine = append(f.Fine, b)
+		}
+	}
 	return f
+}
+
+// coverage is the time from the first record read to the last.
+func coverage(in Input) *Coverage {
+	var c *Coverage
+	for _, rs := range [][]history.Record{in.Events, in.Samples} {
+		for _, r := range rs {
+			t := r.Time.UTC()
+			switch {
+			case c == nil:
+				c = &Coverage{From: t, To: t}
+			case t.Before(c.From):
+				c.From = t
+			case t.After(c.To):
+				c.To = t
+			}
+		}
+	}
+	return c
+}
+
+// began is when a fault began: its onset when known.
+func (f Fault) began() time.Time {
+	if f.Onset != nil {
+		return *f.Onset
+	}
+	return f.Start
 }
 
 func summarize(rep Report, in Input) Summary {
 	s := Summary{ByCause: map[string]int{}, ByLayer: map[string]int{}}
 	span := in.To.Sub(in.From).Seconds()
+	// A history that starts late covers less: availability is over what it
+	// covers (its end is the span's, the last sample standing for a step).
+	if c := rep.Coverage; c != nil && c.From.After(in.From) && in.To.After(c.From) {
+		span = in.To.Sub(c.From).Seconds()
+	}
 	chains := map[string]*ChainSummary{}
 	chain := func(name string) *ChainSummary {
 		if chains[name] == nil {
@@ -535,6 +690,9 @@ func summarize(rep Report, in Input) Summary {
 	// An incident's start, by chain, while its faults replace each other.
 	incident := map[string]time.Time{}
 	endedBy := map[string][]float64{}
+	// faulty is when each chain had a fault: a fault's onset may reach back
+	// into the one it replaces, so they are merged, not summed.
+	faulty := map[string][][2]time.Time{}
 	for _, f := range rep.Faults {
 		if f.Kind == "hold" {
 			s.Holds++
@@ -548,10 +706,11 @@ func summarize(rep Report, in Input) Summary {
 		}
 		c := chain(f.Chain)
 		c.Faults++
-		c.FaultSeconds += f.DurationSeconds
+		b := f.began()
+		faulty[f.Chain] = append(faulty[f.Chain], [2]time.Time{b, b.Add(time.Duration(f.DurationSeconds * float64(time.Second)))})
 		start, inRun := incident[f.Chain]
 		if !inRun {
-			start = f.Start
+			start = b
 			c.Incidents++
 		}
 		switch f.Outcome.Kind {
@@ -579,6 +738,7 @@ func summarize(rep Report, in Input) Summary {
 		}
 	}
 	for _, c := range chains {
+		c.FaultSeconds = union(faulty[c.Name])
 		if span > 0 {
 			c.AvailabilityPct = 100 * max(0, 1-c.FaultSeconds/span)
 		}
@@ -595,5 +755,57 @@ func summarize(rep Report, in Input) Summary {
 	if s.Chains == nil {
 		s.Chains = []ChainSummary{}
 	}
+	s.Notes = notes(rep, in)
 	return s
+}
+
+// union is how long the intervals cover together, in seconds.
+func union(iv [][2]time.Time) float64 {
+	sort.Slice(iv, func(i, j int) bool { return iv[i][0].Before(iv[j][0]) })
+	var total time.Duration
+	var end time.Time
+	for _, v := range iv {
+		if v[0].After(end) {
+			end = v[0]
+		}
+		if v[1].After(end) {
+			total += v[1].Sub(end)
+			end = v[1]
+		}
+	}
+	return total.Seconds()
+}
+
+// notes say where a report's counts fall short: history older than the
+// build that records failovers, onsets and measurements, or a history that
+// starts after the span does.
+func notes(rep Report, in Input) []string {
+	var out []string
+	if c := rep.Coverage; c != nil && c.From.Sub(in.From) > max(in.Step, time.Minute) {
+		out = append(out, fmt.Sprintf("the history starts at %s UTC, %s after the span; availability is over the %s from then",
+			stamp(c.From), dur(c.From.Sub(in.From).Seconds()), dur(in.To.Sub(c.From).Seconds())))
+	}
+	faults, bare, noOnset := 0, 0, 0
+	for _, f := range rep.Faults {
+		if f.Kind != "fault" {
+			continue
+		}
+		faults++
+		if f.Trigger == "" && f.Structured == nil {
+			bare++
+		}
+		// Only traffic triggers have an onset before their diagnosis.
+		if f.Onset == nil && !slices.Contains([]string{"manual", "unit-exits", "heartbeat"}, f.Trigger) {
+			noOnset++
+		}
+	}
+	if bare > 0 {
+		out = append(out, fmt.Sprintf("%d of %d faults were recorded by an older kudzu build without their trigger and measurements; "+
+			"failovers, refreshes and restarts are only counted since the build that records them, so those counts are lower bounds", bare, faults))
+	}
+	if noOnset > 0 {
+		out = append(out, fmt.Sprintf("%d faults have no recorded onset: their time counts from the diagnosis, not from when traffic stopped, "+
+			"so fault time and MTTR are understated", noOnset))
+	}
+	return out
 }

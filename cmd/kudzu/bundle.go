@@ -10,12 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
 	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
 
+	"kudzu/internal/buildinfo"
 	"kudzu/internal/bundle"
 	"kudzu/internal/config"
 	"kudzu/internal/cores"
@@ -305,20 +305,5 @@ func orDash(s string) string {
 	return s
 }
 
-// version identifies this build for the bundle manifest: the module version,
-// else the VCS revision it was built from.
-func version() string {
-	bi, ok := debug.ReadBuildInfo()
-	if !ok {
-		return "unknown"
-	}
-	if v := bi.Main.Version; v != "" && v != "(devel)" {
-		return v
-	}
-	for _, s := range bi.Settings {
-		if s.Key == "vcs.revision" && len(s.Value) >= 12 {
-			return s.Value[:12]
-		}
-	}
-	return "devel"
-}
+// version identifies this build for the bundle manifest and reports.
+func version() string { return buildinfo.Version() }

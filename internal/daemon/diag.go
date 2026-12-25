@@ -44,6 +44,7 @@ type hopView struct {
 	sni        string
 	udp        bool
 	unit       hopUnit
+	since      time.Time
 }
 
 // unitSignals is a unit that reports its core's log signals
@@ -75,12 +76,40 @@ func (cr *chainRun) views() []hopView {
 	return nil
 }
 
+// pathSince is when the path out through hops 0..k (k < 0: the whole
+// chain) last changed: a hop before the route's exit changing changes it.
+func (cr *chainRun) pathSince(k int) time.Time {
+	vs := cr.views()
+	if k < 0 || k >= len(vs) {
+		k = len(vs) - 1
+	}
+	var t time.Time
+	for _, v := range vs[:k+1] {
+		if v.since.After(t) {
+			t = v.since
+		}
+	}
+	return t
+}
+
+// flowsSince keeps the flows that opened at or after t: the earlier ones
+// went out another way.
+func flowsSince(fl []router.Flow, t time.Time) []router.Flow {
+	out := fl[:0:0]
+	for _, f := range fl {
+		if !f.End.Add(-f.Dur).Before(t) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
 // publishViews snapshots every chain's hops for diagnosis (main loop).
 func (d *Daemon) publishViews() {
 	for _, cr := range d.chains {
 		vs := make([]hopView, len(cr.hops))
 		for i, h := range cr.hops {
-			v := hopView{pool: h.pool, unit: h.unit}
+			v := hopView{pool: h.pool, unit: h.unit, since: h.since}
 			if h.cand != nil {
 				v.link = h.cand.link.Name
 				if p := h.cand.placed; p != nil {
@@ -182,7 +211,7 @@ func (d *Daemon) investigate(ctx context.Context, cr *chainRun, f failReq, n int
 	dc := d.config().Diagnostics
 	vis := dc.Visibility
 	views := cr.views()
-	ev := diag.Evidence{Hop: n - 1, Hops: len(views), Trigger: f.trigger}
+	ev := diag.Evidence{Hop: n - 1, Hops: len(views), Trigger: f.trigger, Onset: f.onset}
 	entry := ""
 	if len(views) > 0 {
 		entry = views[0].host
@@ -204,7 +233,13 @@ func (d *Daemon) investigate(ctx context.Context, cr *chainRun, f failReq, n int
 		k, ev.Prefix = d.localize(ctx, cr.name, n)
 	}
 	ev.Hop = k
+	// Only what went out the current path counts: the rings outlive a
+	// failover, and the link before it is not on trial.
+	path := cr.pathSince(k)
 	since := time.Now().Add(-evidenceWindow)
+	if path.After(since) {
+		since = path
+	}
 	if k < len(views) {
 		v := views[k]
 		if sc, ok := d.serverCheck(cr.name, k, v, vis, true); ok {
@@ -219,7 +254,7 @@ func (d *Daemon) investigate(ctx context.Context, cr *chainRun, f failReq, n int
 		ev.Exit = cr.probes.since(since)
 	}
 	// The flows a freeze holds are mostly still open when this runs.
-	ev.Flows = append(d.rt.RecentFlows(f.target()), d.rt.ActiveFlows(f.target())...)
+	ev.Flows = flowsSince(append(d.rt.RecentFlows(f.target()), d.rt.ActiveFlows(f.target())...), path)
 	dg := diag.Analyze(ev)
 	return localized{chain: cr.name, hop: k, diag: &dg, ev: &ev, hold: d.holdsFor(dg)}
 }
@@ -382,7 +417,7 @@ func quietTransfer(flows []router.Flow, silence time.Duration) bool {
 // (when probes may run) a deep probe through the route that fails does. Runs
 // off the main loop.
 func (d *Daemon) confirmStall(ctx context.Context, cr *chainRun, f failReq, flows []router.Flow) {
-	if diag.VolumeCutoff(flows) {
+	if diag.VolumeCutoff(flows, cr.probes.since(cr.pathSince(f.upTo))) {
 		slog.Warn("stall confirmed by the flows' cut-off pattern, triggering failover", "chain", f.chain, "route", f.target())
 		d.triggerFailover(f)
 		return
@@ -535,6 +570,9 @@ func eventRecord(what string, s history.Series, dg *diag.Diagnosis, ev *diag.Evi
 		r.Attrs = map[string]string{"hops": strconv.Itoa(ev.Hops)}
 		if ev.Trigger != "" {
 			r.Attrs["trigger"] = ev.Trigger
+		}
+		if !ev.Onset.IsZero() {
+			r.Attrs["onset"] = ev.Onset.UTC().Format(time.RFC3339Nano)
 		}
 		if what != "heartbeat" {
 			r.Attrs["evidence"] = diag.SnapshotOf(*ev).JSON()

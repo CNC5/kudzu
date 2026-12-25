@@ -111,6 +111,9 @@ type hop struct {
 	// shares a name with the one still draining.
 	relayGen int
 	deaths   []time.Time
+	// since is when the hop's current unit went live: flows and probes
+	// before it were another link's.
+	since time.Time
 }
 
 // hopTarget is the router target of a chain's hop i; exitTarget that of its
@@ -145,6 +148,8 @@ type failReq struct {
 	chain   string
 	upTo    int
 	trigger string
+	// onset is when what the trigger noticed began (zero: unknown).
+	onset time.Time
 }
 
 // target is the router target whose traffic failed.
@@ -156,12 +161,25 @@ func (f failReq) target() string {
 }
 
 // placeLinks places every link on its core, skipping (with a log line) those
-// no core takes, so pool indices stay dense.
+// no core takes, so pool indices stay dense. A name the pool already has
+// gets " #2", " #3", ... (on a copy), so status and history tell the links
+// apart.
 func (d *Daemon) placeLinks(name string, links []*link.ProxyLink) []candidate {
 	var out []candidate
+	seen := map[string]int{}
 	for _, l := range links {
 		p, err := d.cores.Place(l.Outbound)
 		if err == nil {
+			if seen[l.Name]++; seen[l.Name] > 1 {
+				c := *l
+				c.Name = fmt.Sprintf("%s #%d", l.Name, seen[l.Name])
+				for seen[c.Name] > 0 {
+					seen[l.Name]++
+					c.Name = fmt.Sprintf("%s #%d", l.Name, seen[l.Name])
+				}
+				seen[c.Name]++
+				l = &c
+			}
 			out = append(out, candidate{link: l, placed: p})
 			continue
 		}
@@ -359,7 +377,7 @@ func (d *Daemon) replaceHop(ctx context.Context, cr *chainRun, i int, force bool
 			continue
 		}
 		oldUnit, oldRelay := h.unit, h.relay
-		h.cand, h.unit, h.relay = c, u, relay
+		h.cand, h.unit, h.relay, h.since = c, u, relay, time.Now()
 		d.rt.Flip(hopTarget(cr.name, i), u.Target())
 		if last {
 			d.rt.Flip(exitTarget(cr.name), u.Target())
@@ -372,7 +390,7 @@ func (d *Daemon) replaceHop(ctx context.Context, cr *chainRun, i int, force bool
 	}
 	slog.Error("no link of the pool could start; the hop is down until a refresh", "chain", cr.name, "hop", i, "pool", h.pool)
 	d.retire(h.unit, h.relay)
-	h.cand, h.unit, h.relay = nil, nil, ""
+	h.cand, h.unit, h.relay, h.since = nil, nil, "", time.Now()
 	d.rt.Flip(hopTarget(cr.name, i), nil)
 	if last {
 		d.rt.Flip(exitTarget(cr.name), nil)

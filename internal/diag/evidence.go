@@ -101,6 +101,8 @@ type Evidence struct {
 	// Trigger is what noticed the failure (stall, rst, dead-flows, probe,
 	// unit-exits, manual).
 	Trigger string
+	// Onset is when what the trigger noticed began (zero: unknown).
+	Onset   time.Time
 	Local   *LocalEvidence
 	Control *ControlEvidence
 	Server  *ServerEvidence
