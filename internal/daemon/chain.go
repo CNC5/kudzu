@@ -573,12 +573,18 @@ func (d *Daemon) localize(ctx context.Context, chain string, n int) (int, []diag
 // probeHopHTTP sends one probe request through a chain's hop k's own target:
 // through hops 0..k and out of hop k.
 func (d *Daemon) probeHopHTTP(ctx context.Context, chain string, k int) diag.ProbeResult {
+	return d.probeTargetHTTP(ctx, hopTarget(chain, k), probeReadBound())
+}
+
+// probeTargetHTTP sends one probe request through the named router target,
+// reading up to bound of the body.
+func (d *Daemon) probeTargetHTTP(ctx context.Context, target string, bound int64) diag.ProbeResult {
 	pc := d.config().Probe
 	client := probeClient(pc.Timeout, func(ctx context.Context, dst router.Addr) (net.Conn, error) {
-		return d.rt.DialVia(ctx, router.Probe, hopTarget(chain, k), dst)
+		return d.rt.DialVia(ctx, router.Probe, target, dst)
 	})
 	client.Transport.(*http.Transport).DisableKeepAlives = true
-	return d.doProbe(ctx, client, pickDestination(pc.Destinations))
+	return d.doProbe(ctx, client, pickDestination(pc.Destinations), bound)
 }
 
 // requestRefresh asks the main loop to refresh a pool (coalesced per pool).

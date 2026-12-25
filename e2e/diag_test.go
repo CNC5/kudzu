@@ -157,7 +157,8 @@ func freezeBox(t *testing.T, upstream string, budget int64) string {
 }
 
 // Downloads through a hop whose connections freeze after 16 KB are
-// diagnosed as a volume cut-off while they hang.
+// diagnosed as a volume cut-off while they hang, and the stall they leave
+// fails the hop over (confirmed by the flows: the probe is off here).
 func TestDaemonDiagnosesVolumeCutoff(t *testing.T) {
 	a, b := startServer(t, "A"), startServer(t, "B")
 	box := freezeBox(t, a.Addr(), 16<<10)
@@ -194,5 +195,18 @@ func TestDaemonDiagnosesVolumeCutoff(t *testing.T) {
 	table, _ := kudzu(t, "history", "--socket", d.socket, "--cause", "dpi-volume-cutoff")
 	if !strings.Contains(table, "diagnose") || !strings.Contains(table, "froze after") {
 		t.Errorf("history:\n%s", table)
+	}
+	// Wait without traffic of our own: requests that keep working would keep
+	// the route from going silent.
+	eventually(t, 30*time.Second, func() error {
+		if h := d.chain("default").Hops[0]; h.Index != 1 {
+			return fmt.Errorf("hop on link %d", h.Index)
+		}
+		return nil
+	})
+	expectServer(t, d.listeners["http"], "B", 10*time.Second)
+	table, _ = kudzu(t, "history", "--socket", d.socket, "--cause", "dpi-volume-cutoff")
+	if !strings.Contains(table, "trigger: stall") {
+		t.Errorf("no stall-triggered fault in the history:\n%s", table)
 	}
 }

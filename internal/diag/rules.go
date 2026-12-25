@@ -16,8 +16,8 @@ import (
 // since, or still open), and none carried more: a flow past cutoffMax
 // within cutoffRecent says the path is not capped.
 const (
-	cutoffMin   = 4 << 10
-	cutoffMax   = 64 << 10
+	cutoffMin    = 4 << 10
+	cutoffMax    = 64 << 10
 	cutoffIdle   = 2 * time.Second
 	cutoffFlows  = 3
 	cutoffRecent = 2 * time.Minute
@@ -223,6 +223,13 @@ func frozenFlows(fl []router.Flow) []int64 {
 		}
 	}
 	return best
+}
+
+// VolumeCutoff reports whether flows froze the way a volume cut-off freezes
+// them: many at one small size, or a whole tunnel at once while its next
+// connection worked.
+func VolumeCutoff(flows []router.Flow) bool {
+	return len(frozenFlows(flows)) >= cutoffFlows || !tunnelFreeze(flows).IsZero()
 }
 
 // frozen is a flow that stopped while it had sent something unanswered.

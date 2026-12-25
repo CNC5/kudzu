@@ -219,7 +219,7 @@ func (d *Daemon) livenessProbe(ctx context.Context, cr *chainRun, triggerFailove
 				return
 			}
 
-			r := d.doProbe(ctx, client, pickDestination(pc.Destinations))
+			r := d.doProbe(ctx, client, pickDestination(pc.Destinations), probeReadBound())
 			if r.OK {
 				failStreak = 0
 				publish(r, 0)
@@ -244,10 +244,10 @@ func (d *Daemon) livenessProbe(ctx context.Context, cr *chainRun, triggerFailove
 // response came back and its body read on, how far the request got
 // otherwise, and its timings. The status code is irrelevant: a response at
 // all proves the tunnel and the far side are reachable. It reads a random
-// bounded slice of the body, so the tunnelled volume varies like a partial
+// bounded slice of the body (up to bound), so the tunnelled volume varies like a partial
 // page load, and a body that stops short of it (a cut-off freezing the flow)
 // fails the request.
-func (d *Daemon) doProbe(ctx context.Context, client *http.Client, dest string) diag.ProbeResult {
+func (d *Daemon) doProbe(ctx context.Context, client *http.Client, dest string, bound int64) diag.ProbeResult {
 	res := diag.ProbeResult{Dest: dest, Stage: diag.StageDial}
 	reqCtx, cancel := context.WithTimeout(ctx, client.Timeout)
 	defer cancel()
@@ -299,7 +299,7 @@ func (d *Daemon) doProbe(ctx context.Context, client *http.Client, dest string) 
 		return res
 	}
 	defer resp.Body.Close()
-	res.Body, err = io.CopyN(io.Discard, resp.Body, probeReadBound())
+	res.Body, err = io.CopyN(io.Discard, resp.Body, bound)
 	res.At = time.Now()
 	if err != nil && err != io.EOF {
 		res.Stage, res.Outcome = diag.StageBody, diag.Classify(err)

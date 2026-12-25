@@ -97,6 +97,7 @@ type Daemon struct {
 	ifaceExists  func(string) bool
 	startUnit    func(context.Context, string, *cores.Placed) (hopUnit, error)
 	probeHop     func(context.Context, string, int) diag.ProbeResult
+	stallProbe   func(ctx context.Context, target string) diag.ProbeResult
 	localCheck   func(ctx context.Context, server string, active bool) diag.LocalEvidence
 }
 
@@ -135,6 +136,9 @@ func New(cfg *config.Config, configPath, controlSocket string, cat *cores.Catalo
 	d.tunUp = d.configureTUN
 	d.startUnit = d.startCoreUnit
 	d.probeHop = d.probeHopHTTP
+	d.stallProbe = func(ctx context.Context, target string) diag.ProbeResult {
+		return d.probeTargetHTTP(ctx, target, deepRead)
+	}
 	d.localCheck = func(ctx context.Context, server string, active bool) diag.LocalEvidence {
 		return diag.Local(ctx, diag.Host{}, server, active)
 	}
@@ -417,13 +421,91 @@ func (d *Daemon) refreshLoop(ctx context.Context) {
 	}
 }
 
+// Monitor timing: the router's counters are polled every monitorPoll.
+const (
+	monitorPoll = 100 * time.Millisecond
+	// rstThreshold polls (~3s) of uplink with no downlink mean RST/block.
+	rstThreshold = 30
+	// deadFlowLimit consecutive user flows that the chain closed without a
+	// byte back (and no flow that got one) mean the far end is gone.
+	deadFlowLimit = 5
+	// stallBusy downlink bytes make a transfer whose stop is a stall (a
+	// frozen burst can arrive within a single poll).
+	stallBusy = 4 << 10
+	// stallConfirmEvery is how often one route's stall may be checked.
+	stallConfirmEvery = 30 * time.Second
+)
+
+// routeState is one watched route's counts.
+type routeState struct {
+	gen int64
+	// busy is the downlink bytes since the route was last silent for a
+	// whole window; silent the polls in a row with no byte either way.
+	busy        int64
+	silent      int
+	rstCount    int
+	deadFlows   int64
+	lastConfirm time.Time
+}
+
+// monitorAction is what one poll of a route calls for.
+type monitorAction int
+
+const (
+	actNone monitorAction = iota
+	actDeadFlows
+	actRST
+	actStallSuspect
+)
+
+// step counts one poll of a route's user traffic (bytes each way, flows
+// that got an answer and flows that died) and says what it calls for.
+// window is the stall detection window in polls.
+func (st *routeState) step(up, down, ok, dead int64, window int) monitorAction {
+	if ok > 0 {
+		st.deadFlows = 0
+	}
+	st.deadFlows += dead
+	if st.deadFlows >= deadFlowLimit {
+		st.deadFlows = 0
+		st.rstCount = 0
+		return actDeadFlows
+	}
+	switch {
+	case down > 0:
+		st.silent, st.rstCount = 0, 0
+		st.busy = min(st.busy+down, stallBusy)
+	case up > 0:
+		st.silent = 0
+		if st.rstCount++; st.rstCount >= rstThreshold {
+			st.rstCount = 0
+			return actRST
+		}
+	default:
+		// An uplink that pauses is not a run of unanswered uplink.
+		st.silent++
+		st.rstCount = 0
+		if st.silent == window {
+			// The silence ends whatever was moving before it.
+			busy := st.busy
+			st.busy = 0
+			if busy >= stallBusy {
+				return actStallSuspect
+			}
+		}
+	}
+	return actNone
+}
+
 // connectionMonitor watches the router's byte counters passively and triggers
-// failover when a listener's route shows signs of a TCP block. Each route
-// (a chain's exit, or a hop a listener leaves after) is watched apart:
+// failover when a listener's route shows signs of a block. Each route (a
+// chain's exit, or a hop a listener leaves after) is watched apart:
 //
-//   - Stall: user traffic is active but the route's target carries zero bytes
-//     in both directions for stallDetectionWindow consecutive polls (~100ms
-//     each).
+//   - Stall: a transfer was moving (stallBusy bytes of downlink), then the
+//     route went silent both ways for stallDetectionWindow polls (~100ms
+//     each) with the transfer's flows still open. An idle keep-alive looks
+//     the same, so the stall is confirmed first (confirmStall): by the
+//     flows' volume cut-off pattern, else by a probe through the route.
 //
 //   - RST/freeze: the target has uplink bytes going out but zero downlink (no
 //     response) for rstThreshold consecutive polls. This distinguishes the
@@ -435,25 +517,8 @@ func (d *Daemon) refreshLoop(ctx context.Context) {
 // Only user bytes count: probe flows and the next hop's relayed traffic
 // through the same target are counted apart.
 func (d *Daemon) connectionMonitor(ctx context.Context) {
-	const (
-		poll         = 100 * time.Millisecond
-		inboundDecay = 10 // polls without inbound before treating link as idle
-		rstThreshold = 30 // ~3s: uplink flowing but downlink dead → RST/block
-		// deadFlowLimit consecutive user flows that the chain closed without
-		// a byte back (and no flow that got one) mean the far end is gone.
-		deadFlowLimit = 5
-	)
-	ticker := time.NewTicker(poll)
+	ticker := time.NewTicker(monitorPoll)
 	defer ticker.Stop()
-
-	// routeState is one watched route's counts.
-	type routeState struct {
-		gen             int64
-		stallCount      int
-		rstCount        int
-		deadFlows       int64
-		inboundIdlePoll int
-	}
 	var (
 		prev   = d.rt.Counters()
 		states = map[string]*routeState{}
@@ -488,68 +553,43 @@ func (d *Daemon) connectionMonitor(ctx context.Context) {
 				st = &routeState{gen: cr.gen.Load()}
 				states[target] = st
 			}
-			reset := func() { st.stallCount, st.rstCount = 0, 0 }
 			now, was := cur.Targets[target], prev.Targets[target]
-			userUp, userDown := now.User.Up-was.User.Up, now.User.Down-was.User.Down
+			up, down := now.User.Up-was.User.Up, now.User.Down-was.User.Down
 			ok, dead := now.OK-was.OK, now.Dead-was.Dead
 
-			if g := cr.gen.Load(); g != st.gen {
-				st.gen = g
-				reset()
-				st.deadFlows = 0
-			}
-			if !cr.routeUp(r.Hop) {
-				reset()
-				st.deadFlows = 0
+			if g := cr.gen.Load(); g != st.gen || !cr.routeUp(r.Hop) {
+				// A new path out (or none): its counts start over.
+				*st = routeState{gen: g, lastConfirm: st.lastConfirm}
 				continue
 			}
-			fail := func(why, trigger string, n any) {
-				slog.Warn(why+", triggering failover", "chain", r.Chain, "route", l.Route, "count", n)
-				reset()
-				d.triggerFailover(failReq{chain: r.Chain, upTo: r.Hop, trigger: trigger})
-			}
-
 			if ok > 0 {
-				st.deadFlows = 0
 				d.clearFault(cr, "user traffic")
 			}
-			st.deadFlows += dead
-			if st.deadFlows >= deadFlowLimit {
-				fail("chain closes user connections without replying", "dead-flows", st.deadFlows)
-				st.deadFlows = 0
-				continue
-			}
-
-			if userUp+userDown > 0 {
-				st.inboundIdlePoll = 0
+			if up+down > 0 {
 				// Record real user activity so the chain's liveness probe
 				// stays silent while genuine traffic is flowing.
 				cr.lastActivity.Store(time.Now().UnixNano())
-			} else {
-				st.inboundIdlePoll++
 			}
-			if st.inboundIdlePoll >= inboundDecay {
-				// No user traffic; clear counters so we don't false-trip on resumption.
-				reset()
-				continue
+			f := failReq{chain: r.Chain, upTo: r.Hop}
+			fail := func(why, trigger string) {
+				slog.Warn(why+", triggering failover", "chain", r.Chain, "route", l.Route)
+				f.trigger = trigger
+				d.triggerFailover(f)
 			}
-
-			// Classify the route's behaviour this poll.
-			switch {
-			case userDown > 0:
-				reset()
-			case userUp > 0:
-				st.rstCount++
-				st.stallCount = 0
-			default:
-				st.stallCount++
-				st.rstCount = 0
-			}
-
-			if st.stallCount >= c.StallDetectionWindow {
-				fail("stall detected on the chain", "stall", st.stallCount)
-			} else if st.rstCount >= rstThreshold {
-				fail("RST/block detected on the chain", "rst", st.rstCount)
+			switch st.step(up, down, ok, dead, c.StallDetectionWindow) {
+			case actDeadFlows:
+				fail("chain closes user connections without replying", "dead-flows")
+			case actRST:
+				fail("RST/block detected on the chain", "rst")
+			case actStallSuspect:
+				flows := append(d.rt.RecentFlows(target), d.rt.ActiveFlows(target)...)
+				silence := time.Duration(c.StallDetectionWindow) * monitorPoll
+				if !quietTransfer(flows, silence) || time.Since(st.lastConfirm) < stallConfirmEvery {
+					continue
+				}
+				st.lastConfirm = time.Now()
+				f.trigger = "stall"
+				go d.confirmStall(ctx, cr, f, flows)
 			}
 		}
 		for t := range states {

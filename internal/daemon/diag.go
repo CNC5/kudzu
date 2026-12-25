@@ -360,6 +360,45 @@ func (d *Daemon) watchLocal(ctx context.Context, server string) {
 	}
 }
 
+// quietTransfer reports whether a flow that carried data is still open and
+// went quiet about when the route did: the transfer stopped rather than
+// finished and closed.
+func quietTransfer(flows []router.Flow, silence time.Duration) bool {
+	const slack = 2 * time.Second
+	for _, f := range flows {
+		if f.Open && f.Down > 0 && f.Idle >= silence-slack && f.Idle <= silence+slack {
+			return true
+		}
+	}
+	return false
+}
+
+// confirmStall checks a stall before failing over, since an idle keep-alive
+// looks the same: flows that froze like a volume cut-off confirm it, else
+// (when probes may run) a deep probe through the route that fails does. Runs
+// off the main loop.
+func (d *Daemon) confirmStall(ctx context.Context, cr *chainRun, f failReq, flows []router.Flow) {
+	if diag.VolumeCutoff(flows) {
+		slog.Warn("stall confirmed by the flows' cut-off pattern, triggering failover", "chain", f.chain, "route", f.target())
+		d.triggerFailover(f)
+		return
+	}
+	c := d.config()
+	if !c.Probe.IsEnabled() || !c.Diagnostics.Visibility.Probes() {
+		slog.Debug("stall not confirmed: flows look ordinary and probes are off", "chain", f.chain, "route", f.target())
+		return
+	}
+	r := d.stallProbe(ctx, f.target())
+	cr.probes.add(r)
+	if r.OK {
+		slog.Debug("stall not confirmed: the route answers a probe", "chain", f.chain, "route", f.target())
+		return
+	}
+	slog.Warn("stall confirmed by a probe, triggering failover", "chain", f.chain, "route", f.target(),
+		"stage", r.Stage, "outcome", r.Outcome, "body", r.Body)
+	d.triggerFailover(f)
+}
+
 // diagnoseDeaths records why a hop's core keeps exiting (main loop).
 func (d *Daemon) diagnoseDeaths(cr *chainRun, i int, u hopUnit, exits int) {
 	ev := diag.Evidence{Hop: i, Hops: len(cr.hops), Trigger: "unit-exits", UnitExits: exits}

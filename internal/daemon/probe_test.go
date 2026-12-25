@@ -26,10 +26,6 @@ func probeVia(srv *httptest.Server, timeout time.Duration) *http.Client {
 // A body that stops short of what the probe reads fails it in the body stage
 // with what got through; one that ends does not.
 func TestProbeBodyFreeze(t *testing.T) {
-	old := probeReadBound
-	probeReadBound = func() int64 { return deepRead }
-	defer func() { probeReadBound = old }()
-
 	release := make(chan struct{})
 	defer close(release)
 	var enc string
@@ -51,14 +47,14 @@ func TestProbeBodyFreeze(t *testing.T) {
 	defer srv.Close()
 	d := &Daemon{}
 
-	r := d.doProbe(context.Background(), probeVia(srv, time.Second), "https://example.com/frozen")
+	r := d.doProbe(context.Background(), probeVia(srv, time.Second), "https://example.com/frozen", deepRead)
 	if r.OK || r.Stage != diag.StageBody || r.Outcome != diag.Timeout || r.Body < 19<<10 || r.Body > 21<<10 {
 		t.Fatalf("frozen body: %+v", r)
 	}
 	if !strings.Contains(enc, "gzip") {
 		t.Errorf("Accept-Encoding = %q", enc)
 	}
-	r = d.doProbe(context.Background(), probeVia(srv, 5*time.Second), "https://example.com/whole")
+	r = d.doProbe(context.Background(), probeVia(srv, 5*time.Second), "https://example.com/whole", deepRead)
 	if !r.OK || r.Body != 30<<10 {
 		t.Fatalf("whole body: %+v", r)
 	}

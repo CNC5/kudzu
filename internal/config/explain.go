@@ -81,7 +81,7 @@ var Docs = []Doc{
 	{"refreshInterval", "duration", "24h", "How often subscriptions are re-fetched. They are also re-fetched when every proxy has failed and when the subscription set changes."},
 	{"cacheFile", "string", "./kudzu-cache.json", "Where every pool's fetched links are cached (0600), so the chain can start without network."},
 	{"dataDir", "string", ".", "Directory for state: dhcp-leases-<bridge listener>.json, seal-state.json and the diagnostics history under history/."},
-	{"stallDetectionWindow", "int", "50", "Consecutive 100ms polls of user traffic with zero bytes in both directions through the chain before failing over."},
+	{"stallDetectionWindow", "int", "50", "Polls (100ms each) of silence on a route after a transfer, with its flows still open, before kudzu checks the chain (the cut-off pattern of its flows, else a probe through it) and fails over if the check fails."},
 	{"logLevel", "string", "info", "debug, info, warn or error."},
 	{"controlSocket", "string", "/run/kudzu/kudzu.sock", "Unix socket for `kudzu status`. Default is /run/kudzu/kudzu.sock as root, else $XDG_RUNTIME_DIR/kudzu/kudzu.sock."},
 
