@@ -1,11 +1,10 @@
 package tui
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 
-	"github.com/charmbracelet/bubbles/cursor"
-	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 
 	"kudzu/internal/control"
@@ -22,21 +21,14 @@ type logView struct {
 	recs    []control.LogRecord
 	lastSeq uint64
 	level   int // index into levels: records below it are hidden
-	query   string
 	follow  bool
 	// off is the first shown row of the filtered records when not following.
-	off       int
-	searching bool
-	search    textinput.Model
+	off    int
+	filter filterBox
 }
 
 func newLogView() logView {
-	ti := textinput.New()
-	ti.Prompt = "/"
-	ti.Placeholder = "search"
-	ti.CharLimit = 128
-	ti.Cursor.SetMode(cursor.CursorStatic)
-	return logView{follow: true, search: ti}
+	return logView{follow: true, filter: newFilterBox()}
 }
 
 func (l *logView) add(recs []control.LogRecord) {
@@ -68,12 +60,11 @@ func levelIndex(s string) int {
 
 func (l *logView) shown() []control.LogRecord {
 	var out []control.LogRecord
-	q := strings.ToLower(l.query)
 	for _, r := range l.recs {
 		if levelIndex(r.Level) < l.level {
 			continue
 		}
-		if q != "" && !strings.Contains(strings.ToLower(formatRecord(r)), q) {
+		if !l.filter.match(formatRecord(r)) {
 			continue
 		}
 		out = append(out, r)
@@ -82,35 +73,19 @@ func (l *logView) shown() []control.LogRecord {
 }
 
 func (l *logView) key(k tea.KeyMsg, h int) tea.Cmd {
-	if l.searching {
-		switch k.String() {
-		case "enter":
-			l.query, l.searching = l.search.Value(), false
-			l.search.Blur()
-		case "esc":
-			l.searching = false
-			l.search.Blur()
-			l.search.SetValue(l.query)
-		default:
-			var cmd tea.Cmd
-			l.search, cmd = l.search.Update(k)
-			return cmd
-		}
-		return nil
+	if l.filter.active {
+		return l.filter.key(k)
 	}
-	rows := max(h-1, 1)
+	rows := max(h, 1)
 	n := len(l.shown())
 	if l.follow {
 		l.off = max(n-rows, 0)
 	}
 	switch k.String() {
 	case "/":
-		l.searching = true
-		l.search.SetValue(l.query)
-		return l.search.Focus()
+		return l.filter.start()
 	case "esc":
-		l.query = ""
-		l.search.SetValue("")
+		l.filter.clear()
 	case "l":
 		l.level = (l.level + 1) % len(levels)
 	case "F", "f":
@@ -139,31 +114,32 @@ func (l *logView) key(k tea.KeyMsg, h int) tea.Cmd {
 	return nil
 }
 
-func (l *logView) hints() string {
-	if l.searching {
-		return "enter apply · esc cancel"
+func (l *logView) bindings() []binding {
+	if l.filter.active {
+		return []binding{{"enter", "keep filter"}, {"esc", "cancel"}}
 	}
-	f := "F follow"
+	f := binding{"F", "follow"}
 	if l.follow {
-		f = "F pause"
+		f = binding{"F", "pause"}
 	}
-	return "↑/↓ scroll · " + f + " · l level ≥" + levels[l.level] + " · / search · esc clear"
+	return []binding{{"↑/↓", "scroll"}, f, {"l", "level ≥" + levels[l.level]}, {"/", "filter"}, {"esc", "clear filter"}}
+}
+
+func (l *logView) title() string {
+	t := "logs(≥" + strings.ToLower(levels[l.level]) + ")[" + fmt.Sprint(len(l.shown())) + "]" + l.filter.label()
+	if !l.follow {
+		t += " paused"
+	}
+	return t
 }
 
 func (l *logView) view(w, h int) string {
 	var b strings.Builder
-	head := dimStyle.Render("level ≥ " + levels[l.level])
-	if l.query != "" {
-		head += dimStyle.Render(" · matching ") + accentStyle.Render(l.query)
+	if l.filter.active {
+		b.WriteString(" " + l.filter.in.View() + "\n")
+		h--
 	}
-	if !l.follow {
-		head += warnStyle.Render(" · paused")
-	}
-	if l.searching {
-		head = l.search.View()
-	}
-	b.WriteString(" " + head + "\n")
-	rows := max(h-1, 1)
+	rows := max(h, 1)
 	recs := l.shown()
 	if len(recs) == 0 {
 		b.WriteString(dimStyle.Render("  no log records"))
@@ -227,29 +203,4 @@ func renderRecord(r control.LogRecord) string {
 		}
 	}
 	return strings.Join(parts, " ")
-}
-
-func leasesView(m *Model) string {
-	s := m.status
-	if s == nil {
-		return ""
-	}
-	if len(s.Bridges) == 0 {
-		return dimStyle.Render("\n  no bridge listener running: no DHCP leases")
-	}
-	var b strings.Builder
-	for _, br := range s.Bridges {
-		b.WriteString("\n  " + titleStyle.Render(br.Name) + "  " + control.BridgeLine(br) + "\n\n")
-		if len(br.Leases) == 0 {
-			b.WriteString(dimStyle.Render("  no leases") + "\n")
-			continue
-		}
-		b.WriteString("  " + titleStyle.Render(pad("MAC", 19)+pad("IP", 17)+pad("HOSTNAME", 24)+"EXPIRES") + "\n")
-		ls := append([]control.DHCPLease(nil), br.Leases...)
-		sort.Slice(ls, func(i, j int) bool { return ls[i].IP < ls[j].IP })
-		for _, l := range ls {
-			b.WriteString("  " + pad(l.MAC, 19) + pad(l.IP, 17) + pad(l.Hostname, 24) + l.Expires.Local().Format("2006-01-02 15:04:05") + "\n")
-		}
-	}
-	return b.String()
 }

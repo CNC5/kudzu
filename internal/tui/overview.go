@@ -43,6 +43,10 @@ func (o *overview) key(m *Model, k tea.KeyMsg) tea.Cmd {
 	ref := refs[o.hop]
 	h, _ := hopStatus(s, ref)
 	switch k.String() {
+	case "enter":
+		return m.pv.show(m, h.Pool, h.Index)
+	case "D":
+		m.confirm(fmt.Sprintf("diagnose %s now (checks as the visibility profile allows, fails nothing over)?", ref), m.diagnose(ref.chain, ref.i))
 	case "f":
 		m.confirm(fmt.Sprintf("fail %s over to the next link of pool %s?", ref, h.Pool), m.action("fail over "+ref.String(), func(ctx context.Context) (control.ActionResult, error) { return m.api.Failover(ctx, ref.chain, ref.i) }))
 	case "R":
@@ -53,13 +57,30 @@ func (o *overview) key(m *Model, k tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+func (o *overview) bindings() []binding {
+	return []binding{{"←/→", "hop"}, {"enter", "its pool"}, {"f", "fail over"}, {"R", "restart"},
+		{"D", "diagnose"}, {"r", "refresh pool"}, {"a", "refresh all"}}
+}
+
+func (o *overview) title(m *Model) string {
+	if m.status == nil {
+		return "overview"
+	}
+	refs := hopsOf(m.status)
+	t := fmt.Sprintf("overview[%d chain%s]", len(m.status.Chains), plural(len(m.status.Chains)))
+	if o.hop < len(refs) {
+		t += " " + refs[o.hop].String()
+	}
+	return t
+}
+
 func (o *overview) view(m *Model) string {
 	s := m.status
 	if s == nil {
 		return dimStyle.Render("\n  waiting for the daemon…")
 	}
 	var b strings.Builder
-	spark := max(min(m.width-40, history), 10)
+	spark := max(min(m.innerW()-40, history), 10)
 	row := func(k, v string) { fmt.Fprintf(&b, "  %s %s\n", dimStyle.Render(pad(k, 14)), v) }
 
 	if len(s.Chains) == 0 {
@@ -167,7 +188,7 @@ func (o *overview) chain(m *Model, c control.ChainStatus, sel hopRef) string {
 	}
 	across = append(across, ends(" ─▶ internet"))
 	row := lipgloss.JoinHorizontal(lipgloss.Top, across...)
-	if lipgloss.Width(row) <= m.width-2 {
+	if lipgloss.Width(row) <= m.innerW()-2 {
 		return indent(row, 2)
 	}
 	down := []string{dimStyle.Render("you")}

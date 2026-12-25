@@ -17,14 +17,15 @@ import (
 
 // fakeAPI is a daemon held in memory.
 type fakeAPI struct {
-	status   control.Status
-	pools    []control.PoolStatus
-	logs     []control.LogRecord
-	doc      control.ConfigDoc
-	selected []string
-	failed   []string
-	put      string
-	history  []khistory.Record
+	status    control.Status
+	pools     []control.PoolStatus
+	logs      []control.LogRecord
+	doc       control.ConfigDoc
+	selected  []string
+	failed    []string
+	put       string
+	history   []khistory.Record
+	diagnosed []string
 }
 
 func (f *fakeAPI) Status(context.Context) (*control.Status, error) { s := f.status; return &s, nil }
@@ -66,11 +67,22 @@ func (f *fakeAPI) PutConfig(_ context.Context, content, base string) (control.Ac
 func (f *fakeAPI) History(_ context.Context, q control.HistoryQuery) ([]khistory.Record, error) {
 	var out []khistory.Record
 	for _, r := range f.history {
-		if q.Kind == "" || r.Kind.String() == q.Kind {
-			out = append(out, r)
+		switch {
+		case q.Kind != "" && r.Kind.String() != q.Kind,
+			q.Chain != "" && r.Series.Chain != q.Chain,
+			q.Hop != nil && r.Series.Hop != *q.Hop,
+			!q.From.IsZero() && r.Time.Before(q.From),
+			!q.To.IsZero() && r.Time.After(q.To):
+			continue
 		}
+		out = append(out, r)
 	}
-	return out, nil
+	return khistory.Downsample(out, q.Step), nil
+}
+
+func (f *fakeAPI) Diagnose(_ context.Context, chain string, hop int) (*control.DiagnoseResult, error) {
+	f.diagnosed = append(f.diagnosed, fmt.Sprintf("%s/%d", chain, hop))
+	return &control.DiagnoseResult{Chain: chain, Fault: control.Fault{Cause: "unknown", Hop: hop, Confidence: "low", Summary: "nothing found"}}, nil
 }
 
 func newFake() *fakeAPI {
@@ -143,6 +155,8 @@ func keys(m *Model, ks ...string) {
 			msg = tea.KeyMsg{Type: tea.KeyRight}
 		case "down":
 			msg = tea.KeyMsg{Type: tea.KeyDown}
+		case "up":
+			msg = tea.KeyMsg{Type: tea.KeyUp}
 		default:
 			msg = tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)}
 		}
@@ -473,7 +487,7 @@ func TestHealthTab(t *testing.T) {
 	keys(m, "6")
 	v := m.View()
 	for _, want := range []string{"directOnFault", "wlan0 (wifi 58%) up, gateway 192.168.1.1 reachable",
-		"dpi-sni-filter at hop 1 (high confidence)", "TLS with its SNI reset", "main probes", "recent diagnoses", "main hop 1"} {
+		"dpi-sni-filter at hop 1 (high confidence)", "probes", "faults(24h)[1/1]", "main hop 1", "open"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("health tab lacks %q:\n%s", want, v)
 		}
@@ -483,5 +497,140 @@ func TestHealthTab(t *testing.T) {
 	m.Update(statusMsg{s: &f.status, at: now})
 	if v := m.View(); !strings.Contains(v, "failover held since") {
 		t.Errorf("no hold banner:\n%s", v)
+	}
+}
+
+// pairEvents ends a fault at its chain's next clear or fault, and a hold
+// at the next recover.
+func TestPairEvents(t *testing.T) {
+	at := func(m int) time.Time { return time.Date(2026, 1, 1, 0, m, 0, 0, time.UTC) }
+	ev := func(m int, chain, what, cause string) khistory.Record {
+		return khistory.Record{Time: at(m), Kind: khistory.Event, Series: khistory.Series{Chain: chain, Hop: 0}, What: what, Cause: cause}
+	}
+	rows := pairEvents([]khistory.Record{
+		ev(0, "a", "fault", "auth"),
+		ev(1, "b", "fault", "dpi-sni-filter"),
+		ev(2, "", "hold", "link-down"),
+		ev(3, "a", "clear", "auth"),
+		ev(4, "b", "fault", "dpi-tls-block"),
+		ev(5, "", "recover", "link-down"),
+	})
+	ends := map[int]int{0: 3, 1: 4, 2: 5}
+	for i, r := range rows {
+		want, ok := ends[i]
+		switch {
+		case !ok && r.end != nil:
+			t.Errorf("row %d (%s) ended at %v", i, r.rec.What, r.end.Time)
+		case ok && (r.end == nil || !r.end.Time.Equal(at(want))):
+			t.Errorf("row %d (%s) end %v, want minute %d", i, r.rec.What, r.end, want)
+		}
+	}
+}
+
+// The Health tab lists faults newest first, shows the selected one's every
+// datum beside the list (evidence, outcome, the hop's samples around it,
+// nearby events), filters, toggles every event and steps the span.
+func TestFaultHistoryBrowse(t *testing.T) {
+	f := newFake()
+	now := time.Now().Truncate(time.Minute)
+	hop1 := khistory.Series{Chain: "main", Hop: 1, Pool: "exit", Link: "x2"}
+	for i := -15; i <= 5; i++ {
+		st := khistory.Stats{ProbeOK: 2, TTFB: 90 * time.Millisecond, Down: 4096}
+		if i >= -8 && i < -5 {
+			st = khistory.Stats{ProbeFail: 2, Dead: 3}
+		}
+		f.history = append(f.history, khistory.Record{Time: now.Add(time.Duration(i) * time.Minute), Kind: khistory.Sample, Series: hop1, Stats: st})
+	}
+	f.history = append(f.history,
+		khistory.Record{Time: now.Add(-20 * time.Minute), Kind: khistory.Event, Series: khistory.HostSeries, What: "hold", Cause: "link-down", Confidence: "high"},
+		khistory.Record{Time: now.Add(-19 * time.Minute), Kind: khistory.Event, Series: khistory.HostSeries, What: "recover", Cause: "link-down", Detail: []string{"local read ok"}},
+		khistory.Record{Time: now.Add(-8 * time.Minute), Kind: khistory.Event, Series: hop1, What: "fault", Cause: "dpi-sni-filter", Confidence: "high",
+			Detail: []string{"server (through hop 0): TCP ok, TLS with its SNI reset", "benign SNI: ok"}, Addr: "203.0.113.7:443"},
+		khistory.Record{Time: now.Add(-7 * time.Minute), Kind: khistory.Event, Series: hop1, What: "failover"},
+		khistory.Record{Time: now.Add(-5 * time.Minute), Kind: khistory.Event, Series: hop1, What: "clear", Cause: "dpi-sni-filter", Detail: []string{"probe ok"}},
+	)
+	m := start(f)
+	keys(m, "6")
+	// The sample fetch the load started (the test driver stops at it).
+	m.hv.around = map[string]*around{}
+	drive(m, m.hv.fetchAround(m))
+	v := m.View()
+	for _, want := range []string{"faults(24h)[1/2]", "dpi-sni-filter", "3m", "link-down", "1m",
+		"path layer", "TLS naming the server's SNI is blocked", "203.0.113.7:443", "TLS with its SNI reset", "benign SNI: ok",
+		"cleared after 3m: probe ok", "probes", "ok 26 · fail 6", "dead", "▲ fault · △ clear", "failover"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("health lacks %q:\n%s", want, v)
+		}
+	}
+	keys(m, "down")
+	if v := m.View(); !strings.Contains(v, "held 1m, recovered: local read ok") || !strings.Contains(v, "gw rtt") {
+		t.Errorf("the hold's detail:\n%s", v)
+	}
+	keys(m, "/")
+	typeText(m, "sni")
+	keys(m, "enter")
+	if v := m.View(); !strings.Contains(v, "faults(24h)[1/1] </sni>") || strings.Contains(v, "link-down (local layer)") {
+		t.Errorf("filter:\n%s", v)
+	}
+	keys(m, "esc", "a")
+	if v := m.View(); !strings.Contains(v, "events(24h)[3/5]") {
+		t.Errorf("every event:\n%s", v)
+	}
+	keys(m, "[")
+	if v := m.View(); !strings.Contains(v, "events(6h)") {
+		t.Errorf("span:\n%s", v)
+	}
+	keys(m, "D", "y")
+	if len(f.diagnosed) != 1 || f.diagnosed[0] != "main/-1" {
+		t.Fatalf("diagnosed %v", f.diagnosed)
+	}
+	// A narrow terminal stacks the detail under the list.
+	m.Update(tea.WindowSizeMsg{Width: 90, Height: 40})
+	if v := m.View(); !strings.Contains(v, " detail") {
+		t.Errorf("stacked detail:\n%s", v)
+	}
+}
+
+// "?" shows the tab's keys, ":" jumps to a tab by name, and Overview's
+// enter opens the hop's pool at its link.
+func TestHelpCommandAndDrill(t *testing.T) {
+	f := newFake()
+	m := start(f)
+	keys(m, "?")
+	if v := m.View(); !strings.Contains(v, "help(overview)") || !strings.Contains(v, "<D>") || !strings.Contains(v, "fail over") {
+		t.Errorf("help:\n%s", v)
+	}
+	keys(m, "x")
+	if m.help {
+		t.Fatal("help stayed open")
+	}
+	keys(m, ":")
+	typeText(m, "hl")
+	keys(m, "enter")
+	if m.tab != tabHealth {
+		t.Fatalf("tab %d after :hl", m.tab)
+	}
+	keys(m, ":")
+	typeText(m, "nope")
+	keys(m, "enter")
+	if m.tab != tabHealth || !m.msgErr {
+		t.Fatalf("unknown command: tab %d msg %q", m.tab, m.msg)
+	}
+	keys(m, "1", "right", "enter")
+	if m.tab != tabPools || m.pv.pool != 1 || m.pv.shown[m.pv.tbl.cur].Name != "x2" {
+		t.Fatalf("drill: tab %d pool %d cur %d", m.tab, m.pv.pool, m.pv.tbl.cur)
+	}
+	if v := m.View(); !strings.Contains(v, "pools(exit)[2/2]") {
+		t.Errorf("pools title:\n%s", v)
+	}
+	keys(m, "/")
+	typeText(m, "x1")
+	keys(m, "enter")
+	if v := m.View(); !strings.Contains(v, "pools(exit)[1/1] </x1>") || strings.Contains(v, " x2 ") {
+		t.Errorf("pools filter:\n%s", v)
+	}
+	keys(m, "enter")
+	if m.prompt == nil || !strings.Contains(m.prompt.text, `"x1"`) {
+		t.Fatalf("filtered pick: %+v", m.prompt)
 	}
 }

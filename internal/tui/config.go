@@ -275,7 +275,7 @@ func (c *configEditor) update(m *Model, msg tea.Msg) tea.Cmd {
 		c.writing = false
 		switch {
 		case control.IsCode(msg.err, 409):
-			m.note("the config file changed on disk since it was read: u reloads it (dropping these edits), E edits by hand", true)
+			m.note("the config file changed on disk since it was read: r reloads it (dropping these edits), E edits by hand", true)
 		case msg.err != nil:
 			m.note("write config: "+describeErr(msg.err), true)
 		default:
@@ -307,25 +307,43 @@ func (c *configEditor) update(m *Model, msg tea.Msg) tea.Cmd {
 	return nil
 }
 
-func (c *configEditor) hints() string {
+func (c *configEditor) bindings() []binding {
 	switch {
 	case c.form != nil:
-		return "enter save · tab next field · esc cancel"
+		return []binding{{"enter", "save"}, {"tab", "next field"}, {"esc", "cancel"}}
 	case c.diff != nil:
-		return "y write · ↑/↓ scroll · esc back"
+		return []binding{{"y", "write"}, {"↑/↓", "scroll"}, {"esc", "back"}}
+	case !c.loaded:
+		return []binding{{"r", "retry"}}
 	case c.raw != "":
-		return "E edit as text · u reload from the daemon"
+		return []binding{{"E", "edit as text"}, {"r", "reload from the daemon"}}
 	}
-	h := "←/→ section · ↑/↓ select · a add · e edit · d delete"
+	bs := []binding{{"←/→", "section"}, {"↑/↓", "select"}, {"a", "add"}, {"enter/e", "edit"}, {"d", "delete"}}
 	switch c.pane {
 	case panePools:
 		if len(c.pools) == 0 {
-			h += " · c create pools"
+			bs = append(bs, binding{"c", "create pools"})
 		}
 	case paneListeners:
-		h += " · t on/off"
+		bs = append(bs, binding{"t", "on/off"})
 	}
-	return h + " · w write · E $EDITOR · u reload"
+	return append(bs, binding{"w", "review & write"}, binding{"E", "$EDITOR"}, binding{"r", "reload"})
+}
+
+func (c *configEditor) title() string {
+	t := "config"
+	switch {
+	case c.diff != nil:
+		t = "config(diff)"
+	case c.form != nil:
+		t = "config(" + strings.ToLower(c.form.title) + ")"
+	case c.loaded && c.raw == "":
+		t = fmt.Sprintf("config(%s)[%d]", strings.ToLower(paneNames[c.pane]), c.size(c.pane))
+	}
+	if c.dirty {
+		t += "*"
+	}
+	return t
 }
 
 func (c *configEditor) key(m *Model, k tea.KeyMsg) tea.Cmd {
@@ -337,7 +355,7 @@ func (c *configEditor) key(m *Model, k tea.KeyMsg) tea.Cmd {
 		return cmd
 	}
 	if !c.loaded {
-		if k.String() == "u" {
+		if k.String() == "u" || k.String() == "r" {
 			return c.load(m)
 		}
 		return nil
@@ -346,7 +364,7 @@ func (c *configEditor) key(m *Model, k tea.KeyMsg) tea.Cmd {
 		return c.diffKey(m, k)
 	}
 	switch k.String() {
-	case "u":
+	case "u", "r":
 		if c.dirty {
 			m.prompt = &prompt{text: "drop these edits and reload the config? [y/N]", keys: map[string]tea.Cmd{"y": c.load(m)}}
 			return nil
@@ -882,11 +900,11 @@ func (c *configEditor) toPools(m *Model) {
 func (c *configEditor) view(m *Model) string {
 	switch {
 	case c.loadErr != nil:
-		return errStyle.Render("\n  "+describeErr(c.loadErr)) + dimStyle.Render("\n\n  u retries")
+		return errStyle.Render("\n  "+describeErr(c.loadErr)) + dimStyle.Render("\n\n  r retries")
 	case !c.loaded:
 		return dimStyle.Render("\n  loading the config…")
 	case c.form != nil:
-		return c.form.view(m.width)
+		return c.form.view(m.innerW())
 	case c.diff != nil:
 		return c.diffView(m)
 	}
@@ -902,7 +920,7 @@ func (c *configEditor) view(m *Model) string {
 	}
 	fmt.Fprintf(&b, " %s  %s\n", dimStyle.Render(c.doc.Path), state)
 	if c.raw != "" {
-		b.WriteString("\n  " + warnStyle.Render("the config was edited as text and does not parse; E edits it again, u drops it") + "\n")
+		b.WriteString("\n  " + warnStyle.Render("the config was edited as text and does not parse; E edits it again, r drops it") + "\n")
 		return b.String()
 	}
 	var tabs []string
@@ -986,12 +1004,12 @@ func (c *configEditor) view(m *Model) string {
 	if len(rows) == 0 {
 		b.WriteString(dimStyle.Render("  (empty) a adds one") + "\n")
 	}
-	avail := max(m.bodyHeight()-4, 1)
+	avail := max(m.innerH()-4, 1)
 	top := max(c.cur[c.pane]-avail+1, 0)
 	for i := top; i < len(rows) && i < top+avail; i++ {
 		row := "  " + rows[i]
 		if i == c.cur[c.pane] {
-			row = selStyle.Render(pad(row, m.width-2))
+			row = selStyle.Render(pad(row, m.innerW()))
 		}
 		b.WriteString(row + "\n")
 	}
@@ -1306,7 +1324,7 @@ func (c *configEditor) listenerForm(title string, i int, typ string) {
 func (c *configEditor) diffView(m *Model) string {
 	var b strings.Builder
 	b.WriteString(" " + titleStyle.Render("write these changes to "+c.doc.Path+"?") + "\n\n")
-	rows := max(m.bodyHeight()-2, 1)
+	rows := max(m.innerH()-2, 1)
 	for _, l := range c.diff[c.diffOff:min(c.diffOff+rows, len(c.diff))] {
 		switch {
 		case strings.HasPrefix(l, "+ "):

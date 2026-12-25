@@ -22,7 +22,32 @@ var (
 	addStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
 	delStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
 	boxStyle       = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(0, 1)
+	frameStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Faint(true)
+	frameTitle     = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Bold(true)
+	keyStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Bold(true)
 )
+
+// frame draws body in a w×h rounded border with title in its top edge, the
+// way every tab is shown.
+func frame(title, body string, w, h int) string {
+	iw, ih := max(w-2, 1), max(h-2, 1)
+	if title != "" {
+		title = truncate(" "+title+" ", iw-1)
+	}
+	tw := ansi.StringWidth(title)
+	var b strings.Builder
+	b.WriteString(frameStyle.Render("╭─") + frameTitle.Render(title) + frameStyle.Render(strings.Repeat("─", max(iw-1-tw, 0))+"╮") + "\n")
+	for _, l := range strings.Split(fit(body, iw, ih), "\n") {
+		b.WriteString(frameStyle.Render("│") + l + strings.Repeat(" ", max(iw-ansi.StringWidth(l), 0)) + frameStyle.Render("│") + "\n")
+	}
+	b.WriteString(frameStyle.Render("╰" + strings.Repeat("─", iw) + "╯"))
+	return b.String()
+}
+
+// wrap word-wraps s (which may carry styles) to w cells.
+func wrap(s string, w int) []string {
+	return strings.Split(ansi.Wrap(s, max(w, 10), ""), "\n")
+}
 
 // truncate cuts s (which may carry styles) to w cells.
 func truncate(s string, w int) string {

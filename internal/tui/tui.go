@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 
 	"kudzu/internal/control"
@@ -28,6 +29,7 @@ type API interface {
 	Config(ctx context.Context) (*control.ConfigDoc, error)
 	PutConfig(ctx context.Context, content, baseHash string) (control.ActionResult, error)
 	History(ctx context.Context, q control.HistoryQuery) ([]khistory.Record, error)
+	Diagnose(ctx context.Context, chain string, hop int) (*control.DiagnoseResult, error)
 }
 
 // Run shows the TUI until the user quits.
@@ -40,6 +42,9 @@ const (
 	statusEvery = time.Second
 	logsEvery   = 500 * time.Millisecond
 	callTimeout = 15 * time.Second
+	// diagnoseTimeout bounds an on-demand diagnosis, which probes and
+	// checks before it answers.
+	diagnoseTimeout = 2 * time.Minute
 	// history is how many status samples the rate sparklines span.
 	history = 60
 )
@@ -114,9 +119,14 @@ type Model struct {
 	pv     poolsView
 	cfg    configEditor
 	hv     healthView
+	lv     leasesView
 	msg    string // footer: last action's outcome
 	msgErr bool
 	prompt *prompt
+	// help is the "?" overlay; cmd the ":" command bar while cmdOpen.
+	help    bool
+	cmdOpen bool
+	cmd     textinput.Model
 }
 
 // rates are bytes per second from the last two status samples; hop rates
@@ -163,6 +173,10 @@ func New(api API) *Model {
 	m := &Model{api: api, width: 100, height: 30}
 	m.logs = newLogView()
 	m.cfg = newConfigEditor()
+	m.pv = newPoolsView()
+	m.lv = leasesView{filter: newFilterBox()}
+	m.hv = newHealthView()
+	m.cmd = newCommandInput()
 	return m
 }
 
@@ -206,6 +220,25 @@ func (m *Model) action(what string, f func(context.Context) (control.ActionResul
 	return func() tea.Msg {
 		res, err := call(f)
 		return actionMsg{what: what, res: res, err: err}
+	}
+}
+
+// diagnose diagnoses a chain (hop < 0: all of it) now and reports the
+// verdict in the footer.
+func (m *Model) diagnose(chain string, hop int) tea.Cmd {
+	api := m.api
+	what := "diagnose " + chain
+	if hop >= 0 {
+		what = fmt.Sprintf("diagnose %s hop %d", chain, hop)
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), diagnoseTimeout)
+		defer cancel()
+		r, err := api.Diagnose(ctx, chain, hop)
+		if err != nil {
+			return actionMsg{what: what, err: err}
+		}
+		return actionMsg{what: what, res: control.ActionResult{Note: control.FaultLine(&r.Fault)}}
 	}
 }
 
@@ -263,7 +296,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.note(text, false)
 		}
-		return m, tea.Batch(m.fetchStatus(), m.fetchPools())
+		cmds := []tea.Cmd{m.fetchStatus(), m.fetchPools()}
+		if m.tab == tabHealth {
+			m.hv.gen++
+			cmds = append(cmds, m.fetchHistory())
+		}
+		return m, tea.Batch(cmds...)
 
 	case editDone:
 		msg.do()
@@ -272,7 +310,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case configMsg, putMsg, editorDoneMsg:
 		return m, m.cfg.update(m, msg)
 
-	case historyMsg, historyTick:
+	case historyMsg, historyTick, aroundMsg:
 		return m, m.hv.update(m, msg)
 
 	case tea.KeyMsg:
@@ -325,6 +363,7 @@ func (m *Model) onStatus(msg statusMsg) {
 	}
 	m.prev, m.prevAt, m.status = s, msg.at, s
 	m.ov.clamp(len(hopsOf(s)))
+	m.hv.refresh(m)
 }
 
 func push(h []float64, v float64) []float64 {
@@ -348,17 +387,27 @@ func (m *Model) onKey(k tea.KeyMsg) tea.Cmd {
 		m.note("cancelled", false)
 		return nil
 	}
+	if m.help {
+		m.help = false
+		return nil
+	}
+	if m.cmdOpen {
+		return m.commandKey(k)
+	}
 	// A focused input takes every key.
 	if m.typing() {
 		return m.tabKey(k)
 	}
 	switch key {
 	case "q":
-		if m.tab == tabConfig && m.cfg.dirty {
-			m.prompt = &prompt{text: "discard unwritten config edits and quit? [y/N]", keys: map[string]tea.Cmd{"y": tea.Quit}}
-			return nil
-		}
-		return tea.Quit
+		return m.quit()
+	case "?":
+		m.help = true
+		return nil
+	case ":":
+		m.cmdOpen = true
+		m.cmd.SetValue("")
+		return m.cmd.Focus()
 	case "tab":
 		return m.setTab((m.tab + 1) % numTabs)
 	case "shift+tab":
@@ -369,12 +418,27 @@ func (m *Model) onKey(k tea.KeyMsg) tea.Cmd {
 	return m.tabKey(k)
 }
 
+// quit quits, asking first when config edits would be lost.
+func (m *Model) quit() tea.Cmd {
+	if m.cfg.dirty {
+		m.prompt = &prompt{text: "discard unwritten config edits and quit? [y/N]", keys: map[string]tea.Cmd{"y": tea.Quit}}
+		return nil
+	}
+	return tea.Quit
+}
+
 func (m *Model) typing() bool {
 	switch m.tab {
+	case tabPools:
+		return m.pv.filter.active
 	case tabLogs:
-		return m.logs.searching
+		return m.logs.filter.active
+	case tabLeases:
+		return m.lv.filter.active
 	case tabConfig:
 		return m.cfg.form != nil
+	case tabHealth:
+		return m.hv.filter.active
 	}
 	return false
 }
@@ -403,7 +467,9 @@ func (m *Model) tabKey(k tea.KeyMsg) tea.Cmd {
 	case tabPools:
 		return m.pv.key(m, k)
 	case tabLogs:
-		return m.logs.key(k, m.bodyHeight())
+		return m.logs.key(k, m.innerH())
+	case tabLeases:
+		return m.lv.key(m, k)
 	case tabConfig:
 		return m.cfg.key(m, k)
 	case tabHealth:
@@ -412,9 +478,33 @@ func (m *Model) tabKey(k tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
-// bodyHeight is the rows between the header and the footer.
+// bodyHeight is the rows between the header and the footer: the tab's
+// frame.
 func (m *Model) bodyHeight() int {
 	return max(m.height-4, 3)
+}
+
+// innerW and innerH are the cells inside the tab's frame.
+func (m *Model) innerW() int { return max(m.width-2, 10) }
+func (m *Model) innerH() int { return max(m.bodyHeight()-2, 1) }
+
+// bindings are the current tab's keys, as things stand in it.
+func (m *Model) bindings() []binding {
+	switch m.tab {
+	case tabOverview:
+		return m.ov.bindings()
+	case tabPools:
+		return m.pv.bindings()
+	case tabLogs:
+		return m.logs.bindings()
+	case tabLeases:
+		return m.lv.bindings()
+	case tabConfig:
+		return m.cfg.bindings()
+	case tabHealth:
+		return m.hv.bindings()
+	}
+	return nil
 }
 
 func (m *Model) View() string {
@@ -423,22 +513,24 @@ func (m *Model) View() string {
 	b.WriteString("\n")
 	b.WriteString(m.tabBar())
 	b.WriteString("\n")
-	var body string
-	switch m.tab {
-	case tabOverview:
-		body = m.ov.view(m)
-	case tabPools:
-		body = m.pv.view(m)
-	case tabLogs:
-		body = m.logs.view(m.width, m.bodyHeight())
-	case tabLeases:
-		body = leasesView(m)
-	case tabConfig:
-		body = m.cfg.view(m)
-	case tabHealth:
-		body = m.hv.view(m)
+	var title, body string
+	switch {
+	case m.help:
+		title, body = "help("+strings.ToLower(tabNames[m.tab])+")", m.helpView(m.innerW(), m.innerH())
+	case m.tab == tabOverview:
+		title, body = m.ov.title(m), m.ov.view(m)
+	case m.tab == tabPools:
+		title, body = m.pv.title(m), m.pv.view(m)
+	case m.tab == tabLogs:
+		title, body = m.logs.title(), m.logs.view(m.innerW(), m.innerH())
+	case m.tab == tabLeases:
+		title, body = m.lv.title(m), m.lv.view(m)
+	case m.tab == tabConfig:
+		title, body = m.cfg.title(), m.cfg.view(m)
+	case m.tab == tabHealth:
+		title, body = m.hv.title(m), m.hv.view(m)
 	}
-	b.WriteString(fit(body, m.width, m.bodyHeight()))
+	b.WriteString(frame(title, body, m.width, m.bodyHeight()))
 	b.WriteString("\n")
 	b.WriteString(m.footer())
 	return b.String()
@@ -513,35 +605,22 @@ func (m *Model) tabBar() string {
 
 func (m *Model) footer() string {
 	if m.prompt != nil {
-		return warnStyle.Render(" " + m.prompt.text)
+		return "\n" + warnStyle.Render(truncate(" "+m.prompt.text, m.width))
 	}
-	msg := ""
+	msg := "\n"
 	if m.msg != "" {
 		st := okStyle
 		if m.msgErr {
 			st = errStyle
 		}
-		msg = st.Render(" "+m.msg) + "\n"
-	} else {
-		msg = "\n"
+		msg = st.Render(truncate(" "+m.msg, m.width)) + "\n"
 	}
-	var hints string
-	switch m.tab {
-	case tabOverview:
-		hints = "←/→ hop · f fail over · R restart · r refresh pool · a refresh all"
-	case tabPools:
-		hints = "↑/↓ link · ←/→ pool · enter use link · r refresh pool"
-	case tabLogs:
-		hints = m.logs.hints()
-	case tabLeases:
-		hints = ""
-	case tabConfig:
-		hints = m.cfg.hints()
-	case tabHealth:
-		hints = "r reload history"
+	if m.cmdOpen {
+		return msg + " " + m.cmd.View()
 	}
-	if !m.typing() {
-		hints = strings.TrimPrefix(hints+" · tab/1-6 switch · q quit", " · ")
+	bs := m.bindings()
+	if !m.typing() && !m.help {
+		bs = append(bs, binding{"?", "help"}, binding{":", "command"}, binding{"q", "quit"})
 	}
-	return msg + hintStyle.Render(truncate(" "+hints, m.width))
+	return msg + truncate(" "+renderBindings(bs), m.width)
 }
