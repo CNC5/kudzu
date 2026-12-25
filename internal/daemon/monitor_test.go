@@ -103,9 +103,9 @@ func failoverReq(d *Daemon) (failReq, bool) {
 	}
 }
 
-// A stall is confirmed by the flows' cut-off pattern without probing, else
-// by a probe that fails; an answering route or a passive profile with
-// ordinary flows fails nothing over.
+// When probes may run, a probe through the route decides a stall, whatever
+// the flows look like; without probes the flows' cut-off pattern confirms it
+// and ordinary flows fail nothing over.
 func TestConfirmStall(t *testing.T) {
 	d, _ := chainDaemon(t, map[string][]string{"p": {"a", "b"}}, "p")
 	ctx := context.Background()
@@ -127,11 +127,11 @@ func TestConfirmStall(t *testing.T) {
 	}
 
 	d.confirmStall(ctx, cr, f, cutoff)
-	if got, ok := failoverReq(d); !ok || got.trigger != "stall" || len(probed) != 0 {
-		t.Fatalf("cut-off flows: %+v %v, probed %v", got, ok, probed)
+	if _, ok := failoverReq(d); ok || strings.Join(probed, ",") != "main/exit" {
+		t.Fatalf("cut-off flows on an answering route failed over (probed %v)", probed)
 	}
 	d.confirmStall(ctx, cr, f, ordinary)
-	if _, ok := failoverReq(d); ok || strings.Join(probed, ",") != "main/exit" {
+	if _, ok := failoverReq(d); ok || strings.Join(probed, ",") != "main/exit,main/exit" {
 		t.Fatalf("answering route failed over (probed %v)", probed)
 	}
 	result = diag.ProbeResult{Stage: diag.StageBody, Outcome: diag.Timeout, Body: 15 << 10, At: now}
@@ -149,5 +149,40 @@ func TestConfirmStall(t *testing.T) {
 	d.confirmStall(ctx, cr, f, ordinary)
 	if _, ok := failoverReq(d); ok || len(probed) != 0 {
 		t.Fatalf("passive profile probed (%v) or failed over", probed)
+	}
+	d.confirmStall(ctx, cr, f, cutoff)
+	if got, ok := failoverReq(d); !ok || got.trigger != "stall" || len(probed) != 0 {
+		t.Fatalf("passive cut-off flows: %+v %v, probed %v", got, ok, probed)
+	}
+}
+
+// A streamed answer waiting for its next tokens, beside an app's idle
+// keep-alives of similar sizes, matches the cut-off pattern (as in a user's
+// report, where it failed over every 90s and cut the stream); a probe that
+// answers keeps the link.
+func TestConfirmStallStreamPause(t *testing.T) {
+	d, _ := chainDaemon(t, map[string][]string{"p": {"a", "b"}}, "p")
+	ctx := context.Background()
+	d.start(ctx)
+	cr := d.main()
+	now := time.Now()
+	flows := []router.Flow{
+		{End: now.Add(-60 * time.Second), Up: 2005, Down: 8635, Idle: 75 * time.Second, Dur: 76 * time.Second},
+		{End: now.Add(-50 * time.Second), Up: 2645, Down: 8153, Idle: 4 * time.Second, Dur: 5 * time.Second},
+		{End: now.Add(-10 * time.Second), Up: 2189, Down: 10057, Idle: 91 * time.Second, Dur: 92 * time.Second},
+		{End: now, Open: true, Up: 2189, Down: 10057, Idle: 5200 * time.Millisecond, Dur: 6 * time.Second},
+		{End: now, Open: true, Up: 9834, Down: 11212, Unanswered: 1027, Idle: 6800 * time.Millisecond, Dur: 80 * time.Second},
+	}
+	if !diag.VolumeCutoff(flows, nil) {
+		t.Fatal("the stream and keep-alives no longer match the cut-off pattern; this test guards confirmStall against it")
+	}
+	probed := 0
+	d.stallProbe = func(context.Context, string) diag.ProbeResult {
+		probed++
+		return diag.ProbeResult{At: now, OK: true, Stage: diag.StageDone, Body: 128 << 10}
+	}
+	d.confirmStall(ctx, cr, failReq{chain: "main", upTo: -1, trigger: "stall"}, flows)
+	if _, ok := failoverReq(d); ok || probed != 1 {
+		t.Fatalf("a pausing stream failed over (probed %d)", probed)
 	}
 }

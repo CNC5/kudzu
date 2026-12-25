@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"kudzu/internal/config"
 	"kudzu/internal/cores"
@@ -181,6 +182,26 @@ func TestFailHopWrapsAndRefreshes(t *testing.T) {
 	}
 	if name := <-d.refreshCh; name != "p" {
 		t.Fatalf("refresh %q", name)
+	}
+}
+
+// Wrapping again soon after does not refetch the pool again.
+func TestFailHopWrapRefreshRateLimited(t *testing.T) {
+	d, _ := chainDaemon(t, map[string][]string{"p": {"a", "b"}}, "p")
+	ctx := context.Background()
+	d.start(ctx)
+	for i := 0; i < 4; i++ {
+		d.failHop(ctx, d.main(), 0, failWhy{})
+	}
+	if n := len(d.refreshCh); n != 1 {
+		t.Fatalf("%d refreshes queued after two wraps, want 1", n)
+	}
+	<-d.refreshCh
+	d.pools["p"].exhaustRefresh = time.Now().Add(-exhaustRefreshEvery - time.Minute)
+	d.failHop(ctx, d.main(), 0, failWhy{})
+	d.failHop(ctx, d.main(), 0, failWhy{})
+	if n := len(d.refreshCh); n != 1 {
+		t.Fatalf("%d refreshes queued after the limit passed, want 1", n)
 	}
 }
 

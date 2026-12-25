@@ -413,28 +413,31 @@ func quietTransfer(flows []router.Flow, silence time.Duration) bool {
 }
 
 // confirmStall checks a stall before failing over, since an idle keep-alive
-// looks the same: flows that froze like a volume cut-off confirm it, else
-// (when probes may run) a deep probe through the route that fails does. Runs
-// off the main loop.
+// or a streamed answer that pauses looks the same. When probes may run, a
+// deep probe through the route decides: idle keep-alives of similar sizes and
+// a waiting stream match the cut-off pattern too. Without probes, flows that
+// froze like a volume cut-off confirm it, which cannot tell a pause from a
+// cut-off. Runs off the main loop.
 func (d *Daemon) confirmStall(ctx context.Context, cr *chainRun, f failReq, flows []router.Flow) {
-	if diag.VolumeCutoff(flows, cr.probes.since(cr.pathSince(f.upTo))) {
-		slog.Warn("stall confirmed by the flows' cut-off pattern, triggering failover", "chain", f.chain, "route", f.target())
-		d.triggerFailover(f)
-		return
-	}
+	cutoff := diag.VolumeCutoff(flows, cr.probes.since(cr.pathSince(f.upTo)))
 	c := d.config()
 	if !c.Probe.IsEnabled() || !c.Diagnostics.Visibility.Probes() {
-		slog.Debug("stall not confirmed: flows look ordinary and probes are off", "chain", f.chain, "route", f.target())
+		if !cutoff {
+			slog.Debug("stall not confirmed: flows look ordinary and probes are off", "chain", f.chain, "route", f.target())
+			return
+		}
+		slog.Warn("stall confirmed by the flows' cut-off pattern, triggering failover", "chain", f.chain, "route", f.target())
+		d.triggerFailover(f)
 		return
 	}
 	r := d.stallProbe(ctx, f.target())
 	cr.probes.add(r)
 	if r.OK {
-		slog.Debug("stall not confirmed: the route answers a probe", "chain", f.chain, "route", f.target())
+		slog.Debug("stall not confirmed: the route answers a probe", "chain", f.chain, "route", f.target(), "cutoffPattern", cutoff)
 		return
 	}
 	slog.Warn("stall confirmed by a probe, triggering failover", "chain", f.chain, "route", f.target(),
-		"stage", r.Stage, "outcome", r.Outcome, "body", r.Body)
+		"stage", r.Stage, "outcome", r.Outcome, "body", r.Body, "cutoffPattern", cutoff)
 	d.triggerFailover(f)
 }
 

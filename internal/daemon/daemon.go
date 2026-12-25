@@ -513,8 +513,9 @@ func (st *routeState) step(up, down, ok, dead int64, window int) monitorAction {
 //   - Stall: a transfer was moving (stallBusy bytes of downlink), then the
 //     route went silent both ways for stallDetectionWindow polls (~100ms
 //     each) with the transfer's flows still open. An idle keep-alive looks
-//     the same, so the stall is confirmed first (confirmStall): by the
-//     flows' volume cut-off pattern, else by a probe through the route.
+//     the same, as does a streamed answer that pauses, so the stall is
+//     confirmed first (confirmStall): by a probe through the route when
+//     probes may run, else by the flows' volume cut-off pattern.
 //
 //   - RST/freeze: the target has uplink bytes going out but zero downlink (no
 //     response) for rstThreshold consecutive polls. This distinguishes the

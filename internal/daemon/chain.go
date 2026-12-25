@@ -30,6 +30,10 @@ const (
 	// restart it on the same link with backoff.
 	deathLimit  = 3
 	deathWindow = time.Minute
+	// exhaustRefreshEvery is how often wrapping past a pool's last link
+	// refetches it: a small pool failing over back and forth would
+	// otherwise refetch its subscription on every other failover.
+	exhaustRefreshEvery = 10 * time.Minute
 )
 
 // hopUnit is a running core unit as the chain uses it (coreunit.Unit; a fake
@@ -53,6 +57,9 @@ type pool struct {
 	cfg   config.PoolConfig
 	sub   *subscription.Manager
 	cands []candidate
+	// exhaustRefresh is when a failover past the last link last asked for
+	// a refresh (main loop).
+	exhaustRefresh time.Time
 }
 
 // chainRun is one named chain: the pool of each hop, the hops running it,
@@ -530,7 +537,7 @@ type failWhy struct {
 }
 
 // failHop moves hop i to the next link of its pool; past the last one it
-// wraps and refreshes the pool.
+// wraps and refreshes the pool (at most every exhaustRefreshEvery).
 func (d *Daemon) failHop(ctx context.Context, cr *chainRun, i int, why failWhy) {
 	if i >= len(cr.hops) {
 		return
@@ -539,11 +546,16 @@ func (d *Daemon) failHop(ctx context.Context, cr *chainRun, i int, why failWhy) 
 	sw := d.beginSwitch(cr, i)
 	h.idx++
 	exhausted := false
-	if n := len(d.pools[h.pool].cands); n == 0 || h.idx >= n {
-		slog.Warn("pool exhausted, refreshing its subscriptions", "chain", cr.name, "hop", i, "pool", h.pool)
+	if p := d.pools[h.pool]; len(p.cands) == 0 || h.idx >= len(p.cands) {
 		h.idx = 0
 		exhausted = true
-		d.requestRefresh(h.pool)
+		if time.Since(p.exhaustRefresh) >= exhaustRefreshEvery {
+			slog.Warn("pool exhausted, refreshing its subscriptions", "chain", cr.name, "hop", i, "pool", h.pool)
+			p.exhaustRefresh = time.Now()
+			d.requestRefresh(h.pool)
+		} else {
+			slog.Debug("pool exhausted, refreshed recently; wrapping", "chain", cr.name, "hop", i, "pool", h.pool)
+		}
 	}
 	d.replaceHop(ctx, cr, i, true)
 	attrs := map[string]string{}
