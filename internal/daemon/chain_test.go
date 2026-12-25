@@ -132,7 +132,7 @@ func TestFailHopReplacesOnlyThatHop(t *testing.T) {
 	d, _ := chainDaemon(t, map[string][]string{"entry": {"e1", "e2"}, "exit": {"x1", "x2"}}, "entry", "exit")
 	d.start(context.Background())
 	exit := d.main().hops[1].unit
-	d.failHop(context.Background(), d.main(), 0)
+	d.failHop(context.Background(), d.main(), 0, failWhy{})
 	if got := strings.Join(d.running(), ","); got != "e2,x1" {
 		t.Fatalf("running %s", got)
 	}
@@ -174,8 +174,8 @@ func TestPoolExhaustedFailsClosedAndRefreshes(t *testing.T) {
 func TestFailHopWrapsAndRefreshes(t *testing.T) {
 	d, _ := chainDaemon(t, map[string][]string{"p": {"a", "b"}}, "p")
 	d.start(context.Background())
-	d.failHop(context.Background(), d.main(), 0)
-	d.failHop(context.Background(), d.main(), 0)
+	d.failHop(context.Background(), d.main(), 0, failWhy{})
+	d.failHop(context.Background(), d.main(), 0, failWhy{})
 	if got := strings.Join(d.running(), ","); got != "a" {
 		t.Fatalf("running %s", got)
 	}
@@ -217,6 +217,7 @@ func TestRepeatedDeathsFailOver(t *testing.T) {
 	d, _ := chainDaemon(t, map[string][]string{"p": {"a", "b"}}, "p")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	events := recordedEvents(t, d, "exits", "backoff", "cause", "trigger", "to")
 	d.start(ctx)
 	for i := 0; i < deathLimit-1; i++ {
 		d.onDeath(ctx, hopDeath{hopRef: hopRef{"main", 0}, unit: d.main().hops[0].unit})
@@ -228,9 +229,14 @@ func TestRepeatedDeathsFailOver(t *testing.T) {
 	if got := strings.Join(d.running(), ","); got != "b" {
 		t.Fatalf("after %d deaths running %s", deathLimit, got)
 	}
+	// Each exit is recorded, then the diagnosis and the failover it caused.
+	want := "unit-exit:exits=1,backoff=1s unit-exit:exits=2,backoff=2s unit-exit:exits=3 fault:trigger=unit-exits failover:cause=core-crash,trigger=unit-exits,to=b"
+	if got := strings.Join(events(), " "); got != want {
+		t.Errorf("events %s\nwant   %s", got, want)
+	}
 	// A retired unit's exit is not a death.
 	old := d.main().hops[0].unit
-	d.failHop(ctx, d.main(), 0)
+	d.failHop(ctx, d.main(), 0, failWhy{})
 	d.onDeath(ctx, hopDeath{hopRef: hopRef{"main", 0}, unit: old})
 	if len(d.main().hops[0].deaths) != 0 {
 		t.Fatal("retired unit counted as a death")
@@ -274,7 +280,7 @@ func TestChainsRunApart(t *testing.T) {
 		t.Fatalf("running %s", got)
 	}
 	short := d.chains["short"].hops[0].unit
-	d.failHop(ctx, d.main(), 1)
+	d.failHop(ctx, d.main(), 1, failWhy{})
 	if d.chains["short"].hops[0].unit != short {
 		t.Fatal("failing main over touched short")
 	}

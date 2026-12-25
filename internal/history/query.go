@@ -114,13 +114,13 @@ func (s *Store) Query(q Query) ([]Record, QueryStats, error) {
 				}
 				defer seg.Close()
 			}
-			payload, err := readFrame(seg, e)
+			payload, version, err := readFrame(seg, e)
 			if err != nil {
 				// A reader racing the writer's tail, or damage: what
 				// follows in this segment is not trusted.
 				break
 			}
-			recs, err := decodeBlock(payload, s.seriesOf)
+			recs, err := decodeBlock(payload, version, s.seriesOf)
 			if err != nil {
 				break
 			}

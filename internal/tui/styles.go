@@ -19,12 +19,16 @@ var (
 	selStyle       = lipgloss.NewStyle().Reverse(true)
 	tabStyle       = lipgloss.NewStyle().Faint(true)
 	activeTabStyle = lipgloss.NewStyle().Bold(true).Reverse(true)
-	addStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
-	delStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
-	boxStyle       = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(0, 1)
-	frameStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Faint(true)
-	frameTitle     = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Bold(true)
-	keyStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Bold(true)
+	// openTabStyle is the shown tab while focus is inside it.
+	openTabStyle = lipgloss.NewStyle().Bold(true).Underline(true)
+	// curStyle marks a selection whose level does not have the focus.
+	curStyle   = lipgloss.NewStyle().Underline(true)
+	addStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
+	delStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
+	boxStyle   = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(0, 1)
+	frameStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Faint(true)
+	frameTitle = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Bold(true)
+	keyStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("39")).Bold(true)
 )
 
 // frame draws body in a w×h rounded border with title in its top edge, the

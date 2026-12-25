@@ -19,7 +19,39 @@ func sample(t time.Time, chain string, hop int, up int64) Record {
 
 func event(t time.Time, cause string) Record {
 	return Record{Time: t, Kind: Event, Series: Series{Chain: "main", Hop: 0, Pool: "p", Link: "lmain"},
-		What: "fault", Cause: cause, Confidence: "high", Detail: []string{"server (direct): TCP ok", "trigger: rst"}, Addr: "203.0.113.9:443"}
+		What: "fault", Cause: cause, Confidence: "high", Detail: []string{"server (direct): TCP ok", "trigger: rst"}, Addr: "203.0.113.9:443",
+		Attrs: map[string]string{"trigger": "rst", "hops": "2", "evidence": `{"flows":[{"up":512}]}`}}
+}
+
+// Blocks written before attrs (version 1) still read, without them; a
+// version 2 block keeps them.
+func TestBlockVersions(t *testing.T) {
+	recs := []Record{sample(t0, "main", 0, 10), event(t0.Add(time.Second), "auth")}
+	ids := []uint32{0, 0}
+	series := func(uint32) Series { return recs[1].Series }
+	for _, v := range []int{1, 2} {
+		payload, err := encodeBlock(recs, ids, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := decodeBlock(payload, v, series)
+		if err != nil {
+			t.Fatalf("version %d: %v", v, err)
+		}
+		e := got[1]
+		if e.Cause != "auth" || len(e.Detail) != 2 || e.Addr == "" {
+			t.Fatalf("version %d event: %+v", v, e)
+		}
+		switch {
+		case v == 1 && e.Attrs != nil:
+			t.Errorf("version 1 decoded attrs %v", e.Attrs)
+		case v == 2 && !reflect.DeepEqual(e.Attrs, recs[1].Attrs):
+			t.Errorf("version 2 attrs %v, want %v", e.Attrs, recs[1].Attrs)
+		}
+	}
+	if blockVersion([]byte("KZB9")) != 0 || blockVersion([]byte(frameMagicV1)) != 1 {
+		t.Error("blockVersion")
+	}
 }
 
 func TestRoundTrip(t *testing.T) {

@@ -47,7 +47,14 @@ func (p *poolsView) show(m *Model, name string, index int) tea.Cmd {
 			p.tbl.cur = i
 		}
 	}
-	return m.setTab(tabPools)
+	return m.jump(tabPools, 2)
+}
+
+// movePool selects the pool dir away.
+func (p *poolsView) movePool(m *Model, dir int) {
+	p.pool += dir
+	p.tbl.cur, p.tbl.top = 0, 0
+	p.rows(m)
 }
 
 // rows fills the table from the selected pool and the filter.
@@ -112,35 +119,55 @@ func (p *poolsView) key(m *Model, k tea.KeyMsg) tea.Cmd {
 		return cmd
 	}
 	if len(m.pools) == 0 {
+		if k.String() == "esc" {
+			return m.escape()
+		}
 		return nil
 	}
 	p.rows(m)
-	switch k.String() {
+	key := k.String()
+	switch key {
 	case "/":
+		m.setDepth(2)
 		return p.filter.start()
 	case "esc":
-		p.filter.clear()
-	case "left", "h":
-		p.pool--
-		p.tbl.cur, p.tbl.top = 0, 0
-	case "right", "l":
-		p.pool++
-		p.tbl.cur, p.tbl.top = 0, 0
+		if !p.filter.clear() {
+			return m.escape()
+		}
 	case "r":
 		name := m.pools[p.pool].Name
 		return m.action("refresh pool "+name, func(ctx context.Context) (control.ActionResult, error) { return m.api.Refresh(ctx, name) })
-	case "enter":
-		return p.use(m)
-	default:
-		p.tbl.key(k.String())
+	}
+	switch m.depth() {
+	case 1: // the pool chips
+		switch key {
+		case "down", "j", "enter":
+			m.down()
+		case "up", "k":
+			m.up()
+		}
+	case 2: // the links
+		switch {
+		case key == "enter":
+			return p.use(m)
+		case (key == "up" || key == "k") && p.tbl.cur == 0:
+			m.up()
+		default:
+			p.tbl.key(key)
+		}
 	}
 	p.rows(m)
 	return nil
 }
 
-func (p *poolsView) bindings() []binding {
-	if p.filter.active {
+func (p *poolsView) bindings(depth int) []binding {
+	switch {
+	case p.filter.active:
 		return []binding{{"enter", "keep filter"}, {"esc", "cancel"}}
+	case depth == 0:
+		return []binding{{"←/→", "tab"}, {"↓", "pools"}, {"r", "refresh pool"}, {"/", "filter"}}
+	case depth == 1:
+		return []binding{{"←/→", "pool"}, {"↓", "links"}, {"r", "refresh pool"}, {"/", "filter"}}
 	}
 	return []binding{{"↑/↓", "link"}, {"←/→", "pool"}, {"enter", "use link"}, {"r", "refresh pool"}, {"/", "filter"}}
 }
@@ -201,10 +228,13 @@ func (p *poolsView) view(m *Model) string {
 	var tabs []string
 	for i, pl := range m.pools {
 		label := fmt.Sprintf(" %s (%d) ", pl.Name, len(pl.Links))
-		if i == p.pool {
+		switch {
+		case i == p.pool && m.depth() == 1:
 			label = selStyle.Render(label)
+		case i == p.pool:
+			label = openTabStyle.Render(label)
 		}
-		tabs = append(tabs, label)
+		tabs = append(tabs, m.zones.mark(fmt.Sprintf("pool/%d", i), label))
 	}
 	b.WriteString(" " + strings.Join(tabs, " ") + "\n")
 	pool := m.pools[p.pool]
@@ -221,6 +251,7 @@ func (p *poolsView) view(m *Model) string {
 	if p.filter.text() != "" {
 		empty = "no link matches the filter"
 	}
+	p.tbl.focused = m.depth() == 2
 	b.WriteString(p.tbl.view(m.innerW(), m.innerH()-2, empty))
 	return b.String()
 }

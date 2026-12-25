@@ -185,17 +185,21 @@ func (d *Daemon) control(ctx context.Context, req ctlReq) ctlReply {
 	h := cr.hops[req.hop]
 	switch req.op {
 	case "failover":
-		d.failHop(ctx, cr, req.hop)
+		d.failHop(ctx, cr, req.hop, failWhy{trigger: "manual"})
 	case "restart":
+		sw := d.beginSwitch(cr, req.hop)
 		d.replaceHop(ctx, cr, req.hop, true)
+		sw.end(d, "restart", map[string]string{"trigger": "manual"})
 		d.publishStatus()
 	case "select":
 		p := d.pools[h.pool]
 		if p == nil || req.index < 0 || req.index >= len(p.cands) {
 			return ctlReply{err: fmt.Errorf("pool %s has no link %d", h.pool, req.index)}
 		}
+		sw := d.beginSwitch(cr, req.hop)
 		h.idx = req.index
 		d.replaceHop(ctx, cr, req.hop, true)
+		sw.end(d, "select", map[string]string{"trigger": "manual"})
 		d.publishStatus()
 		if h.idx != req.index {
 			return ctlReply{note: fmt.Sprintf("link %d is unusable here; hop %d runs link %d", req.index+1, req.hop, h.idx+1)}

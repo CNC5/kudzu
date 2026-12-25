@@ -26,6 +26,12 @@ type table struct {
 	cur, top int
 	// page is how many rows the last view showed, for pgup/pgdown.
 	page int
+	// focused is whether the table's level has the focus (else the cursor
+	// row is only underlined); name and z mark rows as mouse zones
+	// row/<name>/<i>.
+	focused bool
+	name    string
+	z       *zones
 }
 
 // set replaces the rows, keeping the cursor in them.
@@ -138,11 +144,19 @@ func (t *table) view(w, h int, empty string) string {
 	t.top = min(t.top, max(len(t.rows)-t.page, 0))
 	for i := t.top; i < len(t.rows) && i < t.top+t.page; i++ {
 		l := pad(t.line(t.rows[i], ws), w)
+		st := lipgloss.NewStyle()
+		if i < len(t.styles) {
+			st = t.styles[i]
+		}
 		switch {
+		case i == t.cur && t.focused:
+			st = selStyle
 		case i == t.cur:
-			l = selStyle.Render(l)
-		case i < len(t.styles):
-			l = t.styles[i].Render(l)
+			st = st.Inherit(curStyle).Underline(true)
+		}
+		l = st.Render(l)
+		if t.z != nil && t.name != "" {
+			l = t.z.mark("row/"+t.name+"/"+strconv.Itoa(i), l)
 		}
 		b.WriteString(l + "\n")
 	}

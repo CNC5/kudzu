@@ -194,7 +194,7 @@ func (d *Daemon) investigate(ctx context.Context, cr *chainRun, f failReq, n int
 		ev.Control = &ctl
 	}
 	if dg := diag.Analyze(ev); d.holdsFor(dg) {
-		return localized{chain: cr.name, hop: -1, diag: &dg, hold: true}
+		return localized{chain: cr.name, hop: -1, diag: &dg, ev: &ev, hold: true}
 	}
 
 	// Prefix probes belong to failover; an on-demand diagnosis sends them
@@ -221,7 +221,7 @@ func (d *Daemon) investigate(ctx context.Context, cr *chainRun, f failReq, n int
 	// The flows a freeze holds are mostly still open when this runs.
 	ev.Flows = append(d.rt.RecentFlows(f.target()), d.rt.ActiveFlows(f.target())...)
 	dg := diag.Analyze(ev)
-	return localized{chain: cr.name, hop: k, diag: &dg, hold: d.holdsFor(dg)}
+	return localized{chain: cr.name, hop: k, diag: &dg, ev: &ev, hold: d.holdsFor(dg)}
 }
 
 // holdsFor reports whether dg holds failover: a local fault, firmly
@@ -239,10 +239,10 @@ func (d *Daemon) verdict(ctx context.Context, l localized) {
 	}
 	cr.localizing = false
 	if l.diag != nil {
-		d.noteFault(cr, *l.diag)
+		d.noteFault(cr, *l.diag, l.ev)
 	}
 	if l.hold {
-		d.startHold(ctx, *l.diag)
+		d.startHold(ctx, *l.diag, l.ev)
 		return
 	}
 	if l.gen != cr.gen.Load() || l.hop < 0 || l.hop >= len(cr.hops) {
@@ -252,21 +252,25 @@ func (d *Daemon) verdict(ctx context.Context, l localized) {
 	if d.held.Load() != nil {
 		return
 	}
-	cause := ""
+	why := failWhy{}
 	if l.diag != nil {
-		cause = l.diag.Cause.String()
+		why.cause = l.diag.Cause.String()
 	}
-	slog.Warn("failing over hop", "chain", cr.name, "hop", l.hop, "pool", cr.hops[l.hop].pool, "cause", cause)
-	d.failHop(ctx, cr, l.hop)
+	if l.ev != nil {
+		why.trigger = l.ev.Trigger
+	}
+	slog.Warn("failing over hop", "chain", cr.name, "hop", l.hop, "pool", cr.hops[l.hop].pool, "cause", why.cause)
+	d.failHop(ctx, cr, l.hop, why)
 }
 
 // noteFault records a diagnosis as the chain's fault, in the log and in
-// the history. Safe off the main loop.
-func (d *Daemon) noteFault(cr *chainRun, dg diag.Diagnosis) {
+// the history with the evidence it rests on (ev, when known). Safe off the
+// main loop.
+func (d *Daemon) noteFault(cr *chainRun, dg diag.Diagnosis, ev *diag.Evidence) {
 	cr.fault.Store(&dg)
 	slog.Warn("diagnosis", "chain", cr.name, "hop", dg.Hop, "cause", dg.Cause.String(), "confidence", dg.Confidence,
 		"summary", dg.Cause.Summary(), "evidence", dg.Evidence)
-	d.record(eventRecord("fault", d.seriesOf(cr, dg.Hop), &dg))
+	d.record(eventRecord("fault", d.seriesOf(cr, dg.Hop), &dg, ev))
 }
 
 // clearFault drops a chain's fault once its traffic or probe works again.
@@ -276,20 +280,20 @@ func (d *Daemon) clearFault(cr *chainRun, why string) {
 		return
 	}
 	slog.Info("fault cleared", "chain", cr.name, "cause", old.Cause.String(), "by", why)
-	r := eventRecord("clear", d.seriesOf(cr, old.Hop), nil)
+	r := eventRecord("clear", d.seriesOf(cr, old.Hop), nil, nil)
 	r.Cause, r.Detail = old.Cause.String(), []string{why}
 	d.record(r)
 }
 
 // startHold holds failover for a local fault until the local network is
 // back (main loop).
-func (d *Daemon) startHold(ctx context.Context, dg diag.Diagnosis) {
+func (d *Daemon) startHold(ctx context.Context, dg diag.Diagnosis, ev *diag.Evidence) {
 	if d.held.Load() != nil {
 		return
 	}
 	d.held.Store(&holdState{since: time.Now(), diag: dg})
 	slog.Warn("local network fault, holding failover", "cause", dg.Cause.String(), "summary", dg.Cause.Summary())
-	d.record(eventRecord("hold", history.HostSeries, &dg))
+	d.record(eventRecord("hold", history.HostSeries, &dg, ev))
 	hctx, cancel := context.WithCancel(ctx)
 	d.stopHold = cancel
 	go d.watchLocal(hctx, d.entryHost())
@@ -308,7 +312,7 @@ func (d *Daemon) endHold(why string) {
 		d.stopHold = nil
 	}
 	slog.Info("local network back, failover resumes", "held", time.Since(h.since).Round(time.Second), "by", why)
-	r := eventRecord("recover", history.HostSeries, nil)
+	r := eventRecord("recover", history.HostSeries, nil, nil)
 	r.Cause, r.Detail = h.diag.Cause.String(), []string{why}
 	d.record(r)
 	if d.config().Diagnostics.Visibility.Probes() {
@@ -408,7 +412,7 @@ func (d *Daemon) diagnoseDeaths(cr *chainRun, i int, u hopUnit, exits int) {
 	if su, ok := u.(unitSignals); ok {
 		ev.Signals = su.Signals(time.Now().Add(-evidenceWindow))
 	}
-	d.noteFault(cr, diag.Analyze(ev))
+	d.noteFault(cr, diag.Analyze(ev), &ev)
 }
 
 // heartbeat checks every chain on a jittered schedule while the profile
@@ -446,7 +450,8 @@ func (d *Daemon) heartbeat(ctx context.Context) {
 			if dg := diag.Analyze(base); d.holdsFor(dg) {
 				// The triggers will notice soon enough; record what the
 				// heartbeat saw.
-				d.record(eventRecord("heartbeat", history.HostSeries, &dg))
+				base.Trigger = "heartbeat"
+				d.record(eventRecord("heartbeat", history.HostSeries, &dg, &base))
 				continue
 			}
 		}
@@ -464,7 +469,7 @@ func (d *Daemon) heartbeat(ctx context.Context) {
 				ev := base
 				ev.Hop, ev.Hops, ev.Trigger, ev.Server = k, len(views), "heartbeat", &s
 				if dg := diag.Analyze(ev); dg.Cause != diag.Unknown {
-					d.noteFault(cr, dg)
+					d.noteFault(cr, dg, &ev)
 				}
 			}
 		}
@@ -518,11 +523,30 @@ func (d *Daemon) seriesOf(cr *chainRun, i int) history.Series {
 	return history.Series{Chain: cr.name, Hop: i, Pool: vs[i].pool, Link: vs[i].link}
 }
 
-func eventRecord(what string, s history.Series, dg *diag.Diagnosis) history.Record {
+// eventRecord is a history event; a diagnosis's carries its trigger, the
+// chain's length and (but for a heartbeat's, which come often) the
+// structured evidence.
+func eventRecord(what string, s history.Series, dg *diag.Diagnosis, ev *diag.Evidence) history.Record {
 	r := history.Record{Time: time.Now(), Kind: history.Event, Series: s, What: what}
 	if dg != nil {
 		r.Cause, r.Confidence, r.Detail, r.Addr = dg.Cause.String(), string(dg.Confidence), dg.Evidence, dg.Addr
 	}
+	if ev != nil {
+		r.Attrs = map[string]string{"hops": strconv.Itoa(ev.Hops)}
+		if ev.Trigger != "" {
+			r.Attrs["trigger"] = ev.Trigger
+		}
+		if what != "heartbeat" {
+			r.Attrs["evidence"] = diag.SnapshotOf(*ev).JSON()
+		}
+	}
+	return r
+}
+
+// eventWith is an event with attrs.
+func eventWith(what string, s history.Series, attrs map[string]string) history.Record {
+	r := eventRecord(what, s, nil, nil)
+	r.Attrs = attrs
 	return r
 }
 

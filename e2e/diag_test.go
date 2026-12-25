@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,6 +18,7 @@ import (
 
 	"kudzu/internal/control"
 	"kudzu/internal/history"
+	"kudzu/internal/postmortem"
 )
 
 // middlebox stands in front of nothing: it accepts every connection, swallows
@@ -108,6 +111,45 @@ func TestDaemonDiagnosesAndRecords(t *testing.T) {
 	table, _ := kudzu(t, "history", "--data-dir", d.dir, "--cause", "dpi-protocol")
 	if !strings.Contains(table, "dpi-protocol") || !strings.Contains(table, "default hop 0 (cut)") {
 		t.Errorf("history table:\n%s", table)
+	}
+	if found.Attrs["trigger"] == "" || found.Attrs["evidence"] == "" {
+		t.Errorf("the fault lacks its trigger or evidence: %v", found.Attrs)
+	}
+
+	// The post-mortem export: the fault with what noticed it, and the
+	// failover away from the cut link.
+	prefix := filepath.Join(t.TempDir(), "pm")
+	out, code = kudzu(t, "history", "export", "--data-dir", d.dir, "--prefix", prefix)
+	if code != 0 {
+		t.Fatalf("kudzu history export exit %d:\n%s", code, out)
+	}
+	var rep postmortem.Report
+	doc, err := os.ReadFile(prefix + ".json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(doc, &rep); err != nil {
+		t.Fatalf("export json: %v\n%s", err, doc)
+	}
+	var fault *postmortem.Fault
+	for i, f := range rep.Faults {
+		if f.Cause == "dpi-protocol" && f.Link == "cut" {
+			fault = &rep.Faults[i]
+		}
+	}
+	if fault == nil || fault.Trigger == "" || fault.Structured == nil {
+		t.Fatalf("no dpi-protocol fault with its trigger and measurements in the export:\n%s", doc)
+	}
+	failedOver := false
+	for _, e := range rep.Events {
+		failedOver = failedOver || e.What == "failover" && e.Attrs["from"] == "cut" && e.Attrs["to"] != ""
+	}
+	if !failedOver || rep.Summary.Failovers == 0 {
+		t.Errorf("no failover from the cut link in the export:\n%s", doc)
+	}
+	md, err := os.ReadFile(prefix + ".md")
+	if err != nil || !strings.Contains(string(md), "dpi-protocol at default hop 0") || !strings.Contains(string(md), "## Timeline") {
+		t.Errorf("export markdown (%v):\n%s", err, md)
 	}
 }
 

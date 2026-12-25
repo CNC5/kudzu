@@ -32,9 +32,24 @@ type API interface {
 	Diagnose(ctx context.Context, chain string, hop int) (*control.DiagnoseResult, error)
 }
 
+// Options adjust the TUI.
+type Options struct {
+	// NoMouse leaves the mouse to the terminal (text selection) instead of
+	// clicking and scrolling the TUI.
+	NoMouse bool
+	// Version names this build in health exports.
+	Version string
+}
+
 // Run shows the TUI until the user quits.
-func Run(api API) error {
-	_, err := tea.NewProgram(New(api), tea.WithAltScreen()).Run()
+func Run(api API, o Options) error {
+	m := New(api)
+	m.version = o.Version
+	opts := []tea.ProgramOption{tea.WithAltScreen()}
+	if !o.NoMouse {
+		opts = append(opts, tea.WithMouseCellMotion())
+	}
+	_, err := tea.NewProgram(m, opts...).Run()
 	return err
 }
 
@@ -100,6 +115,13 @@ type Model struct {
 	width  int
 	height int
 	tab    tab
+	// depths are each tab's focused level (0: the tab bar); back the jumps
+	// esc returns from.
+	depths [numTabs]int
+	back   []crumb
+	zones  zones
+	// version names the build in exports.
+	version string
 
 	status    *control.Status
 	statusErr error
@@ -177,6 +199,10 @@ func New(api API) *Model {
 	m.lv = leasesView{filter: newFilterBox()}
 	m.hv = newHealthView()
 	m.cmd = newCommandInput()
+	for _, t := range []*table{&m.pv.tbl, &m.lv.tbl, &m.hv.tbl} {
+		t.z = &m.zones
+	}
+	m.pv.tbl.name, m.lv.tbl.name, m.hv.tbl.name = "pools", "leases", "health"
 	return m
 }
 
@@ -310,11 +336,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case configMsg, putMsg, editorDoneMsg:
 		return m, m.cfg.update(m, msg)
 
-	case historyMsg, historyTick, aroundMsg:
+	case historyMsg, historyTick, aroundMsg, exportMsg:
 		return m, m.hv.update(m, msg)
 
 	case tea.KeyMsg:
 		return m, m.onKey(msg)
+	case tea.MouseMsg:
+		return m, m.onMouse(msg)
 	}
 	return m, nil
 }
@@ -394,8 +422,8 @@ func (m *Model) onKey(k tea.KeyMsg) tea.Cmd {
 	if m.cmdOpen {
 		return m.commandKey(k)
 	}
-	// A focused input takes every key.
-	if m.typing() {
+	// A focused input (or the config's diff) takes every key.
+	if m.modal() {
 		return m.tabKey(k)
 	}
 	switch key {
@@ -415,7 +443,16 @@ func (m *Model) onKey(k tea.KeyMsg) tea.Cmd {
 	case "1", "2", "3", "4", "5", "6":
 		return m.setTab(tab(key[0] - '1'))
 	}
+	if cmd, ok := m.navKey(k); ok {
+		return cmd
+	}
 	return m.tabKey(k)
+}
+
+// modal reports whether the tab takes every key: a text input has focus, or
+// the config's diff is up.
+func (m *Model) modal() bool {
+	return m.typing() || m.tab == tabConfig && m.cfg.diff != nil
 }
 
 // quit quits, asking first when config edits would be lost.
@@ -438,12 +475,21 @@ func (m *Model) typing() bool {
 	case tabConfig:
 		return m.cfg.form != nil
 	case tabHealth:
-		return m.hv.filter.active
+		return m.hv.filter.active || m.hv.export != nil
 	}
 	return false
 }
 
+// setTab switches to tab t at its tab bar, forgetting the jumps made.
 func (m *Model) setTab(t tab) tea.Cmd {
+	m.back = nil
+	cmd := m.switchTab(t)
+	m.setDepth(0)
+	return cmd
+}
+
+// switchTab shows tab t, fetching what it shows.
+func (m *Model) switchTab(t tab) tea.Cmd {
 	m.tab = t
 	switch t {
 	case tabPools:
@@ -467,7 +513,7 @@ func (m *Model) tabKey(k tea.KeyMsg) tea.Cmd {
 	case tabPools:
 		return m.pv.key(m, k)
 	case tabLogs:
-		return m.logs.key(k, m.innerH())
+		return m.logs.key(m, k)
 	case tabLeases:
 		return m.lv.key(m, k)
 	case tabConfig:
@@ -492,17 +538,17 @@ func (m *Model) innerH() int { return max(m.bodyHeight()-2, 1) }
 func (m *Model) bindings() []binding {
 	switch m.tab {
 	case tabOverview:
-		return m.ov.bindings()
+		return m.ov.bindings(m.depth())
 	case tabPools:
-		return m.pv.bindings()
+		return m.pv.bindings(m.depth())
 	case tabLogs:
-		return m.logs.bindings()
+		return m.logs.bindings(m.depth())
 	case tabLeases:
-		return m.lv.bindings()
+		return m.lv.bindings(m.depth())
 	case tabConfig:
-		return m.cfg.bindings()
+		return m.cfg.bindings(m.depth())
 	case tabHealth:
-		return m.hv.bindings()
+		return m.hv.bindings(m.depth())
 	}
 	return nil
 }
@@ -530,10 +576,13 @@ func (m *Model) View() string {
 	case m.tab == tabHealth:
 		title, body = m.hv.title(m), m.hv.view(m)
 	}
+	if !m.help {
+		title += m.crumb()
+	}
 	b.WriteString(frame(title, body, m.width, m.bodyHeight()))
 	b.WriteString("\n")
 	b.WriteString(m.footer())
-	return b.String()
+	return m.zones.scan(b.String())
 }
 
 func (m *Model) header() string {
@@ -594,11 +643,14 @@ func (m *Model) tabBar() string {
 		if tab(i) == tabConfig && m.cfg.dirty {
 			label = fmt.Sprintf(" %d %s* ", i+1, n)
 		}
-		if tab(i) == m.tab {
-			parts = append(parts, activeTabStyle.Render(label))
-		} else {
-			parts = append(parts, tabStyle.Render(label))
+		st := tabStyle
+		switch {
+		case tab(i) == m.tab && m.depth() == 0:
+			st = activeTabStyle
+		case tab(i) == m.tab:
+			st = openTabStyle
 		}
+		parts = append(parts, m.zones.mark(fmt.Sprintf("tab/%d", i), st.Render(label)))
 	}
 	return truncate(strings.Join(parts, ""), m.width)
 }

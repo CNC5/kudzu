@@ -2,7 +2,10 @@ package tui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -12,7 +15,9 @@ import (
 
 	"kudzu/internal/config"
 	"kudzu/internal/control"
+	"kudzu/internal/diag"
 	khistory "kudzu/internal/history"
+	"kudzu/internal/router"
 )
 
 // fakeAPI is a daemon held in memory.
@@ -195,7 +200,7 @@ func TestOverviewShowsChainAndRates(t *testing.T) {
 			t.Errorf("overview lacks %q:\n%s", want, v)
 		}
 	}
-	keys(m, "right", "f", "y")
+	keys(m, "down", "right", "f", "y")
 	if len(f.failed) != 1 || f.failed[0] != "main/1" {
 		t.Fatalf("failover: %v", f.failed)
 	}
@@ -208,7 +213,7 @@ func TestOverviewShowsChainAndRates(t *testing.T) {
 func TestPoolsSelectsLink(t *testing.T) {
 	f := newFake()
 	m := start(f)
-	keys(m, "2", "right", "enter")
+	keys(m, "2", "down", "right", "down", "enter")
 	if m.prompt == nil || !strings.Contains(m.prompt.text, `main hop 1 to "x1"`) {
 		t.Fatalf("prompt: %+v", m.prompt)
 	}
@@ -232,11 +237,11 @@ func TestSeveralChains(t *testing.T) {
 	if v := m.View(); !strings.Contains(v, "chain short") || !strings.Contains(v, "2 chains up (3 hops)") {
 		t.Fatalf("overview:\n%s", v)
 	}
-	keys(m, "right", "right", "f", "y")
+	keys(m, "down", "down", "f", "y")
 	if len(f.failed) != 1 || f.failed[0] != "short/0" {
 		t.Fatalf("failover: %v", f.failed)
 	}
-	keys(m, "2", "right", "down", "enter")
+	keys(m, "2", "down", "right", "down", "down", "enter")
 	if m.prompt == nil || !strings.Contains(m.prompt.text, "1=main hop 1, 2=short hop 0") {
 		t.Fatalf("prompt: %+v", m.prompt)
 	}
@@ -259,7 +264,7 @@ func TestLogsFilterByLevel(t *testing.T) {
 	if !strings.Contains(v, "noise") || !strings.Contains(v, "hop=0") {
 		t.Fatalf("logs:\n%s", v)
 	}
-	keys(m, "l", "l")
+	keys(m, "L", "L")
 	v = m.View()
 	if strings.Contains(v, "noise") || strings.Contains(v, "hop active") || !strings.Contains(v, "failing over") {
 		t.Fatalf("level ≥ WARN:\n%s", v)
@@ -274,7 +279,7 @@ func TestConfigEditorBuildsAChain(t *testing.T) {
 		t.Fatal("config not loaded")
 	}
 	// Pools section: make the implicit pool explicit, then add an exit pool.
-	keys(m, "right", "right", "c")
+	keys(m, "down", "right", "right", "c")
 	keys(m, "a")
 	typeText(m, "exit")
 	keys(m, "tab", "tab")
@@ -318,7 +323,7 @@ func TestConfigEditorBuildsAChain(t *testing.T) {
 func TestConfigEditorListeners(t *testing.T) {
 	f := newFake()
 	m := start(f)
-	keys(m, "5", "left")
+	keys(m, "5", "down", "right", "right", "right", "right")
 	if m.cfg.pane != paneListeners || !m.cfg.implicit || len(m.cfg.listeners) != 2 {
 		t.Fatalf("pane %d implicit %v listeners %+v", m.cfg.pane, m.cfg.implicit, m.cfg.listeners)
 	}
@@ -365,7 +370,7 @@ func TestConfigEditorListeners(t *testing.T) {
 func TestConfigEditorBridge(t *testing.T) {
 	f := newFake()
 	m := start(f)
-	keys(m, "5", "left")
+	keys(m, "5", "down", "right", "right", "right", "right")
 	// A bridge needs no tun listener: it brings its own tun device.
 	keys(m, "a", "b")
 	in := m.cfg.form.inputs
@@ -500,33 +505,6 @@ func TestHealthTab(t *testing.T) {
 	}
 }
 
-// pairEvents ends a fault at its chain's next clear or fault, and a hold
-// at the next recover.
-func TestPairEvents(t *testing.T) {
-	at := func(m int) time.Time { return time.Date(2026, 1, 1, 0, m, 0, 0, time.UTC) }
-	ev := func(m int, chain, what, cause string) khistory.Record {
-		return khistory.Record{Time: at(m), Kind: khistory.Event, Series: khistory.Series{Chain: chain, Hop: 0}, What: what, Cause: cause}
-	}
-	rows := pairEvents([]khistory.Record{
-		ev(0, "a", "fault", "auth"),
-		ev(1, "b", "fault", "dpi-sni-filter"),
-		ev(2, "", "hold", "link-down"),
-		ev(3, "a", "clear", "auth"),
-		ev(4, "b", "fault", "dpi-tls-block"),
-		ev(5, "", "recover", "link-down"),
-	})
-	ends := map[int]int{0: 3, 1: 4, 2: 5}
-	for i, r := range rows {
-		want, ok := ends[i]
-		switch {
-		case !ok && r.end != nil:
-			t.Errorf("row %d (%s) ended at %v", i, r.rec.What, r.end.Time)
-		case ok && (r.end == nil || !r.end.Time.Equal(at(want))):
-			t.Errorf("row %d (%s) end %v, want minute %d", i, r.rec.What, r.end, want)
-		}
-	}
-}
-
 // The Health tab lists faults newest first, shows the selected one's every
 // datum beside the list (evidence, outcome, the hop's samples around it,
 // nearby events), filters, toggles every event and steps the span.
@@ -545,11 +523,16 @@ func TestFaultHistoryBrowse(t *testing.T) {
 		khistory.Record{Time: now.Add(-20 * time.Minute), Kind: khistory.Event, Series: khistory.HostSeries, What: "hold", Cause: "link-down", Confidence: "high"},
 		khistory.Record{Time: now.Add(-19 * time.Minute), Kind: khistory.Event, Series: khistory.HostSeries, What: "recover", Cause: "link-down", Detail: []string{"local read ok"}},
 		khistory.Record{Time: now.Add(-8 * time.Minute), Kind: khistory.Event, Series: hop1, What: "fault", Cause: "dpi-sni-filter", Confidence: "high",
-			Detail: []string{"server (through hop 0): TCP ok, TLS with its SNI reset", "benign SNI: ok"}, Addr: "203.0.113.7:443"},
-		khistory.Record{Time: now.Add(-7 * time.Minute), Kind: khistory.Event, Series: hop1, What: "failover"},
+			Detail: []string{"server (through hop 0): TCP ok, TLS with its SNI reset", "benign SNI: ok"}, Addr: "203.0.113.7:443",
+			Attrs: map[string]string{"trigger": "stall", "evidence": diag.SnapshotOf(diag.Evidence{Trigger: "stall", Hop: 1, Hops: 2,
+				Prefix: []diag.ProbeResult{{OK: true, Stage: diag.StageDone}, {Stage: diag.StageTLS, Outcome: diag.Reset}},
+				Flows:  []router.Flow{{Up: 900, Down: 16 << 10, Dur: 3 * time.Second, Idle: 2 * time.Second, Unanswered: 900}}}).JSON()}},
+		khistory.Record{Time: now.Add(-7 * time.Minute), Kind: khistory.Event, Series: hop1, What: "failover",
+			Attrs: map[string]string{"from": "x1", "to": "x2", "cause": "dpi-sni-filter", "trigger": "stall"}},
 		khistory.Record{Time: now.Add(-5 * time.Minute), Kind: khistory.Event, Series: hop1, What: "clear", Cause: "dpi-sni-filter", Detail: []string{"probe ok"}},
 	)
 	m := start(f)
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 80})
 	keys(m, "6")
 	// The sample fetch the load started (the test driver stops at it).
 	m.hv.around = map[string]*around{}
@@ -557,12 +540,13 @@ func TestFaultHistoryBrowse(t *testing.T) {
 	v := m.View()
 	for _, want := range []string{"faults(24h)[1/2]", "dpi-sni-filter", "3m", "link-down", "1m",
 		"path layer", "TLS naming the server's SNI is blocked", "203.0.113.7:443", "TLS with its SNI reset", "benign SNI: ok",
-		"cleared after 3m: probe ok", "probes", "ok 26 · fail 6", "dead", "▲ fault · △ clear", "failover"} {
+		"cleared after 3m: probe ok", "probes", "ok 26 · fail 6", "dead", "▲ fault · △ clear", "failover",
+		"noticed by  stall", "measurements", "hops 0-1 tls reset", "flows    1, the largest:", "while it lasted", "x1 → x2; cause dpi-sni-filter"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("health lacks %q:\n%s", want, v)
 		}
 	}
-	keys(m, "down")
+	keys(m, "down", "down")
 	if v := m.View(); !strings.Contains(v, "held 1m, recovered: local read ok") || !strings.Contains(v, "gw rtt") {
 		t.Errorf("the hold's detail:\n%s", v)
 	}
@@ -616,7 +600,7 @@ func TestHelpCommandAndDrill(t *testing.T) {
 	if m.tab != tabHealth || !m.msgErr {
 		t.Fatalf("unknown command: tab %d msg %q", m.tab, m.msg)
 	}
-	keys(m, "1", "right", "enter")
+	keys(m, "1", "down", "right", "enter")
 	if m.tab != tabPools || m.pv.pool != 1 || m.pv.shown[m.pv.tbl.cur].Name != "x2" {
 		t.Fatalf("drill: tab %d pool %d cur %d", m.tab, m.pv.pool, m.pv.tbl.cur)
 	}
@@ -632,5 +616,205 @@ func TestHelpCommandAndDrill(t *testing.T) {
 	keys(m, "enter")
 	if m.prompt == nil || !strings.Contains(m.prompt.text, `"x1"`) {
 		t.Fatalf("filtered pick: %+v", m.prompt)
+	}
+}
+
+// The arrows move through one hierarchy: the tab bar, then each tab's
+// levels; ←/→ act on the nearest horizontal level, else switch tabs.
+func TestNavigation(t *testing.T) {
+	f := newFake()
+	m := start(f)
+	if m.tab != tabOverview || m.depth() != 0 {
+		t.Fatalf("starts at tab %d depth %d", m.tab, m.depth())
+	}
+	keys(m, "right")
+	if m.tab != tabPools || m.depth() != 0 {
+		t.Fatalf("→ on the tab bar: tab %d depth %d", m.tab, m.depth())
+	}
+	keys(m, "right", "right", "right", "right", "right")
+	if m.tab != tabHealth {
+		t.Fatalf("→ past the last tab: tab %d", m.tab)
+	}
+	// Overview: ↓ into the hops, ←/→ along the chain, ↑ back to the tabs.
+	keys(m, "1", "down", "right")
+	if m.depth() != 1 || m.ov.selected(m) != (hopRef{"main", 1}) {
+		t.Fatalf("hops: depth %d selected %v", m.depth(), m.ov.selected(m))
+	}
+	if v := m.View(); !strings.Contains(v, "overview[1 chain] main hop 1 › hops") {
+		t.Errorf("no crumb:\n%s", v)
+	}
+	keys(m, "up")
+	if m.depth() != 0 {
+		t.Fatalf("↑ from the only chain: depth %d", m.depth())
+	}
+	// A plain list has no horizontal level: ←/→ switch tabs from it.
+	keys(m, "3", "down", "right")
+	if m.tab != tabLeases || m.depth() != 0 {
+		t.Fatalf("→ in the logs: tab %d depth %d", m.tab, m.depth())
+	}
+	// Pools: chips, then links; ↑ on the first link goes back to the chips.
+	keys(m, "2", "down", "down")
+	if m.depth() != 2 {
+		t.Fatalf("pools depth %d", m.depth())
+	}
+	keys(m, "right")
+	if m.pv.pool != 1 || m.depth() != 2 {
+		t.Fatalf("→ on the links moves the pool: pool %d depth %d", m.pv.pool, m.depth())
+	}
+	keys(m, "up")
+	if m.depth() != 1 {
+		t.Fatalf("↑ on the first link: depth %d", m.depth())
+	}
+	keys(m, "esc")
+	if m.depth() != 0 {
+		t.Fatalf("esc on the chips: depth %d", m.depth())
+	}
+	// A jump returns with esc.
+	keys(m, "1", "down", "enter")
+	if m.tab != tabPools || m.depth() != 2 || !strings.Contains(m.View(), "(esc: back to overview)") {
+		t.Fatalf("jump: tab %d depth %d", m.tab, m.depth())
+	}
+	keys(m, "esc")
+	if m.tab != tabOverview || m.depth() != 1 || len(m.back) != 0 {
+		t.Fatalf("esc after a jump: tab %d depth %d back %v", m.tab, m.depth(), m.back)
+	}
+	// Health side by side: → into the detail, ← back to the list.
+	f.history = []khistory.Record{{Time: time.Now().Add(-time.Minute), Kind: khistory.Event, Series: khistory.Series{Chain: "main", Hop: 0}, What: "fault", Cause: "auth-rejected"}}
+	m.Update(tea.WindowSizeMsg{Width: 160, Height: 40})
+	keys(m, "6", "down", "right")
+	if m.depth() != 2 || !m.hv.focus {
+		t.Fatalf("→ to the detail: depth %d", m.depth())
+	}
+	keys(m, "left")
+	if m.depth() != 1 || m.tab != tabHealth {
+		t.Fatalf("← to the list: tab %d depth %d", m.tab, m.depth())
+	}
+}
+
+// clickZone clicks the middle of zone id as last drawn.
+func clickZone(t *testing.T, m *Model, id string, button tea.MouseButton) {
+	t.Helper()
+	m.View()
+	for _, z := range m.zones.last {
+		if z.id == id {
+			_, cmd := m.Update(tea.MouseMsg{X: (z.x0 + z.x1) / 2, Y: (z.y0 + z.y1) / 2, Button: button, Action: tea.MouseActionPress})
+			drive(m, cmd)
+			return
+		}
+	}
+	var ids []string
+	for _, z := range m.zones.last {
+		ids = append(ids, z.id)
+	}
+	t.Fatalf("no zone %q (have %v)", id, ids)
+}
+
+// Clicks focus and select what is under them, a second click acts on it;
+// the wheel scrolls.
+func TestMouse(t *testing.T) {
+	f := newFake()
+	m := start(f)
+	clickZone(t, m, "tab/1", tea.MouseButtonLeft)
+	if m.tab != tabPools {
+		t.Fatalf("tab click: tab %d", m.tab)
+	}
+	clickZone(t, m, "pool/1", tea.MouseButtonLeft)
+	if m.pv.pool != 1 || m.depth() != 1 {
+		t.Fatalf("pool click: pool %d depth %d", m.pv.pool, m.depth())
+	}
+	clickZone(t, m, "row/pools/1", tea.MouseButtonLeft)
+	if m.pv.tbl.cur != 1 || m.depth() != 2 || m.prompt != nil {
+		t.Fatalf("row click: cur %d depth %d prompt %v", m.pv.tbl.cur, m.depth(), m.prompt)
+	}
+	clickZone(t, m, "row/pools/1", tea.MouseButtonLeft)
+	if m.prompt == nil || !strings.Contains(m.prompt.text, `"x2"`) {
+		t.Fatalf("second click: prompt %v", m.prompt)
+	}
+	keys(m, "n")
+	clickZone(t, m, "row/pools/0", tea.MouseButtonWheelDown)
+	if m.pv.tbl.cur != 1 {
+		t.Fatalf("wheel: cur %d", m.pv.tbl.cur)
+	}
+	clickZone(t, m, "tab/0", tea.MouseButtonLeft)
+	clickZone(t, m, "hop/main/1", tea.MouseButtonLeft)
+	if m.ov.selected(m) != (hopRef{"main", 1}) || m.depth() != 1 {
+		t.Fatalf("hop click: %v depth %d", m.ov.selected(m), m.depth())
+	}
+	clickZone(t, m, "hop/main/1", tea.MouseButtonLeft)
+	if m.tab != tabPools || m.pv.pool != 1 {
+		t.Fatalf("second hop click: tab %d pool %d", m.tab, m.pv.pool)
+	}
+	keys(m, "esc", "5")
+	clickZone(t, m, "pane/4", tea.MouseButtonLeft)
+	if m.cfg.pane != paneListeners {
+		t.Fatalf("section click: pane %d", m.cfg.pane)
+	}
+	clickZone(t, m, "row/config/1", tea.MouseButtonLeft)
+	if m.cfg.cur[paneListeners] != 1 || m.depth() != 2 {
+		t.Fatalf("config row click: cur %d depth %d", m.cfg.cur[paneListeners], m.depth())
+	}
+}
+
+func TestZones(t *testing.T) {
+	var z zones
+	screen := "ab" + z.mark("one", "cd") + "e\n" + z.mark("box", "┌─┐\n│x│\n└─┘") + "\n" + z.mark("cut", "xyz")
+	// Drop the last end marker, as a truncation past it would.
+	screen = screen[:strings.LastIndex(screen, "\x1b[")]
+	out := z.scan(screen)
+	if out != "abcde\n┌─┐\n│x│\n└─┘\nxyz" {
+		t.Fatalf("stripped %q", out)
+	}
+	for _, tc := range []struct {
+		x, y int
+		want string
+	}{{2, 0, "one"}, {3, 0, "one"}, {4, 0, ""}, {1, 2, "box"}, {2, 3, "box"}, {3, 2, ""}, {2, 4, "cut"}, {0, 9, ""}} {
+		if got := z.hit(tc.x, tc.y); got != tc.want {
+			t.Errorf("hit(%d,%d) = %q, want %q", tc.x, tc.y, got, tc.want)
+		}
+	}
+}
+
+// x exports the span as Markdown and JSON, X the selected fault alone.
+func TestHealthExport(t *testing.T) {
+	f := newFake()
+	now := time.Now()
+	hop1 := khistory.Series{Chain: "main", Hop: 1, Link: "x2"}
+	f.history = []khistory.Record{
+		{Time: now.Add(-30 * time.Minute), Kind: khistory.Event, Series: hop1, What: "fault", Cause: "dpi-tls-block", Confidence: "high", Detail: []string{"TLS reset"}},
+		{Time: now.Add(-25 * time.Minute), Kind: khistory.Event, Series: hop1, What: "clear", Cause: "dpi-tls-block", Detail: []string{"probe ok"}},
+		{Time: now.Add(-10 * time.Minute), Kind: khistory.Event, Series: hop1, What: "fault", Cause: "auth-rejected"},
+		{Time: now.Add(-28 * time.Minute), Kind: khistory.Sample, Series: hop1, Stats: khistory.Stats{ProbeFail: 3}},
+	}
+	m := start(f)
+	dir := t.TempDir()
+	keys(m, "6", "x")
+	if m.hv.export == nil || !m.typing() {
+		t.Fatal("no export form")
+	}
+	m.hv.export.inputs[0].SetValue(filepath.Join(dir, "all"))
+	keys(m, "enter")
+	if m.hv.export != nil || !strings.Contains(m.msg, "exported 2 faults") {
+		t.Fatalf("export: form %v, footer %q", m.hv.export, m.msg)
+	}
+	md, err := os.ReadFile(filepath.Join(dir, "all.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(md), "# kudzu health report: node") || !strings.Contains(string(md), "cleared after 5m (probe ok)") {
+		t.Errorf("markdown:\n%s", md)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "all.json")); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("json: %v %v", fi, err)
+	}
+	// The selected fault alone: the newest is first.
+	keys(m, "down", "down", "X")
+	m.hv.export.inputs[0].SetValue(filepath.Join(dir, "one"))
+	keys(m, "enter")
+	var doc struct {
+		Faults []struct{ Cause string }
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, "one.json"))
+	if err := json.Unmarshal(b, &doc); err != nil || len(doc.Faults) != 1 || doc.Faults[0].Cause != "dpi-tls-block" {
+		t.Fatalf("one fault: %v %+v\n%s", err, doc, m.msg)
 	}
 }

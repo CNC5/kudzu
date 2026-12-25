@@ -2,9 +2,11 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"kudzu/internal/control"
 	"kudzu/internal/diag"
 	khistory "kudzu/internal/history"
+	"kudzu/internal/postmortem"
 )
 
 const (
@@ -23,11 +26,8 @@ const (
 	healthBuckets = 96
 	// healthEvents caps the events loaded for the span.
 	healthEvents = 1000
-	// aroundSpan is how far before and after an event its detail charts
-	// the series' samples (past its end too, by aroundTail); nearbySpan how
-	// far the related events it lists are.
-	aroundSpan = 10 * time.Minute
-	aroundTail = 5 * time.Minute
+	// nearbySpan is how far the related events an event's detail lists
+	// are (its samples span postmortem.Row.Window).
 	nearbySpan = 5 * time.Minute
 	// sideBySide is the width from which the detail sits beside the list.
 	sideBySide = 140
@@ -48,6 +48,12 @@ type (
 		err             error
 	}
 	historyTick struct{ gen int }
+	// exportMsg is an export's outcome.
+	exportMsg struct {
+		paths  []string
+		faults int
+		err    error
+	}
 	// aroundMsg is the samples around the event keyed key.
 	aroundMsg struct {
 		key     string
@@ -57,11 +63,8 @@ type (
 )
 
 // eventRow is one recorded event and, for a fault or a hold, the event
-// that ended it (nil: none in the history loaded).
-type eventRow struct {
-	rec khistory.Record
-	end *khistory.Record
-}
+// that ended it.
+type eventRow struct{ postmortem.Row }
 
 // around is the samples charted in an event's detail.
 type around struct {
@@ -92,6 +95,10 @@ type healthView struct {
 	focus  bool
 	dOff   int
 	around map[string]*around
+	// export is the export form while open; exporting what its submit
+	// starts.
+	export    *form
+	exporting tea.Cmd
 }
 
 func newHealthView() healthView {
@@ -126,32 +133,14 @@ func (m *Model) fetchHistory() tea.Cmd {
 	}
 }
 
-// pairEvents gives every event (oldest first) its end: a fault ends at the
-// chain's next clear or fault (which replaces it), a hold at the next
-// recover.
+// pairEvents pairs events (oldest first) with their ends.
 func pairEvents(recs []khistory.Record) []eventRow {
-	rows := make([]eventRow, len(recs))
-	for i, r := range recs {
-		rows[i].rec = r
-		var ends func(khistory.Record) bool
-		switch r.What {
-		case "fault":
-			ends = func(e khistory.Record) bool {
-				return e.Series.Chain == r.Series.Chain && (e.What == "clear" || e.What == "fault")
-			}
-		case "hold":
-			ends = func(e khistory.Record) bool { return e.What == "recover" }
-		default:
-			continue
-		}
-		for _, e := range recs[i+1:] {
-			if ends(e) {
-				rows[i].end = &e
-				break
-			}
-		}
+	rows := postmortem.Pair(recs)
+	out := make([]eventRow, len(rows))
+	for i, r := range rows {
+		out[i] = eventRow{r}
 	}
-	return rows
+	return out
 }
 
 // durHuman is d to the second without its zero tail: 3m, 1h2m, 45s.
@@ -167,40 +156,25 @@ func durHuman(d time.Duration) string {
 }
 
 func where(s khistory.Series) string {
-	if s.Chain == "" {
-		return "host"
+	switch {
+	case s.Chain != "":
+		return fmt.Sprintf("%s hop %d", s.Chain, s.Hop)
+	case s.Pool != "":
+		return "pool " + s.Pool
 	}
-	return fmt.Sprintf("%s hop %d", s.Chain, s.Hop)
+	return "host"
 }
 
-// rowKey names an event, for the samples fetched around it.
-func rowKey(r khistory.Record) string {
-	return fmt.Sprintf("%d/%s/%d/%s", r.Time.UnixNano(), r.Series.Chain, r.Series.Hop, r.What)
-}
-
-// open reports whether a fault or hold with no end is still in force.
-func (r eventRow) open(s *control.Status) bool {
-	if r.end != nil || s == nil {
-		return false
-	}
-	switch r.rec.What {
-	case "fault":
-		c := s.Chain(r.rec.Series.Chain)
-		return c != nil && c.Fault != nil && c.Fault.Cause == r.rec.Cause
-	case "hold":
-		return s.Local != nil && s.Local.Held
-	}
-	return false
-}
+func rowKey(r khistory.Record) string { return postmortem.Key(r) }
 
 // lasted is how long a fault or hold lasted, or how long it has been open.
 func (r eventRow) lasted(s *control.Status) string {
 	switch {
-	case r.end != nil:
-		return durHuman(r.end.Time.Sub(r.rec.Time))
-	case r.open(s):
-		return "open " + durHuman(time.Since(r.rec.Time))
-	case r.rec.What == "fault" || r.rec.What == "hold":
+	case r.End != nil:
+		return durHuman(r.End.Time.Sub(r.Rec.Time))
+	case r.Open(s):
+		return "open " + durHuman(time.Since(r.Rec.Time))
+	case r.Rec.What == "fault" || r.Rec.What == "hold":
 		return "—"
 	}
 	return ""
@@ -211,7 +185,7 @@ func (r eventRow) lasted(s *control.Status) string {
 func (h *healthView) refresh(m *Model) {
 	var sel string
 	if h.tbl.cur < len(h.rows) {
-		sel = rowKey(h.rows[h.tbl.cur].rec)
+		sel = rowKey(h.rows[h.tbl.cur].Rec)
 	}
 	all := pairEvents(h.events)
 	h.rows = h.rows[:0]
@@ -220,17 +194,17 @@ func (h *healthView) refresh(m *Model) {
 	cur := -1
 	for i := len(all) - 1; i >= 0; i-- {
 		r := all[i]
-		if !h.all && !slices.Contains(faultKinds, r.rec.What) {
+		if !h.all && !slices.Contains(faultKinds, r.Rec.What) {
 			continue
 		}
-		e := r.rec
+		e := r.Rec
 		row := []string{e.Time.Local().Format("01-02 15:04:05"), where(e.Series), e.What, e.Cause, e.Confidence, r.lasted(m.status), e.Series.Link}
 		if !h.filter.match(strings.Join(row, " ") + " " + e.Series.Pool + " " + e.Addr + " " + strings.Join(e.Detail, " ")) {
 			continue
 		}
 		st := lipgloss.NewStyle()
 		switch {
-		case r.open(m.status):
+		case r.Open(m.status):
 			st = errStyle
 		case e.What == "fault" || e.What == "hold":
 			st = warnStyle
@@ -265,29 +239,18 @@ func (h *healthView) fetchAround(m *Model) tea.Cmd {
 	if !ok {
 		return nil
 	}
-	key := rowKey(r.rec)
+	key := rowKey(r.Rec)
 	if h.around[key] != nil {
 		return nil
 	}
-	from, to := r.rec.Time.Add(-aroundSpan), r.rec.Time.Add(aroundSpan)
-	now := time.Now()
-	if r.end != nil {
-		if t := r.end.Time.Add(aroundTail); t.After(to) {
-			to = t
-		}
-	} else if r.open(m.status) {
-		to = now
-	}
-	if to.After(now) {
-		to = now
-	}
+	from, to := r.Window(r.Open(m.status), time.Now())
 	// Minutes, or as many buckets as the detail has room for.
 	step := time.Minute
 	if n := time.Duration(h.chartWidth(m)); to.Sub(from) > n*time.Minute {
 		step = (to.Sub(from) / n).Truncate(time.Minute) + time.Minute
 	}
 	h.around[key] = &around{step: step}
-	api, s := m.api, r.rec.Series
+	api, s := m.api, r.Rec.Series
 	hop := s.Hop
 	return func() tea.Msg {
 		smp, err := call(func(ctx context.Context) ([]khistory.Record, error) {
@@ -318,6 +281,12 @@ func (h *healthView) update(m *Model, msg tea.Msg) tea.Cmd {
 		if a := h.around[msg.key]; a != nil {
 			a.samples, a.err, a.done = msg.samples, msg.err, true
 		}
+	case exportMsg:
+		if msg.err != nil {
+			m.note("export: "+describeErr(msg.err), true)
+			return nil
+		}
+		m.note(fmt.Sprintf("exported %d fault%s: %s", msg.faults, plural(msg.faults), strings.Join(msg.paths, ", ")), false)
 	}
 	return nil
 }
@@ -327,18 +296,48 @@ func (h *healthView) reload(m *Model) tea.Cmd {
 	return m.fetchHistory()
 }
 
+// pair moves between the list and the detail beside it (side by side,
+// they are a horizontal pair): → from the list, ← from the detail.
+func (h *healthView) pair(m *Model, depth, dir int) (int, bool) {
+	if _, dw := h.layout(m); dw == 0 {
+		return 0, false
+	}
+	switch {
+	case depth == 1 && dir > 0:
+		if _, ok := h.selected(); ok {
+			return 2, true
+		}
+	case depth == 2 && dir < 0:
+		return 1, true
+	}
+	return 0, false
+}
+
 func (h *healthView) key(m *Model, k tea.KeyMsg) tea.Cmd {
+	if h.export != nil {
+		done, cmd := h.export.key(k)
+		if done {
+			h.export = nil
+			cmd = tea.Batch(cmd, h.exporting)
+			h.exporting = nil
+		}
+		return cmd
+	}
 	if h.filter.active {
 		cmd := h.filter.key(k)
 		h.refresh(m)
 		return tea.Batch(cmd, h.fetchAround(m))
 	}
 	key := k.String()
-	if h.focus {
+	if m.depth() == 2 {
 		switch key {
-		case "esc", "enter", "left", "h":
-			h.focus = false
+		case "esc", "enter":
+			m.up()
+			return nil
 		case "up", "k":
+			if h.dOff == 0 {
+				m.up()
+			}
 			h.dOff--
 		case "down", "j":
 			h.dOff++
@@ -351,22 +350,42 @@ func (h *healthView) key(m *Model, k tea.KeyMsg) tea.Cmd {
 		case "end", "G":
 			h.dOff = 1 << 20
 		default:
-			h.focus = false
-			return h.key(m, k)
+			return h.act(m, key)
 		}
 		h.dOff = max(h.dOff, 0)
 		return nil
 	}
 	switch key {
-	case "/":
-		return h.filter.start()
 	case "esc":
-		h.filter.clear()
-		h.refresh(m)
-	case "enter", "right", "l":
-		if _, ok := h.selected(); ok {
-			h.focus = true
+		if h.filter.clear() {
+			h.refresh(m)
+			return h.fetchAround(m)
 		}
+		return m.escape()
+	case "enter":
+		if _, ok := h.selected(); ok {
+			m.setDepth(2)
+		}
+		return nil
+	case "up", "k":
+		if h.tbl.cur == 0 {
+			m.up()
+			return nil
+		}
+	}
+	if h.tbl.key(key) {
+		h.dOff = 0
+		return h.fetchAround(m)
+	}
+	return h.act(m, key)
+}
+
+// act runs the tab's commands, from any level.
+func (h *healthView) act(m *Model, key string) tea.Cmd {
+	switch key {
+	case "/":
+		m.setDepth(1)
+		return h.filter.start()
 	case "a":
 		h.all = !h.all
 		h.refresh(m)
@@ -385,10 +404,18 @@ func (h *healthView) key(m *Model, k tea.KeyMsg) tea.Cmd {
 		}
 	case "r":
 		return h.reload(m)
+	case "x":
+		h.exportForm(m, false)
+	case "X":
+		if _, ok := h.selected(); !ok {
+			m.note("select a fault to export it alone", true)
+			return nil
+		}
+		h.exportForm(m, true)
 	case "D":
 		chain := ""
 		if r, ok := h.selected(); ok {
-			chain = r.rec.Series.Chain
+			chain = r.Rec.Series.Chain
 		}
 		if chain == "" && m.status != nil && len(m.status.Chains) > 0 {
 			chain = m.status.Chains[0].Name
@@ -398,27 +425,101 @@ func (h *healthView) key(m *Model, k tea.KeyMsg) tea.Cmd {
 			return nil
 		}
 		m.confirm(fmt.Sprintf("diagnose chain %s now (checks as the visibility profile allows, fails nothing over)?", chain), m.diagnose(chain, -1))
-	default:
-		if h.tbl.key(key) {
-			h.dOff = 0
-		}
+		return nil
 	}
 	return h.fetchAround(m)
 }
 
-func (h *healthView) bindings() []binding {
+// parseSpan reads a span: a Go duration or a number of days ("7d").
+func parseSpan(s string) (time.Duration, error) {
+	if d, ok := strings.CutSuffix(s, "d"); ok {
+		n, err := strconv.Atoi(d)
+		if err != nil || n <= 0 {
+			return 0, fmt.Errorf("span: %q is not a number of days", s)
+		}
+		return time.Duration(n) * 24 * time.Hour, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("span: want a duration like 6h or 7d, not %q", s)
+	}
+	return d, nil
+}
+
+// exportForm asks where to write a post-mortem of the span (only: of the
+// selected fault alone) and starts it on enter.
+func (h *healthView) exportForm(m *Model, only bool) {
+	node := ""
+	if m.status != nil {
+		node = m.status.Name
+	}
+	now := time.Now()
+	fields := []field{{"file prefix", postmortem.DefaultPrefix(node, now), "writes <prefix>.md and <prefix>.json"}}
+	title := "export the health history (Markdown + JSON)"
+	var sel eventRow
+	if only {
+		sel, _ = h.selected()
+		title = fmt.Sprintf("export %s %s at %s (Markdown + JSON)", sel.Rec.What, sel.Rec.Cause, where(sel.Rec.Series))
+	} else {
+		fields = append(fields, field{"span", spanLabel(h.spanDur()), "how far back: 6h, 24h, 7d…"})
+	}
+	api, st, version := m.api, m.status, m.version
+	h.export = newForm(title, fields, func(v []string) error {
+		if v[0] == "" {
+			return errors.New("file prefix: required")
+		}
+		prefix := v[0]
+		from, to := now.Add(-h.spanDur()), now
+		if only {
+			from, to = sel.Window(sel.Open(st), now)
+		} else {
+			span, err := parseSpan(v[1])
+			if err != nil {
+				return err
+			}
+			from = now.Add(-span)
+		}
+		h.exporting = func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*callTimeout)
+			defer cancel()
+			in, err := postmortem.Collect(ctx, api, from, to, "")
+			if err != nil {
+				return exportMsg{err: err}
+			}
+			in.Status, in.Version = st, version
+			if st != nil {
+				in.Node = st.Name
+			}
+			if only {
+				in.Only = rowKey(sel.Rec)
+			}
+			rep := postmortem.Build(in)
+			paths, err := rep.WriteFiles(prefix, postmortem.Formats)
+			return exportMsg{paths: paths, faults: len(rep.Faults), err: err}
+		}
+		return nil
+	})
+}
+
+func (h *healthView) bindings(depth int) []binding {
 	switch {
+	case h.export != nil:
+		return []binding{{"enter", "export"}, {"tab", "next field"}, {"esc", "cancel"}}
 	case h.filter.active:
 		return []binding{{"enter", "keep filter"}, {"esc", "cancel"}}
-	case h.focus:
-		return []binding{{"↑/↓", "scroll detail"}, {"pgup/pgdn", "page"}, {"esc", "back to the list"}}
+	case depth == 2:
+		return []binding{{"↑/↓", "scroll detail"}, {"pgup/pgdn", "page"}, {"esc/←", "back to the list"}, {"x", "export span"}, {"X", "export this fault"}}
 	}
 	all := binding{"a", "all events"}
 	if h.all {
 		all = binding{"a", "faults only"}
 	}
-	return []binding{{"↑/↓", "event"}, {"enter", "scroll detail"}, all, {"[/]", "span"}, {"c", "charts"},
-		{"D", "diagnose now"}, {"r", "reload"}, {"/", "filter"}}
+	move := []binding{{"↑/↓", "event"}, {"enter/→", "detail"}}
+	if depth == 0 {
+		move = []binding{{"←/→", "tab"}, {"↓", "events"}}
+	}
+	return append(move, all, binding{"[/]", "span"}, binding{"x", "export"}, binding{"X", "export fault"}, binding{"c", "charts"},
+		binding{"D", "diagnose now"}, binding{"r", "reload"}, binding{"/", "filter"})
 }
 
 func (h *healthView) title(m *Model) string {
@@ -453,6 +554,9 @@ func (h *healthView) view(m *Model) string {
 	s := m.status
 	if s == nil {
 		return dimStyle.Render("\n  waiting for the daemon…")
+	}
+	if h.export != nil {
+		return h.export.view(m.innerW()) + "\n  " + dimStyle.Render("files are written 0600 in the TUI's directory unless the prefix has a path; they name servers when you own the daemon") + "\n"
 	}
 	w, ht := m.innerW(), m.innerH()
 	var top []string
@@ -501,8 +605,9 @@ func (h *healthView) view(m *Model) string {
 	}
 	lw, dw := h.layout(m)
 	if dw > 0 {
+		h.tbl.focused = m.depth() == 1
 		left := strings.Split(fit(h.tbl.view(lw, rest, empty), lw, rest), "\n")
-		right := strings.Split(fit(h.detail(m, dw, rest), dw, rest), "\n")
+		right := strings.Split(h.detailZone(m, dw, rest), "\n")
 		for i := range left {
 			b.WriteString(pad(left[i], lw) + frameStyle.Render("│") + right[i] + "\n")
 		}
@@ -510,9 +615,10 @@ func (h *healthView) view(m *Model) string {
 	}
 	th := min(max(rest/3, 4), len(h.rows)+1)
 	th = max(th, 2)
+	h.tbl.focused = m.depth() == 1
 	b.WriteString(fit(h.tbl.view(w, th, empty), w, th) + "\n")
 	b.WriteString(frameStyle.Render(strings.Repeat("─", w)) + "\n")
-	b.WriteString(h.detail(m, w, max(rest-th-1, 1)))
+	b.WriteString(h.detailZone(m, w, max(rest-th-1, 1)))
 	return b.String()
 }
 
@@ -538,6 +644,16 @@ func (h *healthView) charts(m *Model, w int) []string {
 	return out
 }
 
+// detailZone is the detail in exactly w×ht cells, marked as the "detail"
+// mouse zone.
+func (h *healthView) detailZone(m *Model, w, ht int) string {
+	lines := strings.Split(fit(h.detail(m, w, ht), w, ht), "\n")
+	for i, l := range lines {
+		lines[i] = pad(l, w)
+	}
+	return m.zones.mark("detail", strings.Join(lines, "\n"))
+}
+
 // detail is the selected event's every recorded datum, scrolled to dOff,
 // in w×ht.
 func (h *healthView) detail(m *Model, w, ht int) string {
@@ -559,7 +675,7 @@ func (h *healthView) detail(m *Model, w, ht int) string {
 }
 
 func (h *healthView) detailLines(m *Model, r eventRow, w int) []string {
-	e := r.rec
+	e := r.Rec
 	var out []string
 	const kw = 11
 	add := func(k, v string) {
@@ -572,9 +688,12 @@ func (h *healthView) detailLines(m *Model, r eventRow, w int) []string {
 	}
 	add("event", titleStyle.Render(e.What)+" "+e.Cause)
 	add("time", fmt.Sprintf("%s (%s ago)", e.Time.Local().Format("2006-01-02 15:04:05"), durHuman(time.Since(e.Time))))
-	if e.Series.Chain == "" {
+	switch {
+	case e.Series.Chain == "" && e.Series.Pool != "":
+		add("where", "pool "+e.Series.Pool)
+	case e.Series.Chain == "":
 		add("where", "this host")
-	} else {
+	default:
 		at := fmt.Sprintf("chain %s · hop %d", e.Series.Chain, e.Series.Hop)
 		if e.Series.Pool != "" {
 			at += " · pool " + e.Series.Pool
@@ -605,6 +724,12 @@ func (h *healthView) detailLines(m *Model, r eventRow, w int) []string {
 	if o := r.outcome(m.status); o != "" {
 		add("outcome", o)
 	}
+	if t := e.Attrs["trigger"]; t != "" {
+		add("noticed by", t)
+	}
+	if !diagnosis && len(e.Attrs) > 0 {
+		add("detail", postmortem.Describe(postmortem.EventOf(e)))
+	}
 	if len(e.Detail) > 0 {
 		label := "evidence"
 		if !diagnosis {
@@ -622,6 +747,19 @@ func (h *healthView) detailLines(m *Model, r eventRow, w int) []string {
 		}
 	} else if diagnosis {
 		add("evidence", dimStyle.Render("none recorded"))
+	}
+	if ev := e.Attrs["evidence"]; ev != "" {
+		if snap, err := diag.ParseSnapshot(ev); err == nil {
+			out = append(out, "", " "+dimStyle.Render("measurements"))
+			out = append(out, snapshotLines(snap, w)...)
+		}
+	}
+	if acts := h.during(r); len(acts) > 0 {
+		out = append(out, "", " "+dimStyle.Render("while it lasted"))
+		for _, a := range acts {
+			out = append(out, truncate(fmt.Sprintf("   %s %+6s  %-9s %s", a.Time.Local().Format("15:04:05"), signed(a.Time.Sub(e.Time)), a.What,
+				postmortem.Describe(postmortem.EventOf(a))), w))
+		}
 	}
 	out = append(out, "")
 	out = append(out, h.aroundLines(m, r, w)...)
@@ -649,30 +787,156 @@ func signed(d time.Duration) string {
 	return "+" + durHuman(d)
 }
 
+// during are the failovers, link changes and core exits on a fault's chain
+// from its start to its end (or now).
+func (h *healthView) during(r eventRow) []khistory.Record {
+	if r.Rec.What != "fault" && r.Rec.What != "hold" {
+		return nil
+	}
+	var out []khistory.Record
+	for _, e := range h.events {
+		switch e.What {
+		case "failover", "select", "restart", "unit-exit", "refresh":
+		default:
+			continue
+		}
+		if r.Rec.Series.Chain != "" && e.Series.Chain != r.Rec.Series.Chain || e.Time.Before(r.Rec.Time) || r.End != nil && e.Time.After(r.End.Time) {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+// snapshotLines render a diagnosis's measurements: the local network and
+// server checks, the probes, the route's flows and the core's log signals.
+func snapshotLines(s diag.Snapshot, w int) []string {
+	var out []string
+	line := func(l string) { out = append(out, truncate("   "+l, w)) }
+	mark := func(ok bool) string {
+		if ok {
+			return okStyle.Render("✓")
+		}
+		return errStyle.Render("✗")
+	}
+	or := func(o diag.Outcome) string {
+		if o == diag.NotRun {
+			return "–"
+		}
+		return string(o)
+	}
+	if l := s.Local; l != nil && l.Checked {
+		t := "local    " + l.Iface + " " + l.Oper
+		if l.Gateway != "" {
+			t += " · gateway " + l.Gateway + " " + strings.ToLower(l.Neigh)
+		}
+		if l.GatewayProbe != "" {
+			t += fmt.Sprintf(" · probe %s %.1fms", l.GatewayProbe, l.GatewayRTTms)
+		}
+		if l.DNS != "" {
+			t += " · dns " + string(l.DNS)
+		}
+		line(t)
+	}
+	if c := s.Control; c != nil {
+		var tcp []string
+		for _, o := range c.TCP {
+			tcp = append(tcp, or(o))
+		}
+		line(fmt.Sprintf("control  tcp %s · tls %s", strings.Join(tcp, " "), or(c.TLS)))
+	}
+	if sv := s.Server; sv != nil {
+		via := "direct"
+		if sv.Via >= 0 {
+			via = fmt.Sprintf("via hop %d", sv.Via)
+		}
+		if sv.UDP {
+			line("server   " + via + ": over UDP, not checked")
+		} else {
+			line(fmt.Sprintf("server   %s: tcp %s · tls real SNI %s · benign SNI %s", via, or(sv.TCP), or(sv.TLSReal), or(sv.TLSBenign)))
+		}
+	}
+	for i, p := range s.Prefix {
+		hops := "hop 0"
+		if i > 0 {
+			hops = fmt.Sprintf("hops 0-%d", i)
+		}
+		line(fmt.Sprintf("prefix   %s %-8s %s %s · connect %.0fms tls %.0fms ttfb %.0fms", mark(p.OK), hops, p.Stage, or(p.Outcome), p.ConnectMs, p.TLSms, p.TTFBms))
+	}
+	if len(s.Exit) > 0 {
+		var strip strings.Builder
+		var last *diag.ProbeSnapshot
+		for i, p := range s.Exit {
+			strip.WriteString(mark(p.OK))
+			if !p.OK {
+				last = &s.Exit[i]
+			}
+		}
+		t := "exit     " + strip.String()
+		if last != nil {
+			t += fmt.Sprintf("  last failure: %s %s after %s", last.Stage, or(last.Outcome), control.BytesHuman(last.Body))
+		}
+		line(t)
+	}
+	if len(s.Flows) > 0 {
+		fl := append([]diag.FlowSnapshot(nil), s.Flows...)
+		sort.SliceStable(fl, func(i, j int) bool { return fl[i].Up+fl[i].Down > fl[j].Up+fl[j].Down })
+		line(fmt.Sprintf("flows    %d, the largest:", len(fl)))
+		line(dimStyle.Render(fmt.Sprintf("  %-8s %9s %9s %8s %8s %10s", "state", "up", "down", "dur", "idle", "unanswered")))
+		for _, f := range fl[:min(len(fl), 10)] {
+			state := "closed"
+			switch {
+			case f.Open:
+				state = "open"
+			case f.Failed:
+				state = "failed"
+			}
+			line(fmt.Sprintf("  %-8s %9s %9s %8s %8s %10s", state, control.BytesHuman(f.Up), control.BytesHuman(f.Down),
+				durHuman(time.Duration(f.DurMs*float64(time.Millisecond))), durHuman(time.Duration(f.IdleMs*float64(time.Millisecond))), control.BytesHuman(f.Unanswered)))
+		}
+	}
+	if len(s.Signals) > 0 {
+		keys := make([]string, 0, len(s.Signals))
+		for k := range s.Signals {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var parts []string
+		for _, k := range keys {
+			parts = append(parts, fmt.Sprintf("%s×%d", k, s.Signals[k]))
+		}
+		line("signals  " + strings.Join(parts, " "))
+	}
+	if s.UnitExits > 0 {
+		line(fmt.Sprintf("exits    %d %s", s.UnitExits, s.UnitErr))
+	}
+	return out
+}
+
 // outcome is how a fault or hold ended.
 func (r eventRow) outcome(s *control.Status) string {
-	e := r.rec
+	e := r.Rec
 	if e.What != "fault" && e.What != "hold" {
 		return ""
 	}
-	if r.end == nil {
-		if r.open(s) {
+	if r.End == nil {
+		if r.Open(s) {
 			return errStyle.Render("still open after " + durHuman(time.Since(e.Time)))
 		}
 		return dimStyle.Render("no end recorded (the daemon restarted, or the history stops)")
 	}
-	d := durHuman(r.end.Time.Sub(e.Time))
+	d := durHuman(r.End.Time.Sub(e.Time))
 	why := ""
-	if len(r.end.Detail) > 0 {
-		why = ": " + r.end.Detail[0]
+	if len(r.End.Detail) > 0 {
+		why = ": " + r.End.Detail[0]
 	}
-	switch r.end.What {
+	switch r.End.What {
 	case "clear":
 		return okStyle.Render(fmt.Sprintf("cleared after %s", d)) + why
 	case "recover":
 		return okStyle.Render(fmt.Sprintf("held %s, recovered", d)) + why
 	case "fault":
-		return warnStyle.Render(fmt.Sprintf("replaced after %s by %s at %s", d, r.end.Cause, where(r.end.Series)))
+		return warnStyle.Render(fmt.Sprintf("replaced after %s by %s at %s", d, r.End.Cause, where(r.End.Series)))
 	}
 	return ""
 }
@@ -682,13 +946,13 @@ func (r eventRow) outcome(s *control.Status) string {
 func (h *healthView) nearby(r eventRow) []khistory.Record {
 	var out []khistory.Record
 	for _, e := range h.events {
-		if e.Time.Equal(r.rec.Time) && e.What == r.rec.What && e.Series == r.rec.Series {
+		if e.Time.Equal(r.Rec.Time) && e.What == r.Rec.What && e.Series == r.Rec.Series {
 			continue
 		}
-		if e.Series.Chain != r.rec.Series.Chain && e.Series.Chain != "" {
+		if e.Series.Chain != r.Rec.Series.Chain && e.Series.Chain != "" {
 			continue
 		}
-		if d := e.Time.Sub(r.rec.Time); d < -nearbySpan || d > nearbySpan {
+		if d := e.Time.Sub(r.Rec.Time); d < -nearbySpan || d > nearbySpan {
 			continue
 		}
 		out = append(out, e)
@@ -699,7 +963,7 @@ func (h *healthView) nearby(r eventRow) []khistory.Record {
 // aroundLines chart the event's series around it, with the event (▲) and
 // its end (△) marked.
 func (h *healthView) aroundLines(m *Model, r eventRow, w int) []string {
-	a := h.around[rowKey(r.rec)]
+	a := h.around[rowKey(r.Rec)]
 	label := " " + dimStyle.Render("around it")
 	switch {
 	case a == nil || !a.done:
@@ -707,9 +971,9 @@ func (h *healthView) aroundLines(m *Model, r eventRow, w int) []string {
 	case a.err != nil:
 		return []string{label + " " + dimStyle.Render(describeErr(a.err))}
 	}
-	host := r.rec.Series.Chain == ""
+	host := r.Rec.Series.Chain == ""
 	bs := buckets(a.samples, func(s khistory.Series) bool {
-		return s.Chain == r.rec.Series.Chain && s.Hop == r.rec.Series.Hop
+		return s.Chain == r.Rec.Series.Chain && s.Hop == r.Rec.Series.Hop
 	})
 	if len(bs) == 0 {
 		return []string{label + dimStyle.Render(" no samples recorded")}
@@ -761,13 +1025,13 @@ func (h *healthView) aroundLines(m *Model, r eventRow, w int) []string {
 			}
 		}
 	}
-	if r.end != nil {
-		mark(r.end.Time, '△')
+	if r.End != nil {
+		mark(r.End.Time, '△')
 	}
-	mark(r.rec.Time, '▲')
-	legend := "▲ " + r.rec.What
-	if r.end != nil {
-		legend += " · △ " + r.end.What
+	mark(r.Rec.Time, '▲')
+	legend := "▲ " + r.Rec.What
+	if r.End != nil {
+		legend += " · △ " + r.End.What
 	}
 	out = append(out, " "+pad("", 11)+" "+warnStyle.Render(string(marks))+"  "+dimStyle.Render(legend))
 	return out

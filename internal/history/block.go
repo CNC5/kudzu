@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"time"
 
 	"kudzu/internal/diag"
@@ -22,19 +23,34 @@ import (
 //	fields    numFields columns of varint deltas from the series' previous
 //	          value in the block (samples only)
 //	events    per event: uvarint what, cause, confidence and addr string
-//	          index + 1 (0: none), uvarint detail count and indexes
+//	          index + 1 (0: none), uvarint detail count and indexes; from
+//	          version 2, uvarint attr count and key, value indexes each
 //
 // The frame around it on disk is magic, uvarint-free fixed header:
-// "KZB1" | uint32 payload length | uint32 CRC-32 (IEEE) of the payload.
+// "KZB<version>" | uint32 payload length | uint32 CRC-32 (IEEE) of the
+// payload. Version 1 blocks (no attrs) still read; new ones are version 2.
 const (
-	frameMagic  = "KZB1"
-	frameHeader = 12
+	frameMagicV1 = "KZB1"
+	frameMagic   = "KZB2"
+	frameHeader  = 12
 )
+
+// blockVersion is the version a frame's magic names (0: not a frame).
+func blockVersion(magic []byte) int {
+	switch string(magic) {
+	case frameMagicV1:
+		return 1
+	case frameMagic:
+		return 2
+	}
+	return 0
+}
 
 var errCorrupt = errors.New("history: corrupt block")
 
-// encodeBlock encodes recs (time-ordered) with series ids ids.
-func encodeBlock(recs []Record, ids []uint32) ([]byte, error) {
+// encodeBlock encodes recs (time-ordered) with series ids ids, as block
+// version (1 drops attrs; only tests write it).
+func encodeBlock(recs []Record, ids []uint32, version int) ([]byte, error) {
 	var strs []string
 	strIdx := map[string]uint64{}
 	str := func(s string) uint64 {
@@ -60,6 +76,19 @@ func encodeBlock(recs []Record, ids []uint32) ([]byte, error) {
 		ev = binary.AppendUvarint(ev, uint64(len(r.Detail)))
 		for _, d := range r.Detail {
 			ev = binary.AppendUvarint(ev, str(d))
+		}
+		if version < 2 {
+			continue
+		}
+		keys := make([]string, 0, len(r.Attrs))
+		for k := range r.Attrs {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		ev = binary.AppendUvarint(ev, uint64(len(keys)))
+		for _, k := range keys {
+			ev = binary.AppendUvarint(ev, str(k))
+			ev = binary.AppendUvarint(ev, str(r.Attrs[k]))
 		}
 	}
 
@@ -164,9 +193,9 @@ func (r *reader) bytes(n uint64) []byte {
 	return v
 }
 
-// decodeBlock decodes a deflated block into records whose series are
-// still ids (Series.Hop holds nothing); series resolves them.
-func decodeBlock(payload []byte, series func(uint32) Series) ([]Record, error) {
+// decodeBlock decodes a deflated block of the given version into records;
+// series resolves their series ids.
+func decodeBlock(payload []byte, version int, series func(uint32) Series) ([]Record, error) {
 	raw, err := io.ReadAll(io.LimitReader(flate.NewReader(bytes.NewReader(payload)), 64<<20))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errCorrupt, err)
@@ -241,6 +270,20 @@ func decodeBlock(payload []byte, series func(uint32) Series) ([]Record, error) {
 			}
 			for j := uint64(0); j < nd; j++ {
 				e.Detail = append(e.Detail, str(r.uvarint()))
+			}
+			if version < 2 {
+				continue
+			}
+			na := r.uvarint()
+			if na > uint64(len(raw)) {
+				return nil, errCorrupt
+			}
+			for j := uint64(0); j < na; j++ {
+				k, v := str(r.uvarint()), str(r.uvarint())
+				if e.Attrs == nil {
+					e.Attrs = map[string]string{}
+				}
+				e.Attrs[k] = v
 			}
 		}
 	}

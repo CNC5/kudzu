@@ -41,23 +41,31 @@ func (l *leasesView) key(m *Model, k tea.KeyMsg) tea.Cmd {
 	if l.filter.active {
 		return l.filter.key(k)
 	}
-	switch k.String() {
-	case "/":
+	l.rows(m)
+	switch key := k.String(); {
+	case key == "/":
+		m.setDepth(1)
 		return l.filter.start()
-	case "esc":
-		l.filter.clear()
+	case key == "esc":
+		if !l.filter.clear() {
+			return m.escape()
+		}
+	case (key == "up" || key == "k") && l.tbl.cur == 0:
+		m.up()
 	default:
-		l.rows(m)
-		l.tbl.key(k.String())
+		l.tbl.key(key)
 	}
 	return nil
 }
 
-func (l *leasesView) bindings() []binding {
-	if l.filter.active {
+func (l *leasesView) bindings(depth int) []binding {
+	switch {
+	case l.filter.active:
 		return []binding{{"enter", "keep filter"}, {"esc", "cancel"}}
+	case depth == 0:
+		return []binding{{"←/→", "tab"}, {"↓", "leases"}, {"/", "filter"}}
 	}
-	return []binding{{"↑/↓", "lease"}, {"/", "filter"}}
+	return []binding{{"←/→", "tab"}, {"↑/↓", "lease"}, {"/", "filter"}}
 }
 
 func (l *leasesView) title(m *Model) string {
@@ -83,6 +91,7 @@ func (l *leasesView) view(m *Model) string {
 	b.WriteString("\n")
 	l.rows(m)
 	used := strings.Count(b.String(), "\n")
+	l.tbl.focused = m.depth() == 1
 	b.WriteString(l.tbl.view(m.innerW(), m.innerH()-used, "no leases"))
 	return b.String()
 }

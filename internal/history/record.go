@@ -91,8 +91,8 @@ type Record struct {
 	Series Series    `json:"series"`
 	// Stats are a sample's.
 	Stats Stats `json:"stats,omitzero"`
-	// What happened (an event): fault, clear, hold, recover, failover,
-	// unit-exit.
+	// What happened (an event): fault, clear, hold, recover, diagnose,
+	// heartbeat, failover, select, restart, unit-exit, refresh.
 	What string `json:"what,omitempty"`
 	// Cause, Confidence and Detail are a diagnosis's; Addr the server it
 	// checked.
@@ -100,6 +100,10 @@ type Record struct {
 	Confidence string   `json:"confidence,omitempty"`
 	Detail     []string `json:"detail,omitempty"`
 	Addr       string   `json:"addr,omitempty"`
+	// Attrs are an event's other facts: a diagnosis's trigger and its
+	// evidence as JSON (diag.Snapshot), a failover's from and to links, a
+	// unit exit's error, ...
+	Attrs map[string]string `json:"attrs,omitempty"`
 }
 
 // numFields is how many numbers a record's stats encode to.

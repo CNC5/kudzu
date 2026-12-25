@@ -15,9 +15,14 @@ import (
 	"kudzu/internal/config"
 	"kudzu/internal/control"
 	"kudzu/internal/history"
+	"kudzu/internal/postmortem"
 )
 
 func historyCmd(args []string) {
+	if len(args) > 0 && args[0] == "export" {
+		historyExportCmd(args[1:])
+		return
+	}
 	fs := flag.NewFlagSet("history", flag.ExitOnError)
 	since := fs.Duration("since", 24*time.Hour, "how far back to look (ignored with --from)")
 	from := fs.String("from", "", "start time (RFC 3339)")
@@ -34,9 +39,11 @@ func historyCmd(args []string) {
 	cfgPath := fs.String("config", "", "read the history of this config's dataDir directly")
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: kudzu history [flags]")
+		fmt.Fprintln(os.Stderr, "       kudzu history export [flags]")
 		fmt.Fprintln(os.Stderr, "")
 		fmt.Fprintln(os.Stderr, "Shows recorded diagnoses (events) and per-hop stats (samples). With --data-dir")
 		fmt.Fprintln(os.Stderr, "or --config the files are read directly, so a stopped daemon's history shows too.")
+		fmt.Fprintln(os.Stderr, "`export` writes a post-mortem report (Markdown and JSON) of a span instead.")
 		fs.PrintDefaults()
 	}
 	fs.Parse(args)
@@ -62,26 +69,10 @@ func historyCmd(args []string) {
 		}
 	}
 
-	var recs []history.Record
-	dir := historyDir(*dataDir, *cfgPath)
-	if dir == "" {
-		if *socket == "" {
-			*socket = discoverControlSocket()
-		}
-		recs, err = control.NewClient(*socket).History(context.Background(), q)
-		if errors.Is(err, control.ErrUnreachable) {
-			// The daemon is down: read its files.
-			if dir = historyDir("", discoverConfig()); dir == "" {
-				statusFail(err)
-			}
-		} else if err != nil {
-			statusFail(err)
-		}
-	}
-	if dir != "" {
-		if recs, err = readHistory(dir, q); err != nil {
-			historyFail(err)
-		}
+	src, _ := openHistory(*dataDir, *cfgPath, *socket)
+	recs, err := src.History(context.Background(), q)
+	if err != nil {
+		historyFail(err)
 	}
 
 	if *output == "json" {
@@ -94,6 +85,115 @@ func historyCmd(args []string) {
 		return
 	}
 	printHistory(recs)
+}
+
+// historySource is where history comes from: the daemon, or its files.
+type historySource struct {
+	client *control.Client
+	dir    string
+	// cfg names the config the files were found from, if any.
+	cfg string
+}
+
+func (h historySource) History(ctx context.Context, q control.HistoryQuery) ([]history.Record, error) {
+	if h.client != nil {
+		return h.client.History(ctx, q)
+	}
+	return readHistory(h.dir, q)
+}
+
+// openHistory picks the history to read: the files under dataDir or
+// cfgPath's dataDir when given, else the daemon at socket (discovered when
+// empty), else, when it is down, the files of the discovered config. With
+// the daemon it also returns its status.
+func openHistory(dataDir, cfgPath, socket string) (historySource, *control.Status) {
+	if dir := historyDir(dataDir, cfgPath); dir != "" {
+		return historySource{dir: dir, cfg: cfgPath}, nil
+	}
+	if socket == "" {
+		socket = discoverControlSocket()
+	}
+	c := control.NewClient(socket)
+	st, err := c.Status(context.Background())
+	if err == nil {
+		return historySource{client: c}, st
+	}
+	if !errors.Is(err, control.ErrUnreachable) {
+		statusFail(err)
+	}
+	// The daemon is down: read its files.
+	cfg := discoverConfig()
+	dir := historyDir("", cfg)
+	if dir == "" {
+		statusFail(err)
+	}
+	return historySource{dir: dir, cfg: cfg}, nil
+}
+
+func historyExportCmd(args []string) {
+	fs := flag.NewFlagSet("history export", flag.ExitOnError)
+	since := fs.Duration("since", 24*time.Hour, "how far back to report (ignored with --from)")
+	from := fs.String("from", "", "start time (RFC 3339)")
+	to := fs.String("to", "", "end time (RFC 3339; default now)")
+	chain := fs.String("chain", "", "only this chain")
+	prefix := fs.String("prefix", "", "write <prefix>.md and <prefix>.json (default kudzu-health-<node>-<time>)")
+	format := fs.String("format", strings.Join(postmortem.Formats, ","), "formats to write: md, json")
+	socket := fs.String("socket", "", "control socket path (default: discovered)")
+	dataDir := fs.String("data-dir", "", "read <dir>/history directly instead of asking the daemon")
+	cfgPath := fs.String("config", "", "read the history of this config's dataDir directly")
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "usage: kudzu history export [flags]")
+		fmt.Fprintln(os.Stderr, "")
+		fmt.Fprintln(os.Stderr, "Writes a post-mortem of a span of the history: every fault with its evidence,")
+		fmt.Fprintln(os.Stderr, "measurements, the failovers it caused and the samples around it, plus a summary")
+		fmt.Fprintln(os.Stderr, "(availability, time to recover) and the timeline. The files are 0600: they name")
+		fmt.Fprintln(os.Stderr, "servers when the daemon's owner exports them.")
+		fs.PrintDefaults()
+	}
+	fs.Parse(args)
+
+	now := time.Now()
+	start, end := now.Add(-*since), now
+	var err error
+	if *from != "" {
+		if start, err = time.Parse(time.RFC3339, *from); err != nil {
+			historyFail(fmt.Errorf("--from: %w", err))
+		}
+	}
+	if *to != "" {
+		if end, err = time.Parse(time.RFC3339, *to); err != nil {
+			historyFail(fmt.Errorf("--to: %w", err))
+		}
+	}
+	if !end.After(start) {
+		historyFail(errors.New("the span is empty: --to is not after --from"))
+	}
+	src, st := openHistory(*dataDir, *cfgPath, *socket)
+	in, err := postmortem.Collect(context.Background(), src, start, end, *chain)
+	if err != nil {
+		historyFail(err)
+	}
+	in.Status, in.Version = st, version()
+	switch {
+	case st != nil:
+		in.Node = st.Name
+	case src.cfg != "":
+		if cfg, err := config.Load(src.cfg); err == nil {
+			in.Node = cfg.Name
+		}
+	}
+	if *prefix == "" {
+		*prefix = postmortem.DefaultPrefix(in.Node, now)
+	}
+	rep := postmortem.Build(in)
+	paths, err := rep.WriteFiles(*prefix, strings.Split(*format, ","))
+	if err != nil {
+		historyFail(err)
+	}
+	fmt.Printf("%d faults, %d events from %s to %s\n", len(rep.Faults), len(rep.Events), start.Format(time.DateTime), end.Format(time.DateTime))
+	for _, p := range paths {
+		fmt.Println("wrote", p)
+	}
 }
 
 // historyDir is the history directory under dataDir, or that of the config

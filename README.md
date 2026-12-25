@@ -96,6 +96,7 @@ kudzu status --json
 kudzu tui             # live dashboard: fail over, pick links, read logs, edit config
 kudzu diag            # which hop fails and why: Wi-Fi/router, path, server, DPI, core
 kudzu history --since 48h --kind event   # past diagnoses; --kind sample for per-hop stats
+kudzu history export --since 7d          # post-mortem: kudzu-health-<node>-<time>.md and .json
 ```
 
 When a chain fails, kudzu works out why before failing over. A fault in the

@@ -20,6 +20,7 @@ import (
 func TestControlSelectAndFailover(t *testing.T) {
 	d, _ := chainDaemon(t, map[string][]string{"entry": {"e1", "e2", "e3"}, "exit": {"x1", "x2"}}, "entry", "exit")
 	ctx := context.Background()
+	events := recordedEvents(t, d, "from", "to", "trigger")
 	d.start(ctx)
 
 	if rep := d.control(ctx, ctlReq{op: "select", hop: 0, index: 2}); rep.err != nil || d.running()[0] != "e3" {
@@ -42,6 +43,11 @@ func TestControlSelectAndFailover(t *testing.T) {
 	}
 	if rep := d.control(ctx, ctlReq{op: "refresh", pool: "nope"}); rep.err == nil {
 		t.Fatal("refresh of a missing pool accepted")
+	}
+	// Every link change is in the history, naming both links.
+	want := "select:from=e1,to=e3,trigger=manual failover:from=x1,to=x2,trigger=manual restart:from=e3,to=e3,trigger=manual"
+	if got := strings.Join(events(), " "); got != want {
+		t.Errorf("events %s\nwant   %s", got, want)
 	}
 
 	rec := httptest.NewRecorder()

@@ -155,6 +155,37 @@ func TestPassiveSendsNoProbes(t *testing.T) {
 	}
 }
 
+// recordedEvents opens a history for d (before d.start) and returns a func
+// reading back its events as "what:attr=value,..." of the attrs named.
+func recordedEvents(t *testing.T, d *Daemon, attrs ...string) func() []string {
+	t.Helper()
+	d.config().DataDir = t.TempDir()
+	d.openHistory(d.config())
+	return func() []string {
+		t.Helper()
+		d.hist.Load().Flush()
+		r, err := history.OpenReadOnly(filepath.Join(d.config().DataDir, "history"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		recs, _, err := r.Query(history.Query{Kinds: []history.Kind{history.Event}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, e := range recs {
+			var kv []string
+			for _, a := range attrs {
+				if v, ok := e.Attrs[a]; ok {
+					kv = append(kv, a+"="+v)
+				}
+			}
+			out = append(out, e.What+":"+strings.Join(kv, ","))
+		}
+		return out
+	}
+}
+
 // Diagnoses, holds and their end are kept in the history, and a fault
 // clears once traffic works.
 func TestDiagnosisHistory(t *testing.T) {
@@ -186,12 +217,29 @@ func TestDiagnosisHistory(t *testing.T) {
 	for _, e := range recs {
 		whats = append(whats, e.What+":"+e.Cause)
 	}
-	want := "fault:gateway-unreachable,hold:gateway-unreachable,recover:gateway-unreachable,fault:unknown,clear:unknown"
+	want := "fault:gateway-unreachable,hold:gateway-unreachable,recover:gateway-unreachable,fault:unknown,failover:,clear:unknown"
 	if got := strings.Join(whats, ","); got != want {
 		t.Fatalf("events %s\nwant   %s", got, want)
 	}
-	if s := recs[3].Series; s.Chain != "main" || s.Hop != 0 || s.Link == "" {
+	fault := recs[3]
+	if s := fault.Series; s.Chain != "main" || s.Hop != 0 || s.Link == "" {
 		t.Errorf("fault series %+v", s)
+	}
+	// A diagnosis keeps its trigger and structured evidence.
+	if fault.Attrs["trigger"] != "dead-flows" || fault.Attrs["hops"] != "1" {
+		t.Errorf("fault attrs %v", fault.Attrs)
+	}
+	if snap, err := diag.ParseSnapshot(fault.Attrs["evidence"]); err != nil || snap.Trigger != "dead-flows" || snap.Local == nil {
+		t.Errorf("fault evidence %q: %+v, %v", fault.Attrs["evidence"], snap, err)
+	}
+	if recs[1].Attrs["trigger"] != "probe" {
+		t.Errorf("hold attrs %v", recs[1].Attrs)
+	}
+	// The failover names the links it left and took, under the old one.
+	fo := recs[4]
+	if fo.Series.Link != "a" || fo.Attrs["from"] != "a" || fo.Attrs["to"] != "b" || fo.Attrs["fromIndex"] != "0" || fo.Attrs["toIndex"] != "1" ||
+		fo.Attrs["cause"] != "unknown" || fo.Attrs["trigger"] != "dead-flows" || fo.Attrs["pool"] != "p" {
+		t.Errorf("failover %+v", fo)
 	}
 }
 

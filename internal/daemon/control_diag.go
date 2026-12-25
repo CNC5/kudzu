@@ -150,6 +150,6 @@ func (d *Daemon) handleDiagnose(w http.ResponseWriter, r *http.Request) {
 	if l.diag.Cause != diag.Unknown {
 		cr.fault.Store(l.diag)
 	}
-	d.record(eventRecord("diagnose", d.seriesOf(cr, l.diag.Hop), l.diag))
+	d.record(eventRecord("diagnose", d.seriesOf(cr, l.diag.Hop), l.diag, l.ev))
 	writeJSON(w, control.DiagnoseResult{Chain: name, Fault: *faultStatus(l.diag, true), Local: d.localStatus(true)})
 }

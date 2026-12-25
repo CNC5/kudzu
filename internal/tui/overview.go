@@ -22,16 +22,74 @@ func (o *overview) clamp(n int) {
 	o.hop = min(max(o.hop, 0), max(n-1, 0))
 }
 
+// selected is the selected hop (zero when there is none).
+func (o *overview) selected(m *Model) hopRef {
+	refs := hopsOf(m.status)
+	if o.hop < len(refs) {
+		return refs[o.hop]
+	}
+	return hopRef{}
+}
+
+func (o *overview) selectHop(m *Model, r hopRef) {
+	for i, x := range hopsOf(m.status) {
+		if x == r {
+			o.hop = i
+		}
+	}
+}
+
+// move selects the hop dir away along the selected one's chain.
+func (o *overview) move(m *Model, dir int) {
+	if m.status == nil {
+		return
+	}
+	r := o.selected(m)
+	if c := m.status.Chain(r.chain); c != nil {
+		r.i = min(max(r.i+dir, 0), len(c.Hops)-1)
+		o.selectHop(m, r)
+	}
+}
+
+// moveChain selects the hop at the same place of the chain dir away; it
+// reports false past the first or last chain.
+func (o *overview) moveChain(m *Model, dir int) bool {
+	s := m.status
+	r := o.selected(m)
+	ci := -1
+	for i, c := range s.Chains {
+		if c.Name == r.chain {
+			ci = i
+		}
+	}
+	ci += dir
+	if ci < 0 || ci >= len(s.Chains) {
+		return false
+	}
+	c := s.Chains[ci]
+	if len(c.Hops) == 0 {
+		return true
+	}
+	o.selectHop(m, hopRef{c.Name, min(r.i, len(c.Hops)-1)})
+	return true
+}
+
 func (o *overview) key(m *Model, k tea.KeyMsg) tea.Cmd {
 	s := m.status
 	if s == nil {
 		return nil
 	}
 	switch k.String() {
-	case "left", "h", "up", "k":
-		o.hop--
-	case "right", "l", "down", "j":
-		o.hop++
+	case "up", "k":
+		if !o.moveChain(m, -1) {
+			m.up()
+		}
+		return nil
+	case "down", "j":
+		o.moveChain(m, 1)
+		return nil
+	case "esc":
+		return m.escape()
 	case "a":
 		return m.action("refresh all pools", func(ctx context.Context) (control.ActionResult, error) { return m.api.Refresh(ctx, "") })
 	}
@@ -57,9 +115,12 @@ func (o *overview) key(m *Model, k tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
-func (o *overview) bindings() []binding {
-	return []binding{{"←/→", "hop"}, {"enter", "its pool"}, {"f", "fail over"}, {"R", "restart"},
-		{"D", "diagnose"}, {"r", "refresh pool"}, {"a", "refresh all"}}
+func (o *overview) bindings(depth int) []binding {
+	acts := []binding{{"f", "fail over"}, {"R", "restart"}, {"D", "diagnose"}, {"r", "refresh pool"}, {"a", "refresh all"}}
+	if depth == 0 {
+		return append([]binding{{"←/→", "tab"}, {"↓", "hops"}}, acts...)
+	}
+	return append([]binding{{"←/→", "hop"}, {"↑/↓", "chain"}, {"enter", "its pool"}}, acts...)
 }
 
 func (o *overview) title(m *Model) string {
@@ -160,7 +221,7 @@ func (o *overview) chain(m *Model, c control.ChainStatus, sel hopRef) string {
 		} else {
 			st = st.BorderForeground(lipgloss.Color("42"))
 		}
-		if sel.chain == c.Name && sel.i == i {
+		if sel.chain == c.Name && sel.i == i && m.depth() == 1 {
 			st = st.BorderStyle(lipgloss.DoubleBorder())
 		}
 		link := h.Link
@@ -176,7 +237,7 @@ func (o *overview) chain(m *Model, c control.ChainStatus, sel hopRef) string {
 		if f := c.Fault; f != nil && f.Hop == i {
 			lines = append(lines, warnStyle.Render(truncate("⚠ "+f.Cause, 24)))
 		}
-		boxes[i] = st.Render(strings.Join(lines, "\n"))
+		boxes[i] = m.zones.mark(fmt.Sprintf("hop/%s/%d", c.Name, i), st.Render(strings.Join(lines, "\n")))
 	}
 	ends := func(s string) string { return lipgloss.NewStyle().Padding(1, 0).Render(dimStyle.Render(s)) }
 	across := []string{ends(" you ─▶ ")}

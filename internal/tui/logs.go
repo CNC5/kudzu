@@ -72,49 +72,83 @@ func (l *logView) shown() []control.LogRecord {
 	return out
 }
 
-func (l *logView) key(k tea.KeyMsg, h int) tea.Cmd {
+func (l *logView) key(m *Model, k tea.KeyMsg) tea.Cmd {
 	if l.filter.active {
 		return l.filter.key(k)
 	}
-	rows := max(h, 1)
+	rows := max(m.innerH(), 1)
 	n := len(l.shown())
 	if l.follow {
 		l.off = max(n-rows, 0)
 	}
 	switch k.String() {
 	case "/":
+		m.setDepth(1)
 		return l.filter.start()
 	case "esc":
-		l.filter.clear()
-	case "l":
+		if !l.filter.clear() {
+			return m.escape()
+		}
+	case "L":
 		l.level = (l.level + 1) % len(levels)
 	case "F", "f":
 		l.follow = !l.follow
 	case "up", "k":
+		if l.off == 0 {
+			m.up()
+			return nil
+		}
 		l.off--
 		l.follow = false
+	case "enter":
+		l.follow = !l.follow
+	default:
+		l.scrollKey(k.String(), rows, n)
+		return nil
+	}
+	l.off = min(max(l.off, 0), max(n-rows, 0))
+	return nil
+}
+
+// scrollKey moves the view for a paging key; scrolling down to the end
+// resumes following.
+func (l *logView) scrollKey(key string, rows, n int) {
+	switch key {
 	case "down", "j":
 		l.off++
-	case "pgup":
+	case "pgup", "ctrl+b":
 		l.off -= rows
 		l.follow = false
-	case "pgdown", " ":
+	case "pgdown", "ctrl+f", " ":
 		l.off += rows
 	case "g", "home":
 		l.off, l.follow = 0, false
 	case "G", "end":
 		l.follow = true
+	default:
+		return
 	}
 	l.off = min(max(l.off, 0), max(n-rows, 0))
-	// Scrolling down to the end resumes following.
-	switch k.String() {
-	case "down", "j", "pgdown", " ":
+	switch key {
+	case "down", "j", "pgdown", "ctrl+f", " ":
 		l.follow = l.follow || l.off == max(n-rows, 0)
 	}
-	return nil
 }
 
-func (l *logView) bindings() []binding {
+// scroll moves the view n rows (the mouse wheel).
+func (l *logView) scroll(n, h int) {
+	rows, total := max(h, 1), len(l.shown())
+	if l.follow {
+		l.off = max(total-rows, 0)
+	}
+	if n < 0 {
+		l.follow = false
+	}
+	l.off = min(max(l.off+n, 0), max(total-rows, 0))
+	l.follow = l.follow || n > 0 && l.off == max(total-rows, 0)
+}
+
+func (l *logView) bindings(depth int) []binding {
 	if l.filter.active {
 		return []binding{{"enter", "keep filter"}, {"esc", "cancel"}}
 	}
@@ -122,7 +156,11 @@ func (l *logView) bindings() []binding {
 	if l.follow {
 		f = binding{"F", "pause"}
 	}
-	return []binding{{"↑/↓", "scroll"}, f, {"l", "level ≥" + levels[l.level]}, {"/", "filter"}, {"esc", "clear filter"}}
+	move := binding{"↑/↓", "scroll"}
+	if depth == 0 {
+		move = binding{"↓", "records"}
+	}
+	return []binding{{"←/→", "tab"}, move, f, {"L", "level ≥" + levels[l.level]}, {"/", "filter"}, {"esc", "clear filter"}}
 }
 
 func (l *logView) title() string {

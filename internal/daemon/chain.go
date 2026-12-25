@@ -16,6 +16,7 @@ import (
 	"kudzu/internal/cores"
 	"kudzu/internal/coreunit"
 	"kudzu/internal/diag"
+	"kudzu/internal/history"
 	"kudzu/internal/link"
 	"kudzu/internal/router"
 	"kudzu/internal/subscription"
@@ -476,17 +477,24 @@ func (d *Daemon) onDeath(ctx context.Context, ev hopDeath) {
 		}
 	}
 	h.deaths = append(recent, now)
+	exit := map[string]string{"core": ev.unit.Core(), "exits": strconv.Itoa(len(h.deaths))}
+	if e, ok := ev.unit.(unitErr); ok && e.Err() != nil {
+		exit["err"] = e.Err().Error()
+	}
 	if len(h.deaths) >= deathLimit && d.held.Load() == nil {
 		slog.Warn("hop core keeps exiting, failing over", "chain", cr.name, "hop", ev.i, "core", ev.unit.Core(), "exits", len(h.deaths))
+		d.record(eventWith("unit-exit", d.seriesOf(cr, ev.i), exit))
 		d.diagnoseDeaths(cr, ev.i, ev.unit, len(h.deaths))
 		h.deaths = nil
-		d.failHop(ctx, cr, ev.i)
+		d.failHop(ctx, cr, ev.i, failWhy{cause: "core-crash", trigger: "unit-exits"})
 		return
 	}
 	// While held for a local fault, a core that cannot reach its server
 	// keeps its link: it restarts with the longest backoff.
 	h.deaths = h.deaths[max(0, len(h.deaths)-(deathLimit-1)):]
 	backoff := time.Second << (len(h.deaths) - 1)
+	exit["backoff"] = backoff.String()
+	d.record(eventWith("unit-exit", d.seriesOf(cr, ev.i), exit))
 	slog.Warn("hop core exited, restarting", "chain", cr.name, "hop", ev.i, "core", ev.unit.Core(), "in", backoff)
 	time.AfterFunc(backoff, func() {
 		select {
@@ -496,21 +504,75 @@ func (d *Daemon) onDeath(ctx context.Context, ev hopDeath) {
 	})
 }
 
+// failWhy is why a hop fails over, as its history event records it: the
+// diagnosed cause and what noticed (stall, rst, dead-flows, probe,
+// unit-exits, manual).
+type failWhy struct {
+	cause, trigger string
+}
+
 // failHop moves hop i to the next link of its pool; past the last one it
 // wraps and refreshes the pool.
-func (d *Daemon) failHop(ctx context.Context, cr *chainRun, i int) {
+func (d *Daemon) failHop(ctx context.Context, cr *chainRun, i int, why failWhy) {
 	if i >= len(cr.hops) {
 		return
 	}
 	h := cr.hops[i]
+	sw := d.beginSwitch(cr, i)
 	h.idx++
+	exhausted := false
 	if n := len(d.pools[h.pool].cands); n == 0 || h.idx >= n {
 		slog.Warn("pool exhausted, refreshing its subscriptions", "chain", cr.name, "hop", i, "pool", h.pool)
 		h.idx = 0
+		exhausted = true
 		d.requestRefresh(h.pool)
 	}
 	d.replaceHop(ctx, cr, i, true)
+	attrs := map[string]string{}
+	if why.cause != "" {
+		attrs["cause"] = why.cause
+	}
+	if why.trigger != "" {
+		attrs["trigger"] = why.trigger
+	}
+	if exhausted {
+		attrs["exhausted"] = "true"
+	}
+	sw.end(d, "failover", attrs)
 	d.publishStatus()
+}
+
+// linkSwitch is a hop's link before a failover, select or restart, for the
+// event recorded once the hop runs its new one.
+type linkSwitch struct {
+	cr      *chainRun
+	i       int
+	series  history.Series
+	from    string
+	fromIdx int
+}
+
+func (d *Daemon) beginSwitch(cr *chainRun, i int) linkSwitch {
+	h := cr.hops[i]
+	sw := linkSwitch{cr: cr, i: i, series: d.seriesOf(cr, i), fromIdx: -1}
+	if h.cand != nil && h.unit != nil {
+		sw.from, sw.fromIdx = h.cand.link.Name, h.idx
+	}
+	return sw
+}
+
+// end records what as an event of the hop's old series, naming the link it
+// left and the one it runs now ("" and index -1: none).
+func (sw linkSwitch) end(d *Daemon, what string, attrs map[string]string) {
+	h := sw.cr.hops[sw.i]
+	to, toIdx := "", -1
+	if h.cand != nil && h.unit != nil {
+		to, toIdx = h.cand.link.Name, h.idx
+	}
+	attrs["pool"] = h.pool
+	attrs["from"], attrs["fromIndex"] = sw.from, strconv.Itoa(sw.fromIdx)
+	attrs["to"], attrs["toIndex"] = to, strconv.Itoa(toIdx)
+	d.record(eventWith(what, sw.series, attrs))
 }
 
 // refreshPool refetches a pool and moves every hop on it, in every chain, to
@@ -533,6 +595,11 @@ func (d *Daemon) refreshPool(ctx context.Context, name string) {
 	d.lastRefresh = time.Now()
 	d.repool(name)
 	slog.Info("pool refreshed", "pool", name, "links", len(p.cands))
+	refresh := map[string]string{"links": strconv.Itoa(len(p.cands))}
+	if err != nil {
+		refresh["err"] = err.Error()
+	}
+	d.record(eventWith("refresh", history.Series{Hop: -1, Pool: name}, refresh))
 	for _, cn := range d.chainNames() {
 		cr := d.chains[cn]
 		for _, h := range cr.hops {

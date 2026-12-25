@@ -228,7 +228,7 @@ func (s *Store) repair(day string) error {
 	for keep > 0 {
 		e := ents[keep-1]
 		if int64(e.off)+int64(e.length) <= st.Size() {
-			if _, err := readFrame(seg, e); err == nil {
+			if _, _, err := readFrame(seg, e); err == nil {
 				break
 			}
 		}
@@ -250,20 +250,25 @@ func (s *Store) repair(day string) error {
 	return err
 }
 
-// readFrame reads and checks the block e indexes.
-func readFrame(f io.ReaderAt, e entry) ([]byte, error) {
+// readFrame reads and checks the block e indexes, returning its payload
+// and block version.
+func readFrame(f io.ReaderAt, e entry) ([]byte, int, error) {
 	b := make([]byte, e.length)
 	if _, err := f.ReadAt(b, int64(e.off)); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	if len(b) < frameHeader || string(b[:4]) != frameMagic {
-		return nil, errCorrupt
+	if len(b) < frameHeader {
+		return nil, 0, errCorrupt
+	}
+	v := blockVersion(b[:4])
+	if v == 0 {
+		return nil, 0, errCorrupt
 	}
 	n := binary.LittleEndian.Uint32(b[4:])
 	if int(n) != len(b)-frameHeader || crc32.ChecksumIEEE(b[frameHeader:]) != binary.LittleEndian.Uint32(b[8:]) {
-		return nil, errCorrupt
+		return nil, 0, errCorrupt
 	}
-	return b[frameHeader:], nil
+	return b[frameHeader:], v, nil
 }
 
 // Append buffers r, flushing a block once enough are buffered.
@@ -323,7 +328,7 @@ func (s *Store) writeBlock(day string, recs []Record) error {
 		e.kindMask |= 1 << r.Kind
 		e.causeMask |= causeBit(r.Cause)
 	}
-	payload, err := encodeBlock(recs, ids)
+	payload, err := encodeBlock(recs, ids, 2)
 	if err != nil {
 		return err
 	}

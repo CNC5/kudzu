@@ -322,7 +322,9 @@ type localized struct {
 	hop   int
 	gen   int64
 	diag  *diag.Diagnosis
-	hold  bool
+	// ev is the evidence diag rests on, recorded with it.
+	ev   *diag.Evidence
+	hold bool
 }
 
 // reconcileListeners starts, restarts or stops the user listeners to match

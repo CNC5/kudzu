@@ -307,7 +307,15 @@ func (c *configEditor) update(m *Model, msg tea.Msg) tea.Cmd {
 	return nil
 }
 
-func (c *configEditor) bindings() []binding {
+// movePane selects the section dir away.
+func (c *configEditor) movePane(dir int) {
+	if c.form != nil || c.diff != nil || c.raw != "" {
+		return
+	}
+	c.pane = pane(min(max(int(c.pane)+dir, 0), int(numPanes)-1))
+}
+
+func (c *configEditor) bindings(depth int) []binding {
 	switch {
 	case c.form != nil:
 		return []binding{{"enter", "save"}, {"tab", "next field"}, {"esc", "cancel"}}
@@ -318,7 +326,16 @@ func (c *configEditor) bindings() []binding {
 	case c.raw != "":
 		return []binding{{"E", "edit as text"}, {"r", "reload from the daemon"}}
 	}
-	bs := []binding{{"←/→", "section"}, {"↑/↓", "select"}, {"a", "add"}, {"enter/e", "edit"}, {"d", "delete"}}
+	var bs []binding
+	switch depth {
+	case 0:
+		bs = []binding{{"←/→", "tab"}, {"↓", "sections"}}
+	case 1:
+		bs = []binding{{"←/→", "section"}, {"↓", "items"}}
+	default:
+		bs = []binding{{"↑/↓", "item"}, {"←/→", "section"}, {"enter", "edit"}}
+	}
+	bs = append(bs, binding{"a", "add"}, binding{"e", "edit"}, binding{"d", "delete"})
 	switch c.pane {
 	case panePools:
 		if len(c.pools) == 0 {
@@ -384,20 +401,35 @@ func (c *configEditor) key(m *Model, k tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 	if c.raw != "" {
+		if k.String() == "esc" {
+			return m.escape()
+		}
 		return nil
 	}
-	switch k.String() {
-	case "left", "h":
-		c.pane = (c.pane + numPanes - 1) % numPanes
-	case "right", "l":
-		c.pane = (c.pane + 1) % numPanes
+	switch key := k.String(); key {
+	case "esc":
+		return m.escape()
 	case "up", "k":
-		c.cur[c.pane]--
+		if m.depth() == 1 || c.cur[c.pane] == 0 {
+			m.up()
+		} else {
+			c.cur[c.pane]--
+		}
 	case "down", "j":
-		c.cur[c.pane]++
+		if m.depth() == 1 {
+			m.down()
+		} else {
+			c.cur[c.pane]++
+		}
+	case "enter":
+		if m.depth() < 2 {
+			m.setDepth(2)
+		} else {
+			c.editItem(m)
+		}
 	case "a":
 		c.add(m)
-	case "e", "enter":
+	case "e":
 		c.editItem(m)
 	case "d", "delete":
 		c.del(m)
@@ -926,10 +958,13 @@ func (c *configEditor) view(m *Model) string {
 	var tabs []string
 	for p, n := range paneNames {
 		label := fmt.Sprintf(" %s (%d) ", n, c.size(pane(p)))
-		if pane(p) == c.pane {
+		switch {
+		case pane(p) == c.pane && m.depth() == 1:
 			label = selStyle.Render(label)
+		case pane(p) == c.pane:
+			label = openTabStyle.Render(label)
 		}
-		tabs = append(tabs, label)
+		tabs = append(tabs, m.zones.mark(fmt.Sprintf("pane/%d", p), label))
 	}
 	b.WriteString(" " + strings.Join(tabs, " ") + "\n\n")
 
@@ -1008,10 +1043,13 @@ func (c *configEditor) view(m *Model) string {
 	top := max(c.cur[c.pane]-avail+1, 0)
 	for i := top; i < len(rows) && i < top+avail; i++ {
 		row := "  " + rows[i]
-		if i == c.cur[c.pane] {
+		switch {
+		case i == c.cur[c.pane] && m.depth() == 2:
 			row = selStyle.Render(pad(row, m.innerW()))
+		case i == c.cur[c.pane]:
+			row = curStyle.Render(row)
 		}
-		b.WriteString(row + "\n")
+		b.WriteString(m.zones.mark(fmt.Sprintf("row/config/%d", i), row) + "\n")
 	}
 	return b.String()
 }
